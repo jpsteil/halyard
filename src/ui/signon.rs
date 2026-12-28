@@ -61,6 +61,8 @@ impl Gate {
         self.grant = Some(g.clone());
         (Login { host: s.host.clone(), user: g.user.clone(), secret: g.secret.clone(), tls: s.tls, pin: s.pin.clone(), ports: s.host_ports(), level: s.level }, g)
     }
+    #[cfg(test)]
+    pub fn type_password(&mut self, p: &str) { self.password = p.to_string().into(); }
     /// Let go of a sign-on the user decided not to use here.
     pub fn decline(&mut self) { self.grant = None; }
     pub fn connected(&mut self) { self.news = true; if let Some(g) = &self.grant { self.user = g.user.clone(); self.level = g.info.get().map(|i| i.2.password_level); } }

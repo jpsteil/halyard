@@ -28,9 +28,17 @@ use std::time::{Duration, Instant};
 const ALL_ROWS: usize = 100_000;
 const SCRIPT_ROWS: usize = 10_000;
 
-enum Ask { Connect(Login, Arc<Grant>), Run { run: u64, sql: String, skip: usize, rows: usize, count: bool }, Script { run: u64, list: Vec<String> }, Details { id: u64, sql: String }, Browse(What), Edit { run: u64, check: String, update: String } }
+enum Ask { Connect(Login, Arc<Grant>), Run { run: u64, sql: String, skip: usize, rows: usize, count: bool }, Script { run: u64, list: Vec<String> }, Details { id: u64, sql: String }, Browse(What), Edit { run: u64, check: String, update: String }, Auto(bool), End { run: u64, commit: bool } }
 struct Ran { sql: String, result: Result<Vec<Outcome>, Fault>, exec: f64, fetch: f64 }
-enum Got { Connected(String), Ran(u64, Ran), Total(u64, Result<u64, String>), Finished(u64, f64), CancelSent, Details(u64, Details), Browsed(What, Result<Vec<Vec<String>>, String>), Edited(u64, Ran), Saved(Result<String, String>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String) }
+enum Got { Connected(String), Ran(u64, Ran), Total(u64, Result<u64, String>), Finished(u64, f64), CancelSent, Details(u64, Details), Browsed(What, Result<Vec<Vec<String>>, String>), Edited(u64, Ran), Saved(Result<String, String>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String),
+    /// The mode now in force, and why it isn't the one asked for.
+    Auto(bool, Option<String>), Pending(bool), Ended(u64, bool, Ran), /// Waiting changes are gone, or may be.
+    Undone(&'static str) }
+const LOST: &str = "The connection ended while changes were waiting to be committed. The system undoes such changes. Check the data, then run them again if you still need them.";
+const UNSURE: &str = "The connection was lost during the commit, so Halyard can't tell whether the changes were kept. Check the data before running anything again.";
+const FORCED: &str = "The system rolled back this tab's uncommitted changes itself, usually because of a conflict with other work. Run them again if you still need them.";
+/// Uncommitted changes older than this are pointed out, as they hold locks.
+const LONG: Duration = Duration::from_secs(300);
 #[derive(Clone, Default)]
 struct Fault { text: String, help: String, cancelled: bool }
 /// Catalog facts about the tables in a query.
@@ -57,14 +65,16 @@ impl Link {
     }
 }
 
-struct Worker { link: Arc<Link>, tx: Sender<Got>, ctx: Context, login: Option<(Login, Arc<Grant>, u8)>, db: Option<Database> }
+struct Worker { link: Arc<Link>, tx: Sender<Got>, ctx: Context, login: Option<(Login, Arc<Grant>, u8)>, db: Option<Database>, auto: bool, /// Changes are waiting for a commit.
+    pending: bool }
 impl Worker {
     fn say(&self, g: Got) { let _ = self.tx.send(g); self.ctx.request_repaint(); }
     fn stopped(&self, run: u64) -> bool { self.link.stopped.load(Ordering::SeqCst) == run }
     fn db(&mut self) -> Result<&mut Database, Error> {
         if self.db.is_none() {
             let (l, g, n) = self.login.as_ref().ok_or(Error::Host("Sign on first".into()))?;
-            let d = g.using(|| Database::connect(l, *n))?;
+            let mut d = g.using(|| Database::connect(l, *n))?;
+            if !self.auto { d.auto_commit(false).map_err(|e| match e { Failure::Link(e) => e, Failure::Sql(e) => Error::Host(e.to_string()) })?; }
             *hold(&self.link.canceller) = d.canceller().map(|c| (c, g.clone()));
             *hold(&self.link.sock) = d.socket().ok();
             self.db = Some(d);
@@ -72,6 +82,11 @@ impl Worker {
         Ok(self.db.as_mut().unwrap())
     }
     fn run(&mut self, text: &str, skip: usize, rows: usize, page: bool) -> Result<Vec<Outcome>, Failure> {
+        if let Some(commit) = sql::ending(text).filter(|_| !self.auto) {
+            // Without a connection nothing can be waiting.
+            if let Some(d) = &mut self.db { d.end(commit)?; }
+            return Ok(vec![Outcome::Done]);
+        }
         let kind = sql::kind(text);
         let d = self.db()?;
         // Limiting the query itself lets the system stop early and pick a quicker plan.
@@ -84,10 +99,39 @@ impl Worker {
         }
         d.run(text, kind, skip, rows)
     }
+    fn wait(&mut self, pending: bool) { if self.pending != pending { self.pending = pending; self.say(Got::Pending(pending)); } }
+    /// Keep track of whether anything is waiting to be committed.
+    fn follow(&mut self, text: &str, r: &Result<Vec<Outcome>, Failure>) {
+        if self.auto { return; }
+        let ending = sql::ending(text);
+        let gone = match r {
+            Ok(_) if ending.is_some() => { self.wait(false); return; }
+            Ok(v) => { if sql::may_change(text) && !v.iter().all(|o| matches!(o, Outcome::Changed(0))) { self.wait(true); } return; }
+            Err(Failure::Link(_)) => if ending == Some(true) { UNSURE } else { LOST },
+            // Class 40 means the whole transaction was rolled back.
+            Err(Failure::Sql(e)) if e.state.starts_with("40") => FORCED,
+            Err(Failure::Sql(_)) => { if sql::many_steps(text) { self.wait(true); } return; }
+        };
+        if self.pending { self.wait(false); self.say(Got::Undone(gone)); }
+    }
+    fn set_auto(&mut self, on: bool) -> Result<(), Failure> {
+        if self.auto == on { return Ok(()); }
+        if let Some(d) = &mut self.db {
+            // Nothing is known to be waiting, but a function may have changed something.
+            if on { d.end(true)?; }
+            d.auto_commit(on)?;
+        }
+        self.auto = on;
+        Ok(())
+    }
     fn timed(&mut self, run: u64, text: String, skip: usize, rows: usize, page: bool) -> Ran {
+        // Stopped before it began, so the connection and any waiting changes are fine.
+        if self.stopped(run) { return Ran { sql: text, result: Err(Fault { text: "Cancelled".into(), cancelled: true, ..Default::default() }), exec: 0.0, fetch: 0.0 }; }
         let start = Instant::now();
         let fresh = self.db.is_none();
-        let r = if self.stopped(run) { Err(Failure::Link(Error::Host(String::new()))) } else { self.run(&text, skip, rows, page) };
+        let r = self.run(&text, skip, rows, page);
+        self.follow(&text, &r);
+        let manual = !self.auto;
         let took = self.db.as_ref().map(|d| d.took).filter(|_| r.is_ok());
         let (exec, fetch) = took.map_or((start.elapsed().as_secs_f64(), 0.0), |t| (t.0.as_secs_f64(), t.1.as_secs_f64()));
         let result = r.map_err(|e| {
@@ -96,8 +140,10 @@ impl Worker {
             if let Failure::Link(Error::Refused(e)) = &e { self.say(Got::SignOnFailed(e.clone())); }
             if self.stopped(run) { return Fault { text: "Cancelled".into(), help: if lost { "The connection was closed to stop it. The next statement opens a new one.".into() } else { String::new() }, cancelled: true }; }
             match e {
+                Failure::Sql(s) if manual && s.code == -7008 => Fault { text: s.to_string(), help: format!("This usually means the table isn't journaled, so the system can't hold changes to it for Commit or Roll back. To change it anyway, turn Auto-commit on; changes then take effect at once and can't be undone.\n\n{}", s.help), cancelled: false },
                 Failure::Sql(s) => Fault { text: s.to_string(), help: if s.id.is_empty() { s.help } else { format!("{}: {}", s.id, s.help) }, cancelled: false },
                 Failure::Link(e) if fresh && self.db.is_none() => Fault { text: format!("Couldn't reach the database server. {e}"), ..Default::default() },
+                Failure::Link(e) if manual => Fault { text: format!("The connection was lost. {e}"), help: "The system undoes changes that weren't committed. The next statement opens a new connection, without QTEMP objects or SET options from this one.".into(), cancelled: false },
                 Failure::Link(e) => Fault { text: format!("The connection was lost. {e}"), help: "If this statement changes data, check whether it finished before running it again. The next statement opens a new connection, without QTEMP objects or SET options from this one.".into(), cancelled: false },
             }
         });
@@ -130,7 +176,10 @@ impl Worker {
                 for s in list {
                     if self.stopped(run) || !self.login.as_ref().is_some_and(|l| l.1.live()) { break; }
                     let r = self.timed(run, s, 0, SCRIPT_ROWS, true);
+                    // Going on could commit half of what was meant to be done together.
+                    let stop = !self.auto && r.result.is_err();
                     self.say(Got::Ran(run, r));
+                    if stop { break; }
                 }
                 self.say(Got::Finished(run, start.elapsed().as_secs_f64()));
             }
@@ -156,6 +205,13 @@ impl Worker {
                 self.say(Got::Edited(run, r));
                 self.say(Got::Finished(run, start.elapsed().as_secs_f64()));
             }
+            Ask::Auto(on) => {
+                let e = self.set_auto(on).err().map(|e| { if matches!(e, Failure::Link(_)) { self.db = None; } e.to_string() });
+                // A new connection starts in whichever mode is wanted.
+                if e.is_some() && self.db.is_none() { self.auto = on; }
+                self.say(Got::Auto(self.auto, e));
+            }
+            Ask::End { run, commit } => { let r = self.timed(run, if commit { "COMMIT" } else { "ROLLBACK" }.into(), 0, 0, false); self.say(Got::Ended(run, commit, r)); }
             Ask::Details { id, sql } => { let d = self.details(&sql); self.say(Got::Details(id, d)); }
         }
     }
@@ -236,6 +292,12 @@ pub struct SqlTab {
     page_rows: usize, show_all: bool,
     pane: Pane, items: Vec<Item>, shown: usize, script: Option<Script>, paging: Option<Paging>, record: bool,
     log: Log, log_at: Option<usize>, clear_log: bool, saved: Saved, naming: Option<(String, bool)>, confirm: Option<Confirm>,
+    /// Each statement takes effect at once. Otherwise changes wait, and
+    /// `pending` says since when.
+    auto: bool, pending: Option<Instant>, /// What's running may change something.
+    changing: bool, ending: Option<bool>, switching: bool, /// Turn Auto-commit on once the changes are dealt with.
+    then_auto: bool, choose: bool, undone: Option<&'static str>, /// Another dialog has the keyboard.
+    pub blocked: bool,
     browser: Browser, asking: Option<Asking>, answers: BTreeMap<String, (String, edit::Kind)>, cell: Option<Cell>,
 }
 /// Values to fill in before these statements run.
@@ -297,7 +359,7 @@ fn highlight(s: &str, p: &Palette, hits: &[Range<usize>], now: usize, wrap: f32)
 
 impl Drop for SqlTab {
     /// Closing a tab ends whatever it was running.
-    fn drop(&mut self) { if self.busy.is_some() && self.connected { self.link.stop(self.run, || {}); } }
+    fn drop(&mut self) { if self.busy.is_some() && self.connected && self.ending.is_none() { self.link.stop(self.run, || {}); } }
 }
 
 impl SqlTab {
@@ -306,20 +368,23 @@ impl SqlTab {
         let (ask, rx) = channel::<Ask>();
         let (tx, got) = channel();
         let link = Arc::new(Link::default());
-        let mut w = Worker { link: link.clone(), tx: tx.clone(), ctx: ctx.clone(), login: None, db: None };
+        let mut w = Worker { link: link.clone(), tx: tx.clone(), ctx: ctx.clone(), login: None, db: None, auto: !system.production, pending: false };
         std::thread::spawn(move || for a in rx { w.handle(a); });
         let file = |n: &str| if keep { config::folder().map(|d| d.join(n)) } else { None };
         let mut error = None;
         let log = Log::open(file("sql-log.json"), &system.host).unwrap_or_else(|e| { error = Some(format!("The query log can't be read. {e}")); Log::default() });
         let saved = Saved::open(file("queries.json")).unwrap_or_else(|e| { error = Some(format!("Saved queries can't be read. {e}")); Saved::default() });
-        SqlTab { gate: Gate::new(&system, private), system, ask, got, tx, link, ctx: ctx.clone(), connected: false, busy: None, cancelling: false, looking: false, saving: false, run: 0, next: 0, version: String::new(), error, note: None, untrusted: None, weaker: None,
+        SqlTab { gate: Gate::new(&system, private), auto: !system.production, pending: None, changing: false, ending: None, switching: false, then_auto: false, choose: false, undone: None, blocked: false, system, ask, got, tx, link, ctx: ctx.clone(), connected: false, busy: None, cancelling: false, looking: false, saving: false, run: 0, next: 0, version: String::new(), error, note: None, untrusted: None, weaker: None,
             text: String::new(), at: 0..0, focus: true, select: None, finding: false, find: String::new(), find_at: 0, find_focus: false, page_rows: 1000, show_all: false,
             pane: Pane::Results, items: vec![], shown: 0, script: None, paging: None, record: false, log, log_at: None, clear_log: false, saved, naming: None, confirm: None, browser: Browser::default(), asking: None, answers: BTreeMap::new(), cell: None }
     }
     pub fn update(&mut self, s: &System) {
-        // Always take the production mark, even when signed on.
+        // Always take the production mark, even when signed on. Auto-commit only
+        // follows it before that, so it never changes under someone's work.
+        let marked = self.system.production != s.production;
         self.system.production = s.production;
         if self.connected { return; }
+        if marked { self.set_auto(!s.production); }
         if self.gate.user == self.system.user && !self.gate.private { self.gate.user = s.user.clone(); }
         (self.untrusted, self.weaker) = (None, None);
         self.error = None;
@@ -338,7 +403,60 @@ impl SqlTab {
         let mut t = SqlTab::open(system, keep, false, &self.ctx);
         t.browser.open = self.browser.open;
         (t.text, t.page_rows, t.show_all) = (self.text.clone(), self.page_rows, self.show_all);
+        // Production systems always start with it off.
+        if !self.auto { t.set_auto(false); }
         t
+    }
+
+    // ---- transactions -----------------------------------------------------
+
+    /// Before signing on, or on a tab that has nothing waiting.
+    fn set_auto(&mut self, on: bool) { self.auto = on; let _ = self.ask.send(Ask::Auto(on)); }
+    /// Whether closing this tab would undo something.
+    pub fn holding(&self) -> bool { self.connected && !self.auto && (self.pending.is_some() || self.busy.is_some() && self.changing) }
+    /// There is news about lost changes that the user hasn't seen.
+    pub fn undone(&self) -> bool { self.undone.is_some() }
+    pub fn waiting_long(&self) -> bool { self.pending.is_some_and(|t| t.elapsed() > LONG) }
+    pub fn running(&self) -> bool { self.busy.is_some() || self.cancelling }
+    /// Commit or roll back. `holding` stays true if it fails.
+    pub fn end(&mut self, commit: bool) {
+        if self.running() || self.auto { return; }
+        self.begin();
+        self.ending = Some(commit);
+        let _ = self.ask.send(Ask::End { run: self.run, commit });
+    }
+    fn toggle_auto(&mut self) {
+        if self.running() { return; }
+        if !self.auto && self.pending.is_some() { self.choose = true; return; }
+        self.begin();
+        self.switching = true;
+        let _ = self.ask.send(Ask::Auto(!self.auto));
+    }
+    fn transaction_dialogs(&mut self, ctx: &Context) {
+        if let Some(why) = self.undone {
+            let m = Modal::new(Id::unique("sql-undone")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.heading(if why == UNSURE { "The changes may not have been kept" } else { "Uncommitted changes were undone" });
+                ui.add(Label::new(why).wrap());
+                primary(ui, "OK").clicked()
+            });
+            if m.inner || m.should_close() { self.undone = None; }
+        }
+        if self.choose {
+            let (mut end, mut no) = (None, false);
+            let m = Modal::new(Id::unique("sql-auto")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.heading("Turn Auto-commit on?");
+                theme::dim(ui, "This tab has uncommitted changes. Choose what happens to them first.");
+                ui.horizontal(|ui| {
+                    if ui.button("Commit them").clicked() { end = Some(true); }
+                    if ui.button("Roll them back").clicked() { end = Some(false); }
+                    no = ui.button("Leave it off").clicked();
+                });
+            });
+            if end.is_some() || no || m.should_close() { self.choose = false; }
+            if let Some(c) = end { self.end(c); self.then_auto = true; }
+        }
     }
 
     // ---- running ----------------------------------------------------------
@@ -362,9 +480,10 @@ impl SqlTab {
         let why: Vec<_> = list.iter().filter_map(|s| sql::risk(s, self.system.production).map(|w| (w, line(s, 160)))).collect();
         if why.is_empty() { self.start(list); } else { self.confirm = Some(Confirm { list, why }); }
     }
-    fn begin(&mut self) { self.run += 1; self.busy = Some(Instant::now()); self.error = None; self.note = None; }
+    fn begin(&mut self) { self.run += 1; (self.changing, self.ending, self.then_auto) = (false, None, false); self.busy = Some(Instant::now()); self.error = None; self.note = None; }
     fn start(&mut self, mut list: Vec<String>) {
         self.begin();
+        self.changing = list.iter().any(|s| sql::may_change(s));
         (self.items, self.shown, self.script, self.paging, self.record) = (vec![], 0, None, None, false);
         if self.pane != Pane::Statistics && self.pane != Pane::Fields { self.pane = Pane::Results; }
         let _ = self.ask.send(if list.len() == 1 {
@@ -388,7 +507,8 @@ impl SqlTab {
         let _ = self.ask.send(Ask::Run { run: self.run, sql, skip, rows, count });
     }
     fn cancel(&mut self) {
-        if self.busy.is_none() || self.cancelling { return; }
+        // Stopping a commit would leave it unknown whether it happened.
+        if self.busy.is_none() || self.cancelling || self.ending.is_some() || self.switching { return; }
         self.cancelling = true;
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.link.stop(self.run, move || { let _ = tx.send(Got::CancelSent); ctx.request_repaint(); });
@@ -451,7 +571,27 @@ impl SqlTab {
                 Got::Weaker(was, now) => { self.weaker = Some((was, now)); self.busy = None; }
                 Got::Ran(run, r) if run == self.run => { let paged = self.paging.is_some(); let e = self.received(r); if !paged { entries.push(e); } }
                 Got::Total(run, n) if run == self.run => { let i = self.item_index(); if let Some(it) = i.and_then(|i| self.items.get_mut(i)) { it.total = Some(n); } }
-                Got::Finished(run, s) if run == self.run => { self.busy = None; if let Some(x) = &mut self.script { x.seconds = Some(s); } }
+                Got::Finished(run, s) if run == self.run => {
+                    (self.busy, self.changing) = (None, false);
+                    if let Some(x) = self.script.as_mut().filter(|x| x.seconds.is_none()) {
+                        x.seconds = Some(s);
+                        if !self.auto && x.steps.len() < x.planned && x.steps.last().is_some_and(|s| !s.ok) { self.error = Some(format!("The script stopped at statement {} of {}, because Auto-commit is off and it failed.{}{}", x.steps.len(), x.planned, if x.steps.last().is_some_and(|s| s.result.contains("SQL-7008")) { " The table probably isn't journaled, so the system can't hold changes to it. Changing it needs Auto-commit on, and then it can't be undone." } else { "" }, if self.pending.is_some() { " Commit or roll back what ran before it." } else { "" })); }
+                    }
+                }
+                Got::Pending(p) => self.pending = if p { self.pending.or(Some(Instant::now())) } else { None },
+                Got::Undone(why) => self.undone = Some(why),
+                Got::Auto(on, e) => { self.auto = on; if std::mem::take(&mut self.switching) { self.busy = None; } if let Some(e) = e { self.error = Some(e); } }
+                Got::Ended(run, commit, r) => {
+                    let (date, time) = now();
+                    entries.push(Entry { time: format!("{date} {time}"), sql: r.sql, seconds: r.exec, rows: 0, error: r.result.as_ref().err().map(|e| e.text.clone()) });
+                    if run != self.run { continue; }
+                    (self.busy, self.ending) = (None, None);
+                    let auto = std::mem::take(&mut self.then_auto);
+                    match r.result {
+                        Ok(_) => { self.note = Some(if commit { "Committed" } else { "Rolled back. Run queries again to see the current rows" }.into()); if auto { let n = self.note.take(); self.toggle_auto(); self.note = n; } }
+                        Err(e) => self.error = Some(format!("{} {}", if commit { "Couldn't commit." } else { "Couldn't roll back." }, e.text)),
+                    }
+                }
                 Got::Ran(..) | Got::Total(..) | Got::Finished(..) => {}
                 Got::Browsed(w, r) => self.browser.received(w, r),
                 Got::Edited(run, r) if run == self.run => {
@@ -482,11 +622,17 @@ impl SqlTab {
         if self.busy.is_some() || self.looking || self.saving { theme::status_busy(ui); }
         if !self.connected { theme::status(ui, if self.busy.is_some() { "Signing on" } else { "Not signed on" }, p.dim); return; }
         if let Some(t) = self.busy {
-            let what = if self.cancelling { "Cancelling".into() } else if let Some(s) = self.script.as_ref().filter(|s| s.steps.len() < s.planned) { format!("Running statement {} of {}", s.steps.len() + 1, s.planned) }
+            let what = if self.cancelling { "Cancelling".into() } else if let Some(c) = self.ending { if c { "Committing" } else { "Rolling back" }.into() } else if let Some(s) = self.script.as_ref().filter(|s| s.steps.len() < s.planned) { format!("Running statement {} of {}", s.steps.len() + 1, s.planned) }
                 else if self.cell.is_some() { "Changing a cell".into() } else if self.paging.is_none() && !self.items.is_empty() { "Counting rows".into() } else { "Running".into() };
             theme::status(ui, &format!("{what}, {} s", t.elapsed().as_secs()), p.text);
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
+        if let Some(t) = self.pending {
+            let (age, long) = (t.elapsed().as_secs() / 60, t.elapsed() > LONG);
+            theme::status(ui, &if age == 0 { "Uncommitted changes".to_string() } else { format!("Uncommitted changes, {age} min") }, if long { p.bad } else { p.accent })
+                .on_hover_text(if long { "The changed rows stay locked, which may be holding up other people and jobs. Commit or roll back when you can." } else { "These changes aren't permanent yet. Their rows stay locked until you commit or roll back." });
+            ui.ctx().request_repaint_after(Duration::from_secs(20));
+        } else if !self.auto { theme::status(ui, "Auto-commit off", p.dim).on_hover_text("Changes wait until you commit them"); }
         if let Some(it) = self.item_index().and_then(|i| self.items.get(i)) {
             let said = match &it.body { Body::Grid(_) => it.showing(), Body::Message(m) => m.clone(), Body::Error(e) => if e.cancelled { "Cancelled".into() } else { "Failed".into() } };
             theme::status(ui, &said, if matches!(it.body, Body::Error(_)) { p.bad } else { p.text });
@@ -512,6 +658,7 @@ impl SqlTab {
     // ---- drawing ----------------------------------------------------------
 
     pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
+        self.transaction_dialogs(&ui.ctx().clone());
         if let Some((f, r)) = self.untrusted.clone() {
             let ok = trust(ui, self.system.title(), &f, &r);
             if let Some(f) = &ok { self.untrusted = None; self.system.pin = f.clone(); self.sign_on(); }
@@ -546,7 +693,7 @@ impl SqlTab {
     }
     fn editor_id() -> Id { Id::unique("sql-editor") }
     fn keys(&mut self, ui: &mut Ui) {
-        if self.confirm.is_some() || self.naming.is_some() || self.clear_log || self.asking.is_some() || self.cell.is_some() { return; }
+        if self.blocked || self.undone.is_some() || self.choose || self.confirm.is_some() || self.naming.is_some() || self.clear_log || self.asking.is_some() || self.cell.is_some() { return; }
         let (mut all, mut one, mut esc, mut find) = (false, false, false, false);
         ui.input_mut(|i| {
             all = i.consume_key(Modifiers::COMMAND, Key::F5) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter);
@@ -588,7 +735,17 @@ impl SqlTab {
             let label = if self.at.is_empty() { "Run" } else { "Run selection" };
             if ui.add_enabled_ui(idle && some, |ui| primary(ui, label)).inner.on_hover_text("Run the marked statement (F5 or Ctrl+Enter)").clicked() { self.run_current(); }
             if ui.add_enabled(idle && some, Button::new("Run all")).on_hover_text("Run every statement in order (Ctrl+F5)").clicked() { self.run_all(); }
-            if ui.add_enabled(self.busy.is_some() && !self.cancelling, Button::new("Cancel")).on_hover_text("Stop what's running (Esc)").clicked() { self.cancel(); }
+            if ui.add_enabled(self.busy.is_some() && !self.cancelling && self.ending.is_none() && !self.switching, Button::new("Cancel")).on_hover_text("Stop what's running (Esc)").clicked() { self.cancel(); }
+            if !self.auto {
+                ui.add_space(8.0);
+                let mut end = None;
+                let waiting = self.pending.is_some();
+                // Offered even when nothing is known to be waiting: a function can change data unseen.
+                let c = ui.add_enabled_ui(idle, |ui| if waiting { primary(ui, "Commit") } else { ui.button("Commit") }).inner;
+                if c.on_hover_text("Keep every change since the last commit").clicked() { end = Some(true); }
+                if ui.add_enabled(idle, Button::new("Roll back")).on_hover_text("Undo every change since the last commit").clicked() { end = Some(false); }
+                if let Some(c) = end { self.end(c); }
+            }
             ui.add_space(8.0);
             if ui.add_enabled(some, Button::new("Format")).on_hover_text("Tidy the layout and keyword case").clicked() {
                 let f = sql::format(&self.text);
@@ -599,13 +756,15 @@ impl SqlTab {
             Popup::menu(&r).show(|ui| self.saved_menu(ui));
             if ui.selectable_label(self.finding, "Find").on_hover_text("Find in the editor (Ctrl+F)").clicked() { self.finding = !self.finding; self.find_focus = self.finding; }
             // These keep to the right, on a line of their own if there's no room.
-            if ui.available_size_before_wrap().x < 270.0 { ui.end_row(); }
+            if ui.available_size_before_wrap().x < 400.0 { ui.end_row(); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.checkbox(&mut self.show_all, "Show all").on_hover_text(format!("Load every row, up to {}", commas(ALL_ROWS as u64)));
                 ui.add_enabled_ui(!self.show_all, |ui| {
                     let r = ui.add(DragValue::new(&mut self.page_rows).range(100..=10_000).speed(100.0).custom_formatter(|n, _| commas(n as u64)).custom_parser(|s| s.replace(',', "").parse().ok()));
                     r.on_hover_text("Rows per page, 100 to 10,000. Drag, or click to type.").labelled_by(ui.label("Rows per page").id);
                 });
+                let mut auto = self.auto;
+                if ui.add_enabled(idle, Checkbox::new(&mut auto, "Auto-commit")).on_hover_text("On: each statement takes effect at once. Off: changes wait until you commit them, and can be rolled back.").changed() { self.toggle_auto(); }
             });
         });
         let hits = if self.finding { matches(&self.text, &self.find) } else { vec![] };
@@ -879,7 +1038,7 @@ impl SqlTab {
                 Ok((_, u)) => {
                     theme::dim(ui, "This will run:");
                     ScrollArea::vertical().max_height(170.0).show(ui, |ui| ui.add(Label::new(RichText::new(u).monospace()).wrap()));
-                    theme::dim(ui, "It takes effect at once and can't be undone. Halyard first checks that exactly one row matches.");
+                    theme::dim(ui, format!("{} Halyard first checks that exactly one row matches.", if self.auto { "It takes effect at once and can't be undone." } else { "It waits until you commit, and can be rolled back." }));
                 }
                 Err(e) => { ui.colored_label(p.bad, e); }
             }
@@ -892,6 +1051,7 @@ impl SqlTab {
         });
         if go { if let (Ok((check, update)), Ok(v)) = (sql, new) {
             self.begin();
+            self.changing = true;
             (c.sent, c.wrong) = (Some(v), None);
             let _ = self.ask.send(Ask::Edit { run: self.run, check, update });
         } }
@@ -1063,6 +1223,7 @@ impl SqlTab {
                     ui.add(Label::new(RichText::new(s).monospace()).wrap());
                 });
                 if c.list.len() > c.why.len() { theme::dim(ui, format!("It's part of a script of {}.", count(c.list.len() as u64, "statement"))); }
+                if !self.auto { theme::dim(ui, "Auto-commit is off, so table changes can be rolled back until you commit. System commands can't."); }
                 ui.horizontal(|ui| {
                     go = ui.add(Button::new(RichText::new(if c.list.len() > 1 { "Run the script" } else { "Run it" }).color(p.bad))).clicked();
                     no = ui.button("Don't run").clicked();
@@ -1119,6 +1280,113 @@ fn fault(ui: &mut Ui, e: &Fault, sql: &str) {
 mod tests {
     use super::*;
     use crate::host::database::Rows;
+    /// A tab signed on to the demo.
+    fn tab(production: bool) -> SqlTab {
+        let d = crate::demo::start().unwrap();
+        let s = System { name: "Demo".into(), host: "127.0.0.1".into(), tls: false, user: "DEMO".into(), ports: Some(d.ports), production, ..Default::default() };
+        let mut t = SqlTab::open(s, false, false, &Context::default());
+        t.gate.type_password("demo");
+        t.sign_on();
+        settle(&mut t);
+        assert!(t.connected, "{:?}", t.error);
+        t
+    }
+    fn settle(t: &mut SqlTab) { for _ in 0..1000 { t.poll(); if !t.running() { return; } std::thread::sleep(Duration::from_millis(5)); } panic!("still running") }
+    fn run(t: &mut SqlTab, s: &str) { t.start(sql::statements(s).into_iter().map(|r| s[r].to_string()).collect()); settle(t); }
+    #[test]
+    fn changes_wait_for_a_commit() {
+        let mut t = tab(false);
+        assert!(t.auto);
+        run(&mut t, "delete from orders where order_no = 1");
+        assert!(!t.holding());
+        t.toggle_auto(); settle(&mut t);
+        assert!(!t.auto && !t.holding());
+        run(&mut t, "select * from orders");
+        assert!(!t.holding());
+        run(&mut t, "delete from orders where order_no = 1");
+        assert!(t.holding());
+        t.end(true); settle(&mut t);
+        assert!(!t.holding() && t.note.as_deref() == Some("Committed"));
+        // Typed by hand, it works the same way.
+        run(&mut t, "call p(); select * from orders");
+        assert!(t.holding());
+        run(&mut t, "rollback");
+        assert!(!t.holding() && t.error.is_none());
+        // With changes waiting, turning it on asks first.
+        run(&mut t, "delete from orders");
+        t.toggle_auto();
+        assert!(t.choose && !t.auto && !t.running());
+        (t.choose, _) = (false, t.end(false));
+        t.then_auto = true;
+        settle(&mut t);
+        assert!(t.auto && !t.holding());
+        assert_eq!(t.log.entries.iter().filter(|e| e.sql == "COMMIT" || e.sql == "ROLLBACK").count(), 2);
+    }
+    #[test]
+    fn scripts_stop_at_a_failure_unless_auto() {
+        let mut t = tab(true);
+        assert!(!t.auto);
+        let s = "delete from orders where order_no = 1; select * from missing; delete from orders";
+        run(&mut t, s);
+        assert_eq!(t.script.as_ref().unwrap().steps.len(), 2);
+        assert!(t.holding() && t.error.as_ref().unwrap().contains("statement 2 of 3"));
+        t.end(false); settle(&mut t);
+        t.toggle_auto(); settle(&mut t);
+        run(&mut t, s);
+        assert_eq!(t.script.as_ref().unwrap().steps.len(), 3);
+    }
+    #[test]
+    fn unjournaled_files_are_explained() {
+        let mut t = tab(true);
+        run(&mut t, "update oldfile set id = 2");
+        assert!(!t.holding() && matches!(&t.items[0].body, Body::Error(e) if e.help.contains("journaled")));
+        run(&mut t, "select * from orders; update oldfile set id = 2; select * from orders");
+        assert!(t.error.as_ref().unwrap().contains("journaled") && !t.auto);
+    }
+    #[test]
+    fn lost_changes_are_reported() {
+        let mut t = tab(true);
+        let cut = |t: &SqlTab| { let _ = hold(&t.link.sock).as_ref().unwrap().shutdown(Shutdown::Both); };
+        run(&mut t, "delete from orders");
+        cut(&t);
+        run(&mut t, "select * from orders");
+        assert!(t.undone == Some(LOST) && !t.holding());
+        // The next connection doesn't fall back to committing at once.
+        run(&mut t, "delete from orders");
+        assert!(t.holding());
+        cut(&t);
+        t.end(true); settle(&mut t);
+        assert!(t.undone == Some(UNSURE) && !t.holding() && t.error.is_some());
+        // With nothing waiting, there is nothing to report.
+        t.undone = None;
+        run(&mut t, "select * from orders");
+        cut(&t);
+        run(&mut t, "select * from orders");
+        assert!(t.undone.is_none());
+    }
+    #[test]
+    fn stopping_early_keeps_waiting_changes() {
+        let mut t = tab(true);
+        run(&mut t, "delete from orders");
+        t.link.stopped.store(t.run + 1, Ordering::SeqCst);
+        run(&mut t, "select * from orders");
+        assert!(matches!(&t.items[0].body, Body::Error(e) if e.cancelled) && t.holding() && !t.undone());
+        t.end(true); settle(&mut t);
+        assert!(!t.holding() && t.error.is_none());
+    }
+    #[test]
+    fn signing_off_keeps_the_choice() {
+        let mut t = tab(false);
+        t.toggle_auto(); settle(&mut t);
+        assert!(!t.signed_off(t.system.clone(), false).auto);
+        let mut new = SqlTab::open(t.system.clone(), false, false, &Context::default());
+        new.update(&System { production: true, ..t.system.clone() });
+        assert!(!new.auto);
+        // An open tab isn't switched under someone's work.
+        t.toggle_auto(); settle(&mut t);
+        t.update(&System { production: true, ..t.system.clone() });
+        assert!(t.auto);
+    }
     #[test]
     fn words_and_positions() {
         assert_eq!((did("insert into a", 1), did("delete from a", 1200), did("merge into a", 0)), ("1 row inserted".into(), "1,200 rows deleted".into(), "0 rows affected".into()));

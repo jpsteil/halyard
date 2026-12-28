@@ -324,6 +324,12 @@ static CANCELLED: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(vec![])
 static JOBS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 fn jobs() -> std::sync::MutexGuard<'static, Vec<Vec<u8>>> { CANCELLED.lock().unwrap_or_else(|e| e.into_inner()) }
 
+/// LEDGER shows how transactions behave: rows everyone sees, and those one
+/// connection has added but not committed. Each connection has its own thread.
+static LEDGER: std::sync::Mutex<u32> = std::sync::Mutex::new(3);
+thread_local! { static ADDED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+fn ledger() -> std::sync::MutexGuard<'static, u32> { LEDGER.lock().unwrap_or_else(|e| e.into_inner()) }
+
 /// A column: name, SQL type, length, precision, scale, code page.
 type Field = (&'static str, u16, u32, u16, u16, u16);
 /// One encoded cell; `None` is null.
@@ -355,6 +361,9 @@ fn table(name: &str) -> Option<Table> {
         "CUSTOMERS" => Table { fields: vec![("ID", 500, 2, 5, 0, 0), ("NAME", 448, 42, 0, 0, 37), ("NOTES", 965, 4, 0, 0, 1208)],
             rows: customers.iter().enumerate().map(|(i, c)| vec![Some((i as u16 + 1).to_be_bytes().to_vec()), vary(c, 42), int(i as i32 + 1)]).collect() },
         "EMPTY" => Table { fields: vec![("ID", 496, 4, 10, 0, 0)], rows: vec![] },
+        "LEDGER" => Table { fields: vec![("ENTRY", 496, 4, 10, 0, 0)], rows: (1..=*ledger() + ADDED.get()).map(|n| vec![int(n as i32)]).collect() },
+        // Stands for a file that isn't journaled.
+        "OLDFILE" => Table { fields: vec![("ID", 496, 4, 10, 0, 0)], rows: vec![vec![int(1)]] },
         "SLOW" => Table { fields: vec![("ID", 496, 4, 10, 0, 0)], rows: vec![vec![int(1)]] },
         "SYSCOLUMNS" => Table { fields: vec![("TABLE_SCHEMA", 449, 130, 0, 0, 37), ("TABLE_NAME", 449, 130, 0, 0, 37), ("COLUMN_NAME", 449, 130, 0, 0, 37)],
             rows: ["ORDERS", "CUSTOMERS"].iter().flat_map(|t| table(t).unwrap().fields.into_iter().map(|f| vec![vary("DEMOLIB", 130), vary(t, 130), vary(f.0, 130)])).collect() },
@@ -403,9 +412,9 @@ fn catalog(sql: &str) -> Table {
     let rows = |v: &[&[&str]]| v.iter().map(|r| r.iter().map(|s| vary(s, 130)).collect()).collect::<Vec<Vec<Cell>>>();
     if sql.contains("SYSSCHEMAS") { return Table { fields: text(&["SCHEMA_NAME", "SCHEMA_TEXT"]), rows: rows(&[&["DEMOLIB", "Demo data"], &["QSYS2", "System catalog"]]) }; }
     if sql.contains("SYSTABLES") {
-        return Table { fields: text(&["TABLE_NAME", "TABLE_TYPE", "TABLE_TEXT"]), rows: if sql.contains("'DEMOLIB'") { rows(&[&["CUSTOMERS", "T", "Customers"], &["EMPTY", "T", "A table with no rows"], &["ORDERS", "P", "Customer orders"], &["SLOW", "V", "Takes ten seconds"]]) } else { vec![] } };
+        return Table { fields: text(&["TABLE_NAME", "TABLE_TYPE", "TABLE_TEXT"]), rows: if sql.contains("'DEMOLIB'") { rows(&[&["CUSTOMERS", "T", "Customers"], &["EMPTY", "T", "A table with no rows"], &["LEDGER", "T", "Try INSERT with Auto-commit off"], &["OLDFILE", "P", "A file that isn't journaled"], &["ORDERS", "P", "Customer orders"], &["SLOW", "V", "Takes ten seconds"]]) } else { vec![] } };
     }
-    let name = ["CUSTOMERS", "ORDERS", "EMPTY", "SLOW"].into_iter().find(|n| sql.contains(&format!("'{n}'"))).unwrap_or("EMPTY");
+    let name = ["CUSTOMERS", "ORDERS", "EMPTY", "LEDGER", "OLDFILE", "SLOW"].into_iter().find(|n| sql.contains(&format!("'{n}'"))).unwrap_or("EMPTY");
     let kind = |f: &Field| match f.1 & !1 { 496 => "INTEGER", 500 => "SMALLINT", 448 => "VARCHAR", 452 => "CHAR", 484 => "DECIMAL", 384 => "DATE", 392 => "TIMESTMP", 464 => "VARG", _ => "CLOB" };
     let list = table(name).map(|t| t.fields).unwrap_or_default();
     Table { fields: text(&["COLUMN_NAME", "DATA_TYPE", "LENGTH", "NUMERIC_SCALE", "IS_NULLABLE", "COLUMN_TEXT"]),
@@ -481,6 +490,7 @@ fn inquiries(answered: &[String]) -> Table {
 fn database(mut s: TcpStream) -> Option<()> {
     handshake(&mut s, DATABASE)?;
     let mut answered: Vec<String> = vec![];
+    let mut manual = false;
     let job = encode(&format!("{:<10}{:<10}{:06}", "QZDASOINIT", "QUSER", JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
     let (mut open, mut left, mut at, mut slow): (Option<Table>, Vec<Table>, usize, bool) = (None, vec![], 0, false);
     let (mut change, mut last): (u32, (i32, &str, String)) = (0, (0, "00000", String::new()));
@@ -504,13 +514,19 @@ fn database(mut s: TcpStream) -> Option<()> {
         // Without the reply bit, the server says nothing at all.
         let answer = bitmap & 0x8000_0000 != 0;
         let p = match r.id() {
-            0x1F80 => { let mut a = vec![0u8; 2 + 120]; a[90..116].copy_from_slice(&job); reply(0, 0).section(0x3804, &a) }
+            // Without auto-commit the isolation level must be *CHG.
+            0x1F80 if get(0x3824) == Some(&[0xD5]) && get(0x380E) != Some(&[0, 2]) => reply(7, -1),
+            0x1F80 => { manual = get(0x3824) == Some(&[0xD5]); let mut a = vec![0u8; 2 + 120]; a[90..116].copy_from_slice(&job); reply(0, 0).section(0x3804, &a) }
             0x1D00 => reply(0, 0),
+            0x1807 | 0x1808 if manual && get(0x380F) == Some(&[1]) => { let n = ADDED.take(); if r.id() == 0x1807 { *ledger() += n; } reply(0, 0) }
             0x1803 => {
                 let sql = from_utf16(get(0x3831)?.get(6..)?);
                 slow = sql.to_uppercase().contains("SLOW");
                 (open, left, change) = (None, vec![], 0);
-                match plan(&sql, &mut answered) {
+                let on = |t: &str| crate::sql::may_change(&sql) && crate::sql::tables(&sql).first().is_some_and(|x| x.1 == t);
+                let plan = if manual && on("OLDFILE") { Plan::Refuse(-7008, "55019", "OLDFILE in DEMOLIB not valid for operation.".into()) } else { plan(&sql, &mut answered) };
+                if on("LEDGER") && matches!(plan, Plan::Change(1)) { if manual { ADDED.set(ADDED.get() + 1); } else { *ledger() += 1; } }
+                match plan {
                     Plan::Refuse(code, state, text) => { last = (code, state, text); reply(1, code).section(0x3807, &ca(state, 0, 0)) }
                     Plan::Rows(t) => { let f = describe(&t); open = Some(t); reply(0, 0).section(0x3812, &f).section(0x3807, &ca("00000", 0, 0)) }
                     Plan::Change(n) => { change = n; reply(0, 0).section(0x3812, &[]).section(0x3807, &ca("00000", 0, 0)) }

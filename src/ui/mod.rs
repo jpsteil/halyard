@@ -33,6 +33,11 @@ impl Tab {
         match &mut self.view { View::Terminal(_) => None, View::Host(h) => Some((&h.system, &mut h.gate)), View::Sql(q) => Some((&q.system, &mut q.gate)) }
     }
 }
+/// Something that would undo uncommitted changes, held back until the user says
+/// what should happen to them.
+enum Exit { Close(u64), SignOff(System), Quit }
+struct Leaving { exit: Exit, /// The tabs being committed or rolled back, once chosen.
+    chosen: Option<Vec<u64>> }
 /// What a tab can show besides a terminal.
 #[derive(Clone, Copy)]
 enum Tool { Spool, Files, Sql }
@@ -40,6 +45,8 @@ const TOOLS: [(Tool, &str); 3] = [(Tool::Spool, "SPOOL files"), (Tool::Files, "F
 struct Editor { index: Option<usize>, draft: System, port: String, remove: bool }
 
 pub struct App { cfg: Config, tabs: Vec<Tab>, active: usize, next: u64, open: Option<usize>, shared: Shared, editor: Option<Editor>, prefs: Option<Prefs>, message: Option<String>,
+    leaving: Option<Leaving>, /// Nothing holds up closing the window any more.
+    quitting: bool,
     /// The message on show and when it appeared.
     shown: Option<(String, Instant)> }
 
@@ -54,7 +61,7 @@ impl App {
             Config::load().unwrap_or_else(|e| { message = Some(format!("Settings weren't loaded. {e}")); Config { temporary: true, ..Default::default() } })
         };
         theme::install(&cc.egui_ctx, &cfg.theme);
-        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, next: 0, shared: Shared::default(), editor: None, prefs: None, message, shown: None };
+        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, quitting: false, shown: None };
         for i in 0..app.cfg.sets.len() { if app.cfg.sets[i].start { app.open_set(i, &cc.egui_ctx); } }
         app
     }
@@ -103,6 +110,56 @@ impl App {
             _ => { let mut t = HostTab::open(s.clone(), if matches!(tool, Tool::Spool) { Kind::Spool } else { Kind::Files }, private, ctx); if let Some(g) = &g { t.offer(g); } View::Host(Box::new(t)) }
         };
         self.add(view);
+    }
+    /// Tabs whose uncommitted changes this would undo.
+    fn held(&self, exit: &Exit) -> Vec<usize> {
+        (0..self.tabs.len()).filter(|&i| {
+            let View::Sql(q) = &self.tabs[i].view else { return false };
+            q.holding() && match exit { Exit::Close(id) => self.tabs[i].id == *id, Exit::SignOff(s) => self.shared.uses(s, &q.system, &q.gate), Exit::Quit => true }
+        }).collect()
+    }
+    fn leave(&mut self, exit: Exit, ctx: &Context) { if self.held(&exit).is_empty() { self.go(exit, ctx); } else { self.leaving = Some(Leaving { exit, chosen: None }); } }
+    fn go(&mut self, exit: Exit, ctx: &Context) {
+        match exit {
+            Exit::Close(id) => if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                self.tabs.remove(i);
+                if self.active > i || self.active >= self.tabs.len() { self.active = self.active.saturating_sub(1); }
+            },
+            Exit::SignOff(s) => self.sign_off(&s, ctx),
+            Exit::Quit => { self.quitting = true; ctx.send_viewport_cmd(ViewportCommand::Close); }
+        }
+    }
+    fn leaving(&mut self, ctx: &Context) {
+        let Some(mut l) = self.leaving.take() else { return };
+        let held = self.held(&l.exit);
+        // Something went wrong with the changes, so stay and show what.
+        if let Some(i) = l.chosen.as_ref().and_then(|c| self.tabs.iter().position(|t| c.contains(&t.id) && matches!(&t.view, View::Sql(q) if q.undone()))) { self.active = i; return; }
+        if held.is_empty() { return self.go(l.exit, ctx); }
+        let running = held.iter().any(|&i| matches!(&self.tabs[i].view, View::Sql(q) if q.running()));
+        // It was tried and the changes are still there. The tab says why.
+        if l.chosen.is_some() && !running { self.active = held[0]; return; }
+        let (mut end, mut no) = (None, false);
+        let m = Modal::new(Id::unique("leaving")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+            ui.set_width(460.0);
+            let what = match &l.exit { Exit::Close(_) => "Close this tab?".to_string(), Exit::SignOff(s) => format!("Sign off from {}?", s.title()), Exit::Quit => "Close Halyard?".into() };
+            ui.heading(what);
+            if l.chosen.is_some() { ui.horizontal(|ui| { ui.spinner(); ui.label("Finishing the changes"); }); return; }
+            ui.label(if held.len() == 1 { format!("{} has uncommitted changes.", self.tabs[held[0]].label()) } else { format!("These tabs have uncommitted changes: {}.", held.iter().map(|&i| self.tabs[i].label()).collect::<Vec<_>>().join(", ")) });
+            if running { theme::dim(ui, "A statement is still running. Leaving now stops it and undoes the changes."); }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!running, Button::new("Commit")).on_hover_text("Keep the changes").clicked() { end = Some(true); }
+                if ui.button("Roll back").on_hover_text("Undo the changes").clicked() { end = Some(false); }
+                no = primary(ui, "Go back").clicked();
+            });
+        });
+        // Dropping the connection undoes what a running statement did.
+        if running && end == Some(false) { return self.go(l.exit, ctx); }
+        if let Some(c) = end {
+            l.chosen = Some(held.iter().map(|&i| self.tabs[i].id).collect());
+            for i in held { if let View::Sql(q) = &mut self.tabs[i].view { q.end(c); } }
+            ctx.request_repaint();
+        }
+        if l.chosen.is_some() || !(no || m.should_close()) { self.leaving = Some(l); }
     }
     /// Forget a system's sign-on and end the tabs' connections that used it.
     fn sign_off(&mut self, s: &System, ctx: &Context) {
@@ -198,7 +255,7 @@ impl App {
                     let r = theme::row(ui, &[Col { color: Some(p.dim), ..theme::col(&who, 1.0) }], false, false).on_hover_text("Sign off or use another user");
                     Popup::menu(&r).show(|ui| {
                         ui.set_min_width(220.0);
-                        if ui.button("Sign off").on_hover_text("Forgets the password and signs off this system's tabs. Terminals and tabs opened as someone else stay.").clicked() { self.sign_off(&s, &ctx); }
+                        if ui.button("Sign off").on_hover_text("Forgets the password and signs off this system's tabs. Terminals and tabs opened as someone else stay.").clicked() { self.leave(Exit::SignOff(s.clone()), &ctx); }
                         ui.separator();
                         theme::dim(ui, "Open as someone else");
                         for (tool, name) in TOOLS { if ui.button(name).clicked() { self.launch(&s, tool, true, &ctx); } }
@@ -222,6 +279,8 @@ impl App {
                 let live = matches!(&self.tabs[i].view, View::Terminal(t) if t.live());
                 Frame::new().fill(if on { p.raised } else { Color32::TRANSPARENT }).corner_radius(6).inner_margin(Margin::symmetric(10, 2)).show(ui, |ui| {
                     if matches!(self.tabs[i].view, View::Terminal(_)) { let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); ui.painter().circle_filled(r.center(), 3.5, if live { p.good } else { p.dim }); }
+                    let waiting = matches!(&self.tabs[i].view, View::Sql(q) if q.holding());
+                    if waiting { let (r, h) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); let long = matches!(&self.tabs[i].view, View::Sql(q) if q.waiting_long()); ui.painter().circle_filled(r.center(), 3.5, if long { p.bad } else { p.accent }); h.on_hover_text(if long { "Uncommitted changes have kept rows locked for over 5 minutes" } else { "Uncommitted changes" }); ui.ctx().request_repaint_after(std::time::Duration::from_secs(20)); }
                     let t = RichText::new(self.tabs[i].label()).color(if on { p.text } else { p.dim });
                     if ui.add(Button::new(t).frame(false)).clicked() { self.active = i; if let View::Terminal(t) = &mut self.tabs[i].view { t.focus(); } }
                     if ui.add(Button::new(RichText::new("×").size(18.0).color(p.dim)).frame(false)).on_hover_text("Close tab").clicked() { close = Some(i); }
@@ -231,7 +290,7 @@ impl App {
                 if let Some(Tab { view: View::Terminal(t), .. }) = self.tabs.get_mut(self.active) { ui.menu_button("Keys", |ui| t.menu(ui)); if t.recording() && primary(ui, "Stop recording").clicked() { t.stop_recording(); } }
             });
         });
-        if let Some(i) = close { self.tabs.remove(i); if self.active > i || self.active >= self.tabs.len() { self.active = self.active.saturating_sub(1); } }
+        if let Some(i) = close { let id = self.tabs[i].id; self.leave(Exit::Close(id), &ui.ctx().clone()); }
     }
 
     /// One bar for the whole app; the open tab decides what it says.
@@ -301,7 +360,7 @@ impl App {
             }
             if !e.draft.tls { ui.label(RichText::new("Without TLS, terminal passwords cross the network in the clear.").small().color(p.bad)); }
             ui.checkbox(&mut e.draft.wide, "Allow 27 × 132 screens");
-            ui.checkbox(&mut e.draft.production, "Production system").on_hover_text("Ask before every SQL UPDATE, DELETE, MERGE, ALTER and DROP");
+            ui.checkbox(&mut e.draft.production, "Production system").on_hover_text("Ask before every SQL UPDATE, DELETE, MERGE, ALTER and DROP, and start SQL tabs with Auto-commit off");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled_ui(valid, |ui| primary(ui, "Save")).inner.clicked() { save = true; }
@@ -346,6 +405,14 @@ use theme::Col;
 impl eframe::App for App {
     // Only the window's place is kept, not scroll positions and the like.
     fn persist_egui_memory(&self) -> bool { false }
+    /// Runs even while the window is minimized, unlike `ui`.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) || self.held(&Exit::Quit).is_empty() { return; }
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        if self.leaving.as_ref().is_none_or(|l| l.chosen.is_none()) { self.leaving = Some(Leaving { exit: Exit::Quit, chosen: None }); }
+    }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let p = palette(&ctx);
@@ -353,6 +420,7 @@ impl eframe::App for App {
         for t in &mut self.tabs { match &mut t.view { View::Host(h) => h.poll(), View::Sql(q) => q.poll(), View::Terminal(_) => {} } }
         self.levels();
         self.share();
+        for t in &mut self.tabs { if let View::Sql(q) = &mut t.view { q.blocked = self.leaving.is_some(); } }
         Panel::bottom("status").exact_size(32.0).frame(Frame::new().fill(p.side).inner_margin(Margin::symmetric(16, 3))).show(ui, |ui| self.status_bar(ui));
         Panel::left("systems").exact_size(216.0).resizable(false).frame(Frame::new().fill(p.side).inner_margin(16)).show(ui, |ui| self.sidebar(ui));
         if !self.tabs.is_empty() { Panel::top("tabs").exact_size(46.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(10, 6))).show(ui, |ui| self.tab_strip(ui)); }
@@ -370,5 +438,6 @@ impl eframe::App for App {
         }
         self.editor(&ctx);
         self.preferences(&ctx);
+        self.leaving(&ctx);
     }
 }

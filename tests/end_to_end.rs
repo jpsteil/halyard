@@ -258,12 +258,41 @@ fn spool_changes_and_printer_messages() {
 }
 
 #[test]
+fn transactions_hold_until_they_end() {
+    let (mut a, mut b) = (Database::connect(&login("demo"), 3).unwrap(), Database::connect(&login("demo"), 3).unwrap());
+    let rows = |d: &mut Database| query(d, "select * from ledger", 0, 100).rows.len();
+    let add = |d: &mut Database| assert_eq!(d.run("insert into ledger values(1)", Kind::Other, 0, 0).unwrap(), [Outcome::Changed(1)]);
+    let n = rows(&mut b);
+    // At once, by default.
+    add(&mut a);
+    assert_eq!((rows(&mut a), rows(&mut b)), (n + 1, n + 1));
+    a.auto_commit(false).unwrap();
+    add(&mut a);
+    assert_eq!((rows(&mut a), rows(&mut b)), (n + 2, n + 1));
+    a.end(false).unwrap();
+    assert_eq!((rows(&mut a), rows(&mut b)), (n + 1, n + 1));
+    add(&mut a);
+    a.end(true).unwrap();
+    assert_eq!((rows(&mut a), rows(&mut b)), (n + 2, n + 2));
+    // A connection that goes away takes its changes with it.
+    add(&mut a);
+    drop(a);
+    assert_eq!(rows(&mut b), n + 2);
+    // Without a journal nothing can be held back, so the system refuses.
+    let old = |d: &mut Database| d.run("update oldfile set id = 2", Kind::Other, 0, 0);
+    assert!(old(&mut b).is_ok());
+    b.auto_commit(false).unwrap();
+    assert!(matches!(old(&mut b), Err(Failure::Sql(e)) if e.code == -7008));
+    b.auto_commit(true).unwrap();
+    assert!(old(&mut b).is_ok());
+}
+#[test]
 fn sql_catalog_and_cell_edits() {
     use halyard::{edit, ui::schema::What};
     let mut d = Database::connect(&login("demo"), 3).unwrap();
     let first = |r: halyard::host::database::Rows| r.rows.iter().map(|r| r[0].show().into_owned()).collect::<Vec<_>>();
     assert_eq!(first(query(&mut d, &What::Schemas.sql(), 0, 100)), ["DEMOLIB", "QSYS2"]);
-    assert_eq!(first(query(&mut d, &What::Tables("DEMOLIB".into()).sql(), 0, 100)).len(), 4);
+    assert_eq!(first(query(&mut d, &What::Tables("DEMOLIB".into()).sql(), 0, 100)).len(), 6);
     let cols = query(&mut d, &What::Columns("DEMOLIB".into(), "ORDERS".into()).sql(), 0, 100);
     assert_eq!(cols.rows[3].iter().map(|v| v.show().into_owned()).collect::<Vec<_>>(), ["AMOUNT", "DECIMAL", "9", "2", "Y", ""]);
     let r = query(&mut d, "select * from orders", 0, 6);

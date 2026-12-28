@@ -214,6 +214,28 @@ impl Database {
         match status(r)? { (0, _) | (_, 0..) => Ok(()), (_, rc) => Err(self.explain(rc)) }
     }
 
+    /// Whether each statement takes effect at once, or waits for `end`. Waiting
+    /// changes keep their rows locked; reading locks nothing either way.
+    pub fn auto_commit(&mut self, on: bool) -> Sql<()> {
+        // Isolation level *NONE, or *CHG, which this server numbers 2.
+        let (level, auto) = if on { (0u16, 0xE8) } else { (2, 0xD5) };
+        let r = self.call(request(0x1F80, RETURN | ATTRIBUTES).section(0x3824, &[auto]).section(0x380E, &level.to_be_bytes()))?;
+        match status(&r)? {
+            (0, _) | (7, 0..) => Ok(()),
+            (c, rc) => Err(Error::Host(format!("The system couldn't turn Auto-commit {} (class {c}, code {rc})", if on { "on" } else { "off" })).into()),
+        }
+    }
+    /// Keep or undo everything since the last time.
+    pub fn end(&mut self, commit: bool) -> Sql<()> {
+        // Giving up early would leave it unknown whether the changes were kept.
+        self.s.set_read_timeout(None).map_err(Error::from)?;
+        let start = Instant::now();
+        let r = self.call(request(if commit { 0x1807 } else { 0x1808 }, RETURN | SQLCA).section(0x380F, &[1]))?;
+        self.took = (start.elapsed(), Duration::ZERO);
+        self.s.set_read_timeout(Some(Duration::from_secs(60))).map_err(Error::from)?;
+        match status(&r)? { (0, _) => Ok(()), (_, rc) => Err(self.explain(rc)) }
+    }
+
     /// Run one statement. Queries skip `skip` rows, then return at most `limit`.
     pub fn run(&mut self, sql: &str, kind: Kind, skip: usize, limit: usize) -> Sql<Vec<Outcome>> {
         // Large queries can take a long time to produce their first row.

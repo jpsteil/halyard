@@ -82,6 +82,30 @@ pub fn verb(s: &str) -> String {
 }
 pub fn kind(s: &str) -> Kind { match verb(s).as_str() { "SELECT" | "WITH" | "VALUES" => Kind::Query, "CALL" => Kind::Call, _ => Kind::Other } }
 
+/// `Some(true)` for COMMIT and `Some(false)` for ROLLBACK, but not for
+/// ROLLBACK TO SAVEPOINT, which leaves the transaction open.
+pub fn ending(s: &str) -> Option<bool> {
+    let t = solid(s);
+    let mut w = t.iter().map(|t| s[t.1.clone()].to_ascii_uppercase()).skip_while(|w| w == "(");
+    let commit = match w.next()?.as_str() { "COMMIT" => true, "ROLLBACK" => false, _ => return None };
+    w.all(|w| matches!(w.as_str(), "WORK" | "HOLD" | ";")).then_some(commit)
+}
+/// Whether a statement can leave changes waiting for a COMMIT. System commands
+/// run outside the transaction, so they don't count.
+pub fn may_change(s: &str) -> bool {
+    let t = solid(s);
+    let text = |i: usize| t.get(i).map_or("", |t| &s[t.1.clone()]);
+    let is = |i: usize, w: &str| text(i).eq_ignore_ascii_case(w);
+    match verb(s).as_str() {
+        "" | "SET" | "DECLARE" | "SAVEPOINT" | "RELEASE" | "COMMIT" | "ROLLBACK" | "CONNECT" | "DISCONNECT" => false,
+        "SELECT" | "WITH" | "VALUES" => (0..t.len()).any(|i| ["FINAL", "NEW", "OLD"].iter().any(|w| is(i, w)) && is(i + 1, "TABLE") && text(i + 2) == "("),
+        "CALL" => !(0..t.len()).any(|i| text(i).trim_matches('"').eq_ignore_ascii_case("QCMDEXC")),
+        _ => true,
+    }
+}
+/// Whether a failure can leave part of the work done.
+pub fn many_steps(s: &str) -> bool { may_change(s) && (verb(s) == "CALL" || solid(s).iter().any(|t| s[t.1.clone()].eq_ignore_ascii_case("BEGIN")) && !matches!(verb(s).as_str(), "CREATE" | "ALTER")) }
+
 /// Uppercase words outside parentheses, with their positions.
 fn top(s: &str) -> Vec<(String, usize)> {
     let mut depth = 0i32;
@@ -359,6 +383,13 @@ mod tests {
         assert!(risk("delete from a where b=1", false).is_none() && risk("delete from a where b=1", true).is_some());
         assert!(risk("delete from a -- where b=1", false).is_some());
         assert!(risk("select 1 from a", true).is_none() && risk("insert into a values(1)", true).is_none());
+    }
+    #[test]
+    fn transactions() {
+        for (s, want) in [("commit", Some(true)), ("COMMIT WORK HOLD", Some(true)), ("/* x */ rollback -- y", Some(false)), ("rollback to savepoint a", None), ("select commit from a", None), ("", None)] { assert_eq!(ending(s), want, "{s}"); }
+        for s in ["insert into a values(1)", "update a set b=1", "drop table a", "call p()", "begin delete from a; end", "select * from final table(insert into a values(1))", "truncate a", "l: begin end"] { assert!(may_change(s), "{s}"); }
+        for s in ["select final from a", "with x as (select 1 from b) select * from x", "values 1", "set schema a", "declare global temporary table a (b int)", "call qsys2.qcmdexc('ADDLIBLE A')", "commit", " -- x"] { assert!(!may_change(s), "{s}"); }
+        assert!(many_steps("call p()") && many_steps("begin delete from a; end") && !many_steps("update a set b=1") && !many_steps("create trigger t after insert on a begin end"));
     }
     #[test]
     fn risks_below_the_surface() {
