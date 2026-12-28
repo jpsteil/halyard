@@ -76,3 +76,6 @@ tools/build-setup.sh
 ```
 
 The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's version of Linux or newer. The second makes `dist/halyard-setup-VERSION.exe` and needs the `nsis` package. It installs for the current user without an administrator, and `/S` installs it silently. Removing Halyard on either system leaves settings, saved queries and the SQL log in place. The version comes from `Cargo.toml`.
+
+## License
+MIT, see `LICENSE`. The Fira fonts are under the SIL Open Font License, see `assets/README.md`.
