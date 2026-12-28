@@ -1,4 +1,4 @@
-use halyard::host::{auth, files::Files, spool::{Action, Spool}, Login};
+use halyard::host::{auth, files::Files, secret::Secret, spool::{Action, Spool}, Login};
 use halyard::term::{session::{Options, Session, Status}, stream::Aid};
 use halyard::host::spool::{newest_first, Spooled};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ fn wait(s: &Session, what: &str, ok: impl Fn(&halyard::term::session::Shared) ->
 }
 fn login(user: &str) -> Login {
     let d = halyard::demo::start().unwrap();
-    Login { host: "127.0.0.1".into(), user: user.into(), password: "demo-only".into(), tls: false, pin: String::new(), ports: d.ports }
+    Login { host: "127.0.0.1".into(), user: user.into(), secret: std::sync::Arc::new(Secret::typed("demo-only".to_string())), tls: false, pin: String::new(), ports: d.ports, level: None }
 }
 
 #[test]
@@ -67,6 +67,26 @@ fn spool_list_preview_and_manage() {
 #[test]
 fn bad_password_is_explained() {
     assert_eq!(auth::sign_on(&login("wrong")).unwrap_err().to_string(), "Incorrect password");
+}
+
+#[test]
+fn a_downgraded_server_gets_no_proof() {
+    use halyard::{host::packet::{Packet, SIGNON}, net::Error};
+    use std::io::Read;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let rest = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        Packet::receive(&mut s).unwrap();
+        Packet::new(SIGNON, 0xF003, &[0; 4]).section(0x1103, &[7; 8]).section(0x1119, &[0]).send(&mut s).unwrap();
+        let mut v = vec![];
+        let _ = s.read_to_end(&mut v);
+        v
+    });
+    let mut who = login("demo");
+    (who.ports.signon, who.level) = (port, Some(3));
+    assert!(matches!(auth::sign_on(&who), Err(Error::Weaker { was: 3, now: 0 })));
+    assert!(rest.join().unwrap().is_empty());
 }
 
 #[test]

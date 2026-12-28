@@ -5,11 +5,14 @@ pub mod database;
 pub mod files;
 pub mod packet;
 pub mod scs;
+pub mod secret;
 pub mod spool;
 
-/// Where and how to reach a system's host servers. The password stays in memory only.
+/// Where and how to reach a system's host servers. Copies share one secret.
 #[derive(Clone)]
-pub struct Login { pub host: String, pub user: String, pub password: String, pub tls: bool, pub pin: String, pub ports: Ports }
+pub struct Login { pub host: String, pub user: String, pub secret: std::sync::Arc<secret::Secret>, pub tls: bool, pub pin: String, pub ports: Ports,
+    /// The password level this system used last time, if known.
+    pub level: Option<u8> }
 
 #[derive(Clone, Copy)]
 pub struct Ports { pub signon: u16, pub file: u16, pub print: u16, pub database: u16 }

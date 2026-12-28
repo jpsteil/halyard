@@ -436,6 +436,19 @@ pub fn trust(ui: &mut Ui, system: &str, fingerprint: &str, reason: &str) -> Opti
     })
 }
 
+/// Ask before a password is protected less well than last time. `Some(true)` goes on.
+pub fn weaker(ui: &mut Ui, system: &str, was: u8, now: u8) -> Option<bool> {
+    centered(ui, |ui| {
+        ui.set_max_width(620.0);
+        ui.heading(format!("{system} asked for weaker password protection"));
+        theme::dim(ui, format!("It used password level {was} before and now asks for level {now}. Your password hasn't been sent in any form."));
+        theme::dim(ui, "This is expected if an administrator lowered the system's password level (QPWDLVL). If not, something may be posing as your system, so check before going on.");
+        let no = theme::primary(ui, "Don't sign on").clicked();
+        let yes = ui.button("Sign on anyway").clicked();
+        if no { Some(false) } else { yes.then_some(true) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::key_legend;

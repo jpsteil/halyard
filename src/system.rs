@@ -13,6 +13,22 @@ pub fn alert(text: &str) {
     unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Halyard").as_ptr(), MB_OK | MB_ICONERROR) };
 }
 
+/// Keep passwords out of the files a crash can leave behind.
+#[cfg(not(windows))]
+pub fn no_crash_dumps() {
+    // One byte is too small for a dump file, and tells Linux not to start a crash reporter either.
+    let l = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+    // Safe: the call only reads `l`.
+    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &l) };
+}
+/// Reports leave out the heap. An administrator can still ask Windows for full dumps.
+#[cfg(windows)]
+pub fn no_crash_dumps() {
+    use windows_sys::Win32::System::ErrorReporting::{WerSetFlags, WER_FAULT_REPORTING_FLAG_NOHEAP};
+    // Safe: this only sets a flag for this program.
+    unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
+}
+
 /// Say so when Halyard crashes, rather than just closing.
 pub fn report_crashes() {
     if !cfg!(windows) { return; }

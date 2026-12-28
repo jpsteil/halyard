@@ -1,9 +1,9 @@
 //! Spooled file and IFS tabs. Network work runs on one worker thread per tab.
 use super::search::{Row, Search, Tally};
 use super::signon::{Gate, Grant};
-use super::terminal::trust;
+use super::terminal::{trust, weaker};
 use super::theme::{self, col, palette, primary, row, Col};
-use crate::host::{auth, command::{self, Change, Message}, database::{Database, Failure}, files::{Entry, Files}, spool::{Action, Spool, Spooled}, Login};
+use crate::host::{command::{self, Change, Message}, database::{Database, Failure}, files::{Entry, Files}, spool::{Action, Spool, Spooled}, Login};
 use crate::net::Error;
 use crate::{config::System, ebcdic, pdf, printing, system};
 use eframe::egui::*;
@@ -21,7 +21,7 @@ enum Ask { Connect(Login, Arc<Grant>), Spool(u64, String), Pages(Spooled), Act(S
 struct Sending { from: PathBuf, to: String, replace: bool }
 enum Got { Connected(String), Batch(u64, Vec<Spooled>), Listed(u64), Acted(Spooled, Action), Altered(Spooled, Change), Messages(Vec<Message>, Option<String>), Pages(Vec<String>, bool), Printers(Result<printing::Printers, String>), Printed(Result<String, String>), Dir(String, Vec<Entry>), Peek(Vec<u8>, bool), Note(String), Picked(Vec<PathBuf>), Progress(String), /// The folder on screen changed: what was done, what
     /// went wrong, and a path that is now another one.
-    Changed(String, Option<String>, Option<(String, String)>), Untrusted(String, String), SignOnFailed(String), Failed(String) }
+    Changed(String, Option<String>, Option<(String, String)>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String), Failed(String) }
 
 const PEEK: usize = 256 * 1024;
 
@@ -29,7 +29,7 @@ pub struct HostTab {
     pub system: System, pub kind: Kind,
     ask: Sender<Ask>, got: Receiver<Got>, tx: Sender<Got>,
     print: Option<PrintDialog>, printing: bool,
-    busy: bool, connected: bool, pub gate: Gate, error: Option<String>, note: Option<String>, untrusted: Option<(String, String)>,
+    busy: bool, connected: bool, pub gate: Gate, error: Option<String>, note: Option<String>, untrusted: Option<(String, String)>, weaker: Option<(u8, u8)>,
     search: Search,
     stop: Arc<Stopper>,
     /// Identifies the current list request; anything from an older one is ignored.
@@ -154,7 +154,7 @@ impl Worker {
         Ok(match a {
             Ask::Connect(l, g) => {
                 (self.login, self.spool, self.files, self.db) = (None, None, None, None);
-                let info = g.using(|| auth::sign_on(&l))?;
+                let info = g.sign_on(&l)?;
                 self.login = Some((l, g, info.password_level));
                 match self.kind { Kind::Spool => { self.spool()?; } Kind::Files => { self.files()?; } }
                 Got::Connected(info.version)
@@ -285,6 +285,7 @@ impl HostTab {
                     if !matches!(e, Error::Host(_)) { w.spool = None; w.files = None; }
                     match e {
                         Error::Untrusted { fingerprint, reason } => Got::Untrusted(fingerprint, reason),
+                        Error::Weaker { was, now } => Got::Weaker(was, now),
                         e if connecting || matches!(e, Error::Refused(_)) => Got::SignOnFailed(e.to_string()),
                         e => Got::Failed(e.to_string()),
                     }
@@ -293,7 +294,7 @@ impl HostTab {
                 ctx.request_repaint();
             }
         });
-        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error: None, note: None, untrusted: None, search: Search::default(),
+        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error: None, note: None, untrusted: None, weaker: None, search: Search::default(),
             stop, listing: 0, version: String::new(), loading: false, partial: false, sort: match kind { Kind::Spool => (CREATED, true), Kind::Files => (0, false) }, tally: Tally::default(), stale: true,
             owner: "*CURRENT".into(), spool: vec![], chosen: None, pages: vec![], page: 0, cut: false, confirm: false,
             dir: "/home".into(), path_edit: "/home".into(), entries: vec![], file: None, peek: None, as_ebcdic: false, task: None, picking: false, sending: false, change: None, inbox: None }
@@ -302,7 +303,7 @@ impl HostTab {
     pub fn update(&mut self, s: &System) {
         if self.connected { return; }
         if self.gate.user == self.system.user && !self.gate.private { self.gate.user = s.user.clone(); }
-        self.untrusted = None;
+        (self.untrusted, self.weaker) = (None, None);
         self.error = None;
         self.system = s.clone();
     }
@@ -312,7 +313,7 @@ impl HostTab {
         self.send(Ask::Connect(l, g));
     }
     /// Sign on with the system's shared sign-on, if this tab is waiting for one.
-    pub fn offer(&mut self, g: &Arc<Grant>) { if !self.connected && !self.busy && self.untrusted.is_none() && self.gate.take(g, &self.system) { self.sign_on(); } }
+    pub fn offer(&mut self, g: &Arc<Grant>) { if !self.connected && !self.busy && self.untrusted.is_none() && self.weaker.is_none() && self.gate.take(g, &self.system) { self.sign_on(); } }
     /// Stop loading and keep what has arrived.
     fn stop_loading(&mut self) {
         if !self.loading { return; }
@@ -414,6 +415,7 @@ impl HostTab {
                 }
                 Got::Note(n) => self.note = Some(n),
                 Got::Untrusted(f, r) => self.untrusted = Some((f, r)),
+                Got::Weaker(was, now) => self.weaker = Some((was, now)),
                 Got::SignOnFailed(e) => { self.connected = false; self.sending = false; self.partial |= std::mem::take(&mut self.loading); self.error = Some(e); }
                 Got::Failed(e) => {
                     self.sending = false;
@@ -430,6 +432,13 @@ impl HostTab {
             let ok = trust(ui, self.system.title(), &f, &r);
             if let Some(f) = &ok { self.untrusted = None; self.system.pin = f.clone(); self.sign_on(); }
             return ok;
+        }
+        if let Some((was, now)) = self.weaker {
+            if let Some(yes) = weaker(ui, self.system.title(), was, now) {
+                self.weaker = None;
+                if yes { self.system.level = Some(now); self.sign_on(); } else { self.gate.decline(); }
+            }
+            return None;
         }
         if !self.connected { self.login_form(ui); return None; }
         match self.kind { Kind::Spool => self.spool_view(ui), Kind::Files => self.files_view(ui) }

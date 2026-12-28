@@ -11,11 +11,13 @@ pub struct System {
     pub production: bool,
     /// Certificate fingerprint the user chose to trust.
     pub pin: String,
+    /// The password level this system used last; a weaker one needs the user's say-so.
+    pub level: Option<u8>,
     #[serde(skip)]
     pub ports: Option<Ports>,
 }
 impl Default for System {
-    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, production: false, pin: String::new(), ports: None } }
+    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, production: false, pin: String::new(), level: None, ports: None } }
 }
 impl System {
     pub fn title(&self) -> &str { if self.name.is_empty() { &self.host } else { &self.name } }

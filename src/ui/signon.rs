@@ -1,17 +1,21 @@
 //! One sign-on per system, shared by its spool, file and SQL tabs.
-//! Passwords are held in memory only.
+//! Passwords are held in memory only, and only until a system has said how it
+//! wants them scrambled; from then on just the scrambled form is kept.
 use super::terminal::centered;
 use super::theme::{self, palette, primary};
 use crate::config::System;
-use crate::host::Login;
+use crate::host::{auth::{self, SystemInfo}, secret::Secret, Login};
 use crate::net::Error;
 use eframe::egui::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use zeroize::Zeroizing;
 
-/// A user and password. Every tab using it holds the same one, so a refusal
+/// A user and their sign-on. Every tab using it holds the same one, so a refusal
 /// anywhere stops all of them from trying it again.
-pub struct Grant { pub user: String, password: String, refused: AtomicBool }
+pub struct Grant { pub user: String, secret: Arc<Secret>, refused: AtomicBool,
+    /// What the system said when this first signed on, and which system.
+    info: OnceLock<(String, bool, SystemInfo)> }
 impl Grant {
     pub fn live(&self) -> bool { !self.refused.load(Ordering::SeqCst) }
     /// Reach a server with this sign-on, unless it was already turned down:
@@ -22,30 +26,44 @@ impl Grant {
         if matches!(r, Err(Error::Refused(_))) { self.refused.store(true, Ordering::SeqCst); }
         r
     }
+    /// Check this sign-on with the system, once for all tabs. Each server a tab
+    /// goes on to use checks it again anyway.
+    pub fn sign_on(&self, l: &Login) -> Result<SystemInfo, Error> {
+        if let Some((_, _, i)) = self.info.get().filter(|i| i.0.eq_ignore_ascii_case(&l.host) && i.1 == l.tls) { return Ok(i.clone()); }
+        let i = self.using(|| auth::sign_on(l))?;
+        let _ = self.info.set((l.host.clone(), l.tls, i.clone()));
+        Ok(i)
+    }
 }
+/// Room for any password, so typing never leaves a copy behind in outgrown memory.
+fn blank() -> Zeroizing<String> { Zeroizing::new(String::with_capacity(1024)) }
 
 /// A tab's own side of signing on.
 pub struct Gate {
-    pub user: String, password: String,
+    pub user: String, password: Zeroizing<String>,
     /// Opened as someone else: neither shares its sign-on nor takes the shared one.
     pub private: bool,
     grant: Option<Arc<Grant>>,
     /// Signing on without having asked.
     quiet: bool, news: bool,
+    /// The password level just learned, for the system's settings.
+    pub level: Option<u8>,
 }
 impl Gate {
-    pub fn new(system: &System, private: bool) -> Gate { Gate { user: if private { String::new() } else { system.user.clone() }, password: String::new(), private, grant: None, quiet: false, news: false } }
+    pub fn new(system: &System, private: bool) -> Gate { Gate { user: if private { String::new() } else { system.user.clone() }, password: blank(), private, grant: None, quiet: false, news: false, level: None } }
     /// The sign-on that would be used if no password were typed.
     fn held(&self) -> Option<&Arc<Grant>> { self.grant.as_ref().filter(|g| g.live() && self.password.is_empty() && g.user.eq_ignore_ascii_case(self.user.trim())) }
     /// What to connect with: a typed password, else the sign-on already held.
     pub fn login(&mut self, s: &System) -> (Login, Arc<Grant>) {
         let held = self.held().cloned();
         self.quiet = held.is_some();
-        let g = held.unwrap_or_else(|| Arc::new(Grant { user: self.user.trim().into(), password: std::mem::take(&mut self.password), refused: AtomicBool::new(false) }));
+        let g = held.unwrap_or_else(|| Arc::new(Grant { user: self.user.trim().into(), secret: Arc::new(Secret::typed(std::mem::replace(&mut self.password, blank()))), refused: AtomicBool::new(false), info: OnceLock::new() }));
         self.grant = Some(g.clone());
-        (Login { host: s.host.clone(), user: g.user.clone(), password: g.password.clone(), tls: s.tls, pin: s.pin.clone(), ports: s.host_ports() }, g)
+        (Login { host: s.host.clone(), user: g.user.clone(), secret: g.secret.clone(), tls: s.tls, pin: s.pin.clone(), ports: s.host_ports(), level: s.level }, g)
     }
-    pub fn connected(&mut self) { self.news = true; if let Some(g) = &self.grant { self.user = g.user.clone(); } }
+    /// Let go of a sign-on the user decided not to use here.
+    pub fn decline(&mut self) { self.grant = None; }
+    pub fn connected(&mut self) { self.news = true; if let Some(g) = &self.grant { self.user = g.user.clone(); self.level = g.info.get().map(|i| i.2.password_level); } }
     /// Take the shared sign-on, unless this tab is meant for someone else or
     /// the user has started typing.
     pub fn take(&mut self, g: &Arc<Grant>, system: &System) -> bool {
@@ -84,6 +102,8 @@ impl Gate {
                     go = (ui.add_enabled_ui(!busy, |ui| primary(ui, "Sign on")).inner.clicked() || enter) && !busy;
                     if busy { ui.spinner(); }
                 });
+                // The box keeps what was typed for Undo, so make it forget.
+                if go { eframe::egui::text_edit::TextEditState::default().store(ui.ctx(), w.id); }
             });
         });
         go
@@ -130,7 +150,7 @@ mod tests {
     fn signed(s: &System, user: &str, private: bool) -> Gate {
         let mut g = Gate::new(s, private);
         g.user = user.into();
-        g.password = "x".into();
+        g.password = "x".to_string().into();
         g.login(s);
         g.connected();
         g
@@ -142,8 +162,8 @@ mod tests {
         let mut second = Gate::new(&s, false);
         assert!(second.take(&all.get(&s).unwrap(), &s));
         let (l, same_one) = second.login(&s);
-        assert_eq!((l.user.as_str(), l.password.as_str()), ("jim", "x"));
-        assert!(Arc::ptr_eq(&g, &same_one) && second.quiet);
+        assert_eq!(l.user, "jim");
+        assert!(Arc::ptr_eq(&g, &same_one) && Arc::ptr_eq(&l.secret, &g.secret) && second.quiet);
         assert!(all.get(&system("b")).is_none());
         all.forget(&s);
         assert!(all.get(&s).is_none());
@@ -159,7 +179,7 @@ mod tests {
         assert!(!all.uses(&s, &s, &other) && !Gate::new(&s, true).take(&all.get(&s).unwrap(), &s));
         // Half-typed details are left alone.
         let mut typing = Gate::new(&s, false);
-        typing.password = "ab".into();
+        typing.password = "ab".to_string().into();
         assert!(!typing.take(&all.get(&s).unwrap(), &s));
     }
     #[test]
@@ -172,6 +192,31 @@ mod tests {
         assert!(all.get(&s).is_none());
         let mut tried = false;
         assert!(matches!(g.using(|| { tried = true; Ok(()) }), Err(Error::Refused(_))) && !tried);
+    }
+    #[test]
+    fn the_system_is_asked_once() {
+        let d = crate::demo::start().unwrap();
+        let s = System { host: "127.0.0.1".into(), tls: false, ports: Some(d.ports), ..system("a") };
+        let mut gate = signed(&s, "JIM", false);
+        let (l, g) = gate.login(&s);
+        assert_eq!(g.sign_on(&l).unwrap().password_level, 3);
+        gate.connected();
+        assert_eq!(gate.level, Some(3));
+        // Nothing listens here, so a second question would fail.
+        let mut gone = l.clone();
+        gone.ports.signon = 1;
+        assert!(g.sign_on(&gone).is_ok());
+        assert!(g.sign_on(&Login { host: "localhost".into(), ..gone }).is_err());
+    }
+    #[test]
+    fn a_weaker_level_needs_a_yes() {
+        let d = crate::demo::start().unwrap();
+        let s = System { host: "127.0.0.1".into(), tls: false, ports: Some(d.ports), level: Some(4), ..system("a") };
+        let mut gate = signed(&s, "JIM", false);
+        let (l, g) = gate.login(&s);
+        assert!(matches!(g.sign_on(&l), Err(Error::Weaker { was: 4, now: 3 })) && g.live());
+        // Accepting it uses the password already typed; 2 and 3 protect it alike.
+        for level in [3, 2] { let (l, same) = gate.login(&System { level: Some(level), ..s.clone() }); assert!(Arc::ptr_eq(&g, &same) && g.sign_on(&l).is_ok()); }
     }
     #[test]
     fn edits_keep_the_sign_on_only_for_the_same_place() {

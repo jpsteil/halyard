@@ -128,6 +128,19 @@ impl App {
             }
         }
     }
+    /// Remember the password level each system uses, for everything on that host.
+    fn levels(&mut self) {
+        let mut changed = false;
+        for i in 0..self.tabs.len() {
+            let Some((host, level)) = self.tabs[i].gate().and_then(|(s, g)| Some((s.host.clone(), g.level.take()?))) else { continue };
+            for s in self.cfg.systems.iter_mut().filter(|s| s.host.eq_ignore_ascii_case(&host) && s.level != Some(level)) { s.level = Some(level); changed = true; }
+            for t in &mut self.tabs {
+                let s = match &mut t.view { View::Terminal(v) => &mut v.system, View::Host(v) => &mut v.system, View::Sql(v) => &mut v.system };
+                if s.host.eq_ignore_ascii_case(&host) { s.level = Some(level); }
+            }
+        }
+        if changed { self.save(); }
+    }
     fn edit(&mut self, index: Option<usize>) {
         let draft = index.map(|i| self.cfg.systems[i].clone()).unwrap_or_default();
         self.editor = Some(Editor { index, port: draft.port.to_string(), draft, remove: false });
@@ -306,8 +319,8 @@ impl App {
             for v in [&mut s.host, &mut s.name, &mut s.user, &mut s.device] { *v = v.trim().to_string(); }
             s.port = port.unwrap_or(992);
             let i = e.index.unwrap_or(self.cfg.systems.len());
-            // A trusted certificate belongs to one host only.
-            if self.cfg.systems.get(i).is_some_and(|old| old.host != s.host) { s.pin.clear(); }
+            // A trusted certificate and a password level belong to one host only.
+            match self.cfg.systems.get(i) { Some(old) if old.host == s.host => s.level = old.level, Some(_) => { s.pin.clear(); s.level = None; } None => {} }
             // Open tabs follow the edit, so Reconnect uses the new settings.
             if let Some(old) = self.cfg.systems.get(i) {
                 self.shared.edited(old, &s);
@@ -338,6 +351,7 @@ impl eframe::App for App {
         let p = palette(&ctx);
         // Take in background results first, so the bar and the view agree.
         for t in &mut self.tabs { match &mut t.view { View::Host(h) => h.poll(), View::Sql(q) => q.poll(), View::Terminal(_) => {} } }
+        self.levels();
         self.share();
         Panel::bottom("status").exact_size(32.0).frame(Frame::new().fill(p.side).inner_margin(Margin::symmetric(16, 3))).show(ui, |ui| self.status_bar(ui));
         Panel::left("systems").exact_size(216.0).resizable(false).frame(Frame::new().fill(p.side).inner_margin(16)).show(ui, |ui| self.sidebar(ui));

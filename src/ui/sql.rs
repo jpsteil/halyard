@@ -4,14 +4,14 @@ use super::grid::Grid;
 use super::hosts::{commas, count, create_new, downloads};
 use super::schema::{self, Browser, Pick, What};
 use super::signon::{Gate, Grant};
-use super::terminal::trust;
+use super::terminal::{trust, weaker};
 use super::theme::{self, col, medium, palette, primary, Col, Palette};
 use crate::config::{self, System};
 use crate::edit;
 use crate::export::Format;
 use crate::history::{Entry, Log, Saved};
 use crate::host::database::{known_ccsid, Canceller, Database, Failure, Outcome, Value};
-use crate::host::{auth, Login};
+use crate::host::Login;
 use crate::net::Error;
 use crate::sql::{self, Token};
 use crate::system::now;
@@ -30,7 +30,7 @@ const SCRIPT_ROWS: usize = 10_000;
 
 enum Ask { Connect(Login, Arc<Grant>), Run { run: u64, sql: String, skip: usize, rows: usize, count: bool }, Script { run: u64, list: Vec<String> }, Details { id: u64, sql: String }, Browse(What), Edit { run: u64, check: String, update: String } }
 struct Ran { sql: String, result: Result<Vec<Outcome>, Fault>, exec: f64, fetch: f64 }
-enum Got { Connected(String), Ran(u64, Ran), Total(u64, Result<u64, String>), Finished(u64, f64), CancelSent, Details(u64, Details), Browsed(What, Result<Vec<Vec<String>>, String>), Edited(u64, Ran), Saved(Result<String, String>), Untrusted(String, String), SignOnFailed(String) }
+enum Got { Connected(String), Ran(u64, Ran), Total(u64, Result<u64, String>), Finished(u64, f64), CancelSent, Details(u64, Details), Browsed(What, Result<Vec<Vec<String>>, String>), Edited(u64, Ran), Saved(Result<String, String>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String) }
 #[derive(Clone, Default)]
 struct Fault { text: String, help: String, cancelled: bool }
 /// Catalog facts about the tables in a query.
@@ -108,9 +108,9 @@ impl Worker {
         match a {
             Ask::Connect(l, g) => {
                 (self.login, self.db) = (None, None);
-                let go = |w: &mut Worker| -> Result<String, Error> { let i = g.using(|| auth::sign_on(&l))?; w.login = Some((l, g, i.password_level)); w.db()?; Ok(i.version) };
+                let go = |w: &mut Worker| -> Result<String, Error> { let i = g.sign_on(&l)?; w.login = Some((l, g, i.password_level)); w.db()?; Ok(i.version) };
                 let r = go(self);
-                self.say(match r { Ok(v) => Got::Connected(v), Err(Error::Untrusted { fingerprint, reason }) => Got::Untrusted(fingerprint, reason), Err(e) => Got::SignOnFailed(e.to_string()) });
+                self.say(match r { Ok(v) => Got::Connected(v), Err(Error::Untrusted { fingerprint, reason }) => Got::Untrusted(fingerprint, reason), Err(Error::Weaker { was, now }) => Got::Weaker(was, now), Err(e) => Got::SignOnFailed(e.to_string()) });
             }
             Ask::Run { run, sql, skip, rows, count } => {
                 let r = self.timed(run, sql.clone(), skip, rows, true);
@@ -229,7 +229,7 @@ pub struct SqlTab {
     pub system: System,
     ask: Sender<Ask>, got: Receiver<Got>, tx: Sender<Got>, link: Arc<Link>, ctx: Context,
     connected: bool, busy: Option<Instant>, cancelling: bool, looking: bool, saving: bool, run: u64, next: u64,
-    pub gate: Gate, version: String, error: Option<String>, note: Option<String>, untrusted: Option<(String, String)>,
+    pub gate: Gate, version: String, error: Option<String>, note: Option<String>, untrusted: Option<(String, String)>, weaker: Option<(u8, u8)>,
     text: String, /// Byte range of the selection, or the cursor twice.
     at: Range<usize>, focus: bool, select: Option<Range<usize>>,
     finding: bool, find: String, find_at: usize, find_focus: bool,
@@ -312,7 +312,7 @@ impl SqlTab {
         let mut error = None;
         let log = Log::open(file("sql-log.json"), &system.host).unwrap_or_else(|e| { error = Some(format!("The query log can't be read. {e}")); Log::default() });
         let saved = Saved::open(file("queries.json")).unwrap_or_else(|e| { error = Some(format!("Saved queries can't be read. {e}")); Saved::default() });
-        SqlTab { gate: Gate::new(&system, private), system, ask, got, tx, link, ctx: ctx.clone(), connected: false, busy: None, cancelling: false, looking: false, saving: false, run: 0, next: 0, version: String::new(), error, note: None, untrusted: None,
+        SqlTab { gate: Gate::new(&system, private), system, ask, got, tx, link, ctx: ctx.clone(), connected: false, busy: None, cancelling: false, looking: false, saving: false, run: 0, next: 0, version: String::new(), error, note: None, untrusted: None, weaker: None,
             text: String::new(), at: 0..0, focus: true, select: None, finding: false, find: String::new(), find_at: 0, find_focus: false, page_rows: 1000, show_all: false,
             pane: Pane::Results, items: vec![], shown: 0, script: None, paging: None, record: false, log, log_at: None, clear_log: false, saved, naming: None, confirm: None, browser: Browser::default(), asking: None, answers: BTreeMap::new(), cell: None }
     }
@@ -321,7 +321,7 @@ impl SqlTab {
         self.system.production = s.production;
         if self.connected { return; }
         if self.gate.user == self.system.user && !self.gate.private { self.gate.user = s.user.clone(); }
-        self.untrusted = None;
+        (self.untrusted, self.weaker) = (None, None);
         self.error = None;
         self.system = s.clone();
     }
@@ -332,7 +332,7 @@ impl SqlTab {
         let _ = self.ask.send(Ask::Connect(l, g));
     }
     /// Sign on with the system's shared sign-on, if this tab is waiting for one.
-    pub fn offer(&mut self, g: &Arc<Grant>) { if !self.connected && self.busy.is_none() && self.untrusted.is_none() && self.gate.take(g, &self.system) { self.sign_on(); } }
+    pub fn offer(&mut self, g: &Arc<Grant>) { if !self.connected && self.busy.is_none() && self.untrusted.is_none() && self.weaker.is_none() && self.gate.take(g, &self.system) { self.sign_on(); } }
     /// Start over signed off, keeping only what's in the editor.
     pub fn signed_off(&self, system: System, keep: bool) -> SqlTab {
         let mut t = SqlTab::open(system, keep, false, &self.ctx);
@@ -448,6 +448,7 @@ impl SqlTab {
                 Got::Connected(v) => { self.connected = true; self.version = v; self.gate.connected(); self.busy = None; self.focus = true; }
                 Got::SignOnFailed(e) => { self.connected = false; self.error = Some(e); self.busy = None; }
                 Got::Untrusted(f, r) => { self.untrusted = Some((f, r)); self.busy = None; }
+                Got::Weaker(was, now) => { self.weaker = Some((was, now)); self.busy = None; }
                 Got::Ran(run, r) if run == self.run => { let paged = self.paging.is_some(); let e = self.received(r); if !paged { entries.push(e); } }
                 Got::Total(run, n) if run == self.run => { let i = self.item_index(); if let Some(it) = i.and_then(|i| self.items.get_mut(i)) { it.total = Some(n); } }
                 Got::Finished(run, s) if run == self.run => { self.busy = None; if let Some(x) = &mut self.script { x.seconds = Some(s); } }
@@ -516,6 +517,13 @@ impl SqlTab {
             if let Some(f) = &ok { self.untrusted = None; self.system.pin = f.clone(); self.sign_on(); }
             return ok;
         }
+        if let Some((was, now)) = self.weaker {
+            if let Some(yes) = weaker(ui, self.system.title(), was, now) {
+                self.weaker = None;
+                if yes { self.system.level = Some(now); self.sign_on(); } else { self.gate.decline(); }
+            }
+            return None;
+        }
         if !self.connected {
             if self.gate.form(ui, &self.system, self.busy.is_some(), self.error.as_deref(), "To run SQL") { self.sign_on(); }
             return None;
@@ -567,6 +575,7 @@ impl SqlTab {
         if !self.text.trim().is_empty() { let t = self.text.trim_end(); let end = if t.ends_with(';') { "" } else { ";" }; self.text = format!("{t}{end}\n\n"); } else { self.text.clear(); }
         let from = self.text.len();
         self.text.push_str(text);
+        self.at = from..from;
         self.select = Some(from..from);
         self.focus = true;
     }
@@ -583,7 +592,7 @@ impl SqlTab {
             ui.add_space(8.0);
             if ui.add_enabled(some, Button::new("Format")).on_hover_text("Tidy the layout and keyword case").clicked() {
                 let f = sql::format(&self.text);
-                if f != self.text { self.text = f; self.select = Some(0..0); }
+                if f != self.text { self.text = f; self.at = 0..0; self.select = Some(0..0); }
             }
             if ui.selectable_label(self.browser.open, "Schemas").on_hover_text("Browse schemas, tables and columns").clicked() { self.browser.open = !self.browser.open; }
             let r = ui.button("Saved queries");

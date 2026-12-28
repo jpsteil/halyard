@@ -1,21 +1,22 @@
 [package]
 name = "halyard"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 
 [dependencies]
-des = "0.9.0"
+des = { version = "0.9.0", features = ["zeroize"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "clipboard", "persistence"] }
 getrandom = "0.4.4"
-hmac = "0.13.0"
+hmac = { version = "0.13.0", features = ["zeroize"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-sha1 = "0.11.0"
-sha2 = "0.11.3"
+sha1 = { version = "0.11.0", features = ["zeroize"] }
+sha2 = { version = "0.11.3", features = ["zeroize"] }
+zeroize = "1.9.2"
 
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland"] }
@@ -26,7 +27,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features"] }
 wgpu = { version = "30.0", default-features = false, features = ["dx12", "gles"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_System_Com", "Win32_System_ErrorReporting", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.dev.package."*"]
 opt-level = 2

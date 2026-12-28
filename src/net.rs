@@ -18,6 +18,9 @@ pub enum Error {
     Host(String),
     /// The system turned down the user or password.
     Refused(String),
+    /// The system wants a weaker password scheme than it used before, so
+    /// nothing was sent. These are password levels.
+    Weaker { was: u8, now: u8 },
 }
 impl From<io::Error> for Error { fn from(e: io::Error) -> Self { Error::Io(e) } }
 impl std::fmt::Display for Error {
@@ -27,6 +30,7 @@ impl std::fmt::Display for Error {
             Error::Untrusted { reason, .. } => write!(f, "Certificate not trusted: {reason}"),
             Error::Protocol(s) => write!(f, "Unexpected response: {s}"),
             Error::Host(s) | Error::Refused(s) => f.write_str(s),
+            Error::Weaker { was, now } => write!(f, "The system asked for password level {now}, weaker than the {was} it used before"),
         }
     }
 }

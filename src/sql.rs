@@ -66,6 +66,8 @@ pub fn statements(s: &str) -> Vec<Range<usize>> {
 }
 /// The statement under a byte position, or the one just before it.
 pub fn at_cursor(s: &str, at: usize) -> Option<Range<usize>> {
+    // The text may have been replaced since the cursor was placed.
+    let at = s.floor_char_boundary(at);
     let v = statements(s);
     let inside = v.iter().find(|r| r.start <= at && at <= r.end);
     // On the line where a statement ended, just past its semicolon, that one is meant.
@@ -242,6 +244,10 @@ mod tests {
         let at = |n: usize| at_cursor(s, n).map(|r| &s[r]);
         assert_eq!((at(0), at(9), at(10), at(19), at(20), at(s.len())), (Some("select 1"), Some("select 1"), Some("select 2"), Some("select 2"), Some("select 2"), Some("select 3")));
         assert_eq!(at_cursor("  ", 1), None);
+        // The cursor may be left over from longer text, or fall inside a character.
+        let old = "select    'é'    from    a";
+        let new = format(old);
+        for n in 0..=old.len() + 5 { assert_eq!(at_cursor(&new, n), Some(0..new.len())); }
         assert_eq!(at_cursor("\n\nselect 1", 0), Some(2..10));
     }
     #[test]
