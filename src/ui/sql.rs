@@ -1,0 +1,1139 @@
+//! SQL tab: an editor above, results below. One worker thread per tab keeps
+//! one database connection, so SET options and QTEMP last between statements.
+use super::grid::Grid;
+use super::hosts::{commas, count, create_new, downloads};
+use super::schema::{self, Browser, Pick, What};
+use super::signon::{Gate, Grant};
+use super::terminal::trust;
+use super::theme::{self, col, medium, palette, primary, Col, Palette};
+use crate::config::{self, System};
+use crate::edit;
+use crate::export::Format;
+use crate::history::{Entry, Log, Saved};
+use crate::host::database::{known_ccsid, Canceller, Database, Failure, Outcome, Value};
+use crate::host::{auth, Login};
+use crate::net::Error;
+use crate::sql::{self, Token};
+use crate::system::now;
+use eframe::egui::{text::{CCursor, CCursorRange, LayoutJob}, *};
+use std::collections::BTreeMap;
+use std::net::{Shutdown, TcpStream};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The most rows loaded by "Show all", and by each statement of a script.
+const ALL_ROWS: usize = 100_000;
+const SCRIPT_ROWS: usize = 10_000;
+
+enum Ask { Connect(Login, Arc<Grant>), Run { run: u64, sql: String, skip: usize, rows: usize, count: bool }, Script { run: u64, list: Vec<String> }, Details { id: u64, sql: String }, Browse(What), Edit { run: u64, check: String, update: String } }
+struct Ran { sql: String, result: Result<Vec<Outcome>, Fault>, exec: f64, fetch: f64 }
+enum Got { Connected(String), Ran(u64, Ran), Total(u64, Result<u64, String>), Finished(u64, f64), CancelSent, Details(u64, Details), Browsed(What, Result<Vec<Vec<String>>, String>), Edited(u64, Ran), Saved(Result<String, String>), Untrusted(String, String), SignOnFailed(String) }
+#[derive(Clone, Default)]
+struct Fault { text: String, help: String, cancelled: bool }
+/// Catalog facts about the tables in a query.
+#[derive(Clone, Default)]
+struct Details { /// Upper-case column name to the tables that have it.
+    owners: BTreeMap<String, String>, indexes: Vec<(String, Result<Vec<Index>, String>)> }
+#[derive(Clone)]
+struct Index { name: String, kind: &'static str, columns: Vec<String> }
+
+#[derive(Default)]
+struct Link { canceller: Mutex<Option<(Canceller, Arc<Grant>)>>, sock: Mutex<Option<TcpStream>>, /// The run that was asked to stop.
+    stopped: AtomicU64 }
+fn hold<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+impl Link {
+    /// Ask the system to end the statement; if it can't, drop the connection.
+    fn stop(self: &Arc<Self>, run: u64, done: impl FnOnce() + Send + 'static) {
+        self.stopped.store(run, Ordering::SeqCst);
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let c = hold(&me.canceller).clone();
+            if !c.is_some_and(|(c, g)| g.using(|| c.cancel()).is_ok()) { if let Some(s) = hold(&me.sock).as_ref() { let _ = s.shutdown(Shutdown::Both); } }
+            done();
+        });
+    }
+}
+
+struct Worker { link: Arc<Link>, tx: Sender<Got>, ctx: Context, login: Option<(Login, Arc<Grant>, u8)>, db: Option<Database> }
+impl Worker {
+    fn say(&self, g: Got) { let _ = self.tx.send(g); self.ctx.request_repaint(); }
+    fn stopped(&self, run: u64) -> bool { self.link.stopped.load(Ordering::SeqCst) == run }
+    fn db(&mut self) -> Result<&mut Database, Error> {
+        if self.db.is_none() {
+            let (l, g, n) = self.login.as_ref().ok_or(Error::Host("Sign on first".into()))?;
+            let d = g.using(|| Database::connect(l, *n))?;
+            *hold(&self.link.canceller) = d.canceller().map(|c| (c, g.clone()));
+            *hold(&self.link.sock) = d.socket().ok();
+            self.db = Some(d);
+        }
+        Ok(self.db.as_mut().unwrap())
+    }
+    fn run(&mut self, text: &str, skip: usize, rows: usize, page: bool) -> Result<Vec<Outcome>, Failure> {
+        let kind = sql::kind(text);
+        let d = self.db()?;
+        // Limiting the query itself lets the system stop early and pick a quicker plan.
+        if let Some(p) = sql::page(text, skip, rows + 1).filter(|_| page) {
+            match d.run(&p, kind, 0, rows) {
+                // The limit didn't suit this query, so run it as written.
+                Err(Failure::Sql(e)) if matches!(e.code, -104 | -199 | -29) => {}
+                r => return r,
+            }
+        }
+        d.run(text, kind, skip, rows)
+    }
+    fn timed(&mut self, run: u64, text: String, skip: usize, rows: usize, page: bool) -> Ran {
+        let start = Instant::now();
+        let fresh = self.db.is_none();
+        let r = if self.stopped(run) { Err(Failure::Link(Error::Host(String::new()))) } else { self.run(&text, skip, rows, page) };
+        let took = self.db.as_ref().map(|d| d.took).filter(|_| r.is_ok());
+        let (exec, fetch) = took.map_or((start.elapsed().as_secs_f64(), 0.0), |t| (t.0.as_secs_f64(), t.1.as_secs_f64()));
+        let result = r.map_err(|e| {
+            let lost = matches!(e, Failure::Link(_));
+            if lost { self.db = None; }
+            if let Failure::Link(Error::Refused(e)) = &e { self.say(Got::SignOnFailed(e.clone())); }
+            if self.stopped(run) { return Fault { text: "Cancelled".into(), help: if lost { "The connection was closed to stop it. The next statement opens a new one.".into() } else { String::new() }, cancelled: true }; }
+            match e {
+                Failure::Sql(s) => Fault { text: s.to_string(), help: if s.id.is_empty() { s.help } else { format!("{}: {}", s.id, s.help) }, cancelled: false },
+                Failure::Link(e) if fresh && self.db.is_none() => Fault { text: format!("Couldn't reach the database server. {e}"), ..Default::default() },
+                Failure::Link(e) => Fault { text: format!("The connection was lost. {e}"), help: "If this statement changes data, check whether it finished before running it again. The next statement opens a new connection, without QTEMP objects or SET options from this one.".into(), cancelled: false },
+            }
+        });
+        Ran { sql: text, result, exec, fetch }
+    }
+    fn handle(&mut self, a: Ask) {
+        let start = Instant::now();
+        match a {
+            Ask::Connect(l, g) => {
+                (self.login, self.db) = (None, None);
+                let go = |w: &mut Worker| -> Result<String, Error> { let i = g.using(|| auth::sign_on(&l))?; w.login = Some((l, g, i.password_level)); w.db()?; Ok(i.version) };
+                let r = go(self);
+                self.say(match r { Ok(v) => Got::Connected(v), Err(Error::Untrusted { fingerprint, reason }) => Got::Untrusted(fingerprint, reason), Err(e) => Got::SignOnFailed(e.to_string()) });
+            }
+            Ask::Run { run, sql, skip, rows, count } => {
+                let r = self.timed(run, sql.clone(), skip, rows, true);
+                let more = matches!(r.result.as_deref(), Ok([Outcome::Rows(r)]) if !r.complete);
+                self.say(Got::Ran(run, r));
+                // Rows are on screen before the count starts.
+                if let Some(q) = sql::count(&sql).filter(|_| more && count && !self.stopped(run)) {
+                    let n = self.timed(run, q, 0, 1, false).result.map_err(|e| e.text).and_then(|v| match &v[..] {
+                        [Outcome::Rows(r)] => r.rows.first().and_then(|r| r.first()).and_then(|v| v.show().parse().ok()).ok_or("The count wasn't a number".to_string()),
+                        _ => Err("The system returned no count".into()),
+                    });
+                    self.say(Got::Total(run, n));
+                }
+                self.say(Got::Finished(run, start.elapsed().as_secs_f64()));
+            }
+            Ask::Script { run, list } => {
+                for s in list {
+                    if self.stopped(run) || !self.login.as_ref().is_some_and(|l| l.1.live()) { break; }
+                    let r = self.timed(run, s, 0, SCRIPT_ROWS, true);
+                    self.say(Got::Ran(run, r));
+                }
+                self.say(Got::Finished(run, start.elapsed().as_secs_f64()));
+            }
+            Ask::Browse(w) => {
+                let r = self.timed(u64::MAX, w.sql(), 0, schema::MOST, false).result.map_err(|e| e.text);
+                let r = r.map(|v| v.into_iter().flat_map(|o| if let Outcome::Rows(r) = o { r.rows } else { vec![] }).map(|r| r.iter().map(|v| v.show().trim().to_string()).collect()).collect());
+                self.say(Got::Browsed(w, r));
+            }
+            Ask::Edit { run, check, update } => {
+                let refuse = |text: String| Ran { sql: update.clone(), result: Err(Fault { text, ..Default::default() }), exec: 0.0, fetch: 0.0 };
+                let r = match self.timed(run, check, 0, 1, false).result {
+                    Err(e) => Ran { result: Err(e), ..refuse(String::new()) },
+                    Ok(v) => match v.first() {
+                        Some(Outcome::Rows(r)) => match r.rows.first().and_then(|r| r.first()).map(|v| v.show().into_owned()).as_deref() {
+                            Some("1") => self.timed(run, update.clone(), 0, 0, false),
+                            Some("0") => refuse("Nothing was changed. This row isn't there as shown any more; run the query again to see it now.".into()),
+                            Some(n) => refuse(format!("Nothing was changed. {n} rows look exactly like this one, so it can't be changed by itself here.")),
+                            None => refuse("Nothing was changed. The system didn't say whether the row is there.".into()),
+                        },
+                        _ => refuse("Nothing was changed. The system didn't say whether the row is there.".into()),
+                    },
+                };
+                self.say(Got::Edited(run, r));
+                self.say(Got::Finished(run, start.elapsed().as_secs_f64()));
+            }
+            Ask::Details { id, sql } => { let d = self.details(&sql); self.say(Got::Details(id, d)); }
+        }
+    }
+    fn details(&mut self, text: &str) -> Details {
+        let tables: Vec<sql::Table> = sql::tables(text).into_iter().take(5).collect();
+        let q = |s: &str| s.replace('\'', "''");
+        let mut out = Details::default();
+        let ask = |w: &mut Worker, s: String, rows: usize| -> Result<Vec<Vec<String>>, String> {
+            match w.timed(u64::MAX, s, 0, rows, false).result { Ok(v) => Ok(v.into_iter().flat_map(|o| if let Outcome::Rows(r) = o { r.rows } else { vec![] }).map(|r| r.iter().map(|v| v.show().trim().to_string()).collect()).collect()), Err(e) => Err(e.text) }
+        };
+        if tables.len() > 1 {
+            let any = tables.iter().map(|(s, t)| match s { Some(s) => format!("(TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}')", q(s), q(t)), None => format!("TABLE_NAME = '{}'", q(t)) }).collect::<Vec<_>>().join(" OR ");
+            for r in ask(self, format!("SELECT DISTINCT TABLE_NAME, COLUMN_NAME FROM QSYS2.SYSCOLUMNS WHERE {any} ORDER BY TABLE_NAME"), 20_000).unwrap_or_default() {
+                let [t, c] = &r[r.len() - 2..] else { continue };
+                if !tables.iter().any(|x| x.1 == *t) { continue; }
+                let e = out.owners.entry(c.clone()).or_default();
+                if !e.split(" or ").any(|x| x == t) { if !e.is_empty() { e.push_str(" or "); } e.push_str(t); }
+            }
+        }
+        for (s, t) in &tables {
+            let within = s.as_ref().map(|s| format!(" AND I.TABLE_SCHEMA = '{}'", q(s))).unwrap_or_default();
+            let r = ask(self, format!("SELECT I.INDEX_SCHEMA, I.INDEX_NAME, I.IS_UNIQUE, K.COLUMN_NAME, K.ORDERING FROM QSYS2.SYSINDEXES I JOIN QSYS2.SYSKEYS K ON K.INDEX_SCHEMA = I.INDEX_SCHEMA AND K.INDEX_NAME = I.INDEX_NAME WHERE I.TABLE_NAME = '{}'{within} ORDER BY I.INDEX_SCHEMA, I.INDEX_NAME, K.ORDINAL_POSITION", q(t)), 200);
+            out.indexes.push((s.as_ref().map_or(t.clone(), |s| format!("{s}.{t}")), r.map(|rows| {
+                let mut v: Vec<Index> = vec![];
+                for r in rows {
+                    let [schema, name, unique, column, order] = &r[..] else { continue };
+                    let name = format!("{schema}.{name}");
+                    let column = if order == "D" { format!("{column} descending") } else { column.clone() };
+                    match v.last_mut() {
+                        Some(i) if i.name == name => i.columns.push(column),
+                        _ => v.push(Index { name, kind: match unique.as_str() { "U" | "V" | "Y" => "Unique", "E" => "Encoded vector", _ => "Allows duplicates" }, columns: vec![column] }),
+                    }
+                }
+                v
+            })));
+        }
+        out
+    }
+}
+
+enum Body { Grid(Box<Grid>), Message(String), Error(Fault) }
+struct Item { id: u64, sql: String, body: Body, /// Rows before the first one shown.
+    skip: usize, rows: usize, complete: bool, total: Option<Result<u64, String>>, paged: bool, exec: f64, fetch: f64, details: Option<Details>, asked: bool }
+impl Item {
+    fn grid(&self) -> Option<&Grid> { if let Body::Grid(g) = &self.body { Some(g) } else { None } }
+    fn known(&self) -> Option<u64> { if self.complete { Some((self.skip + self.grid()?.order.len()) as u64) } else { self.total.as_ref()?.as_ref().ok().copied() } }
+    fn pages(&self) -> Option<usize> { self.known().map(|n| (n as usize).div_ceil(self.rows.max(1)).max(1)) }
+    fn showing(&self) -> String {
+        let Some(g) = self.grid() else { return String::new() };
+        let n = g.order.len();
+        if n == 0 { return "No rows".into(); }
+        let (a, b) = (commas(self.skip as u64 + 1), commas((self.skip + n) as u64));
+        match self.known() {
+            Some(t) if self.skip == 0 && t == n as u64 => count(t, "row"),
+            Some(t) => format!("Rows {a} to {b} of {}", commas(t)),
+            None => format!("Rows {a} to {b}, more available"),
+        }
+    }
+    fn label(&self) -> String { sql::tables(&self.sql).first().map_or_else(|| sql::verb(&self.sql), |t| t.1.clone()) }
+}
+struct Step { sql: String, result: String, seconds: f64, /// Which item holds its rows.
+    item: Option<usize>, ok: bool }
+struct Script { steps: Vec<Step>, planned: usize, seconds: Option<f64> }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane { Results, Fields, Statistics, Log }
+struct Confirm { list: Vec<String>, why: Vec<(&'static str, String)> }
+struct Paging { item: usize, skip: usize, rows: usize }
+
+pub struct SqlTab {
+    pub system: System,
+    ask: Sender<Ask>, got: Receiver<Got>, tx: Sender<Got>, link: Arc<Link>, ctx: Context,
+    connected: bool, busy: Option<Instant>, cancelling: bool, looking: bool, saving: bool, run: u64, next: u64,
+    pub gate: Gate, version: String, error: Option<String>, note: Option<String>, untrusted: Option<(String, String)>,
+    text: String, /// Byte range of the selection, or the cursor twice.
+    at: Range<usize>, focus: bool, select: Option<Range<usize>>,
+    finding: bool, find: String, find_at: usize, find_focus: bool,
+    page_rows: usize, show_all: bool,
+    pane: Pane, items: Vec<Item>, shown: usize, script: Option<Script>, paging: Option<Paging>, record: bool,
+    log: Log, log_at: Option<usize>, clear_log: bool, saved: Saved, naming: Option<(String, bool)>, confirm: Option<Confirm>,
+    browser: Browser, asking: Option<Asking>, answers: BTreeMap<String, (String, edit::Kind)>, cell: Option<Cell>,
+}
+/// Values to fill in before these statements run.
+/// `focus` is the field to put the cursor in.
+struct Asking { list: Vec<String>, names: Vec<String>, focus: Option<usize>, wrong: Option<String> }
+/// The cell being edited: `row` counts in the data, not on screen.
+struct Cell { item: u64, table: String, row: usize, col: usize, text: String, null: bool, focused: bool, sent: Option<Value>, wrong: Option<String> }
+
+/// What a statement did, in words.
+fn did(text: &str, n: u64) -> String {
+    let v = sql::verb(text);
+    let past = match v.as_str() { "INSERT" => "inserted", "UPDATE" => "updated", "DELETE" => "deleted", _ => "affected" };
+    format!("{} {past}", count(n, "row"))
+}
+fn seconds(s: f64) -> String { if s < 10.0 { format!("{s:.3} s") } else if s < 120.0 { format!("{s:.1} s") } else { format!("{} min {:02} s", s as u64 / 60, s as u64 % 60) } }
+fn line(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for w in s.split_whitespace() { if out.chars().count() > max { out = out.chars().take(max).collect(); out.push('…'); break; } if !out.is_empty() { out.push(' '); } out.push_str(w); }
+    out
+}
+fn char_at(s: &str, byte: usize) -> usize { s[..byte.min(s.len())].chars().count() }
+fn byte_at(s: &str, ch: usize) -> usize { s.char_indices().nth(ch).map_or(s.len(), |c| c.0) }
+
+/// Case-insensitive matches as byte ranges.
+fn matches(s: &str, q: &str) -> Vec<Range<usize>> {
+    if q.is_empty() { return vec![]; }
+    let want: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
+    let hay: Vec<(usize, usize, char)> = s.char_indices().flat_map(|(i, c)| c.to_lowercase().map(move |l| (i, i + c.len_utf8(), l))).collect();
+    let mut out: Vec<Range<usize>> = vec![];
+    for w in hay.windows(want.len()) { if w.iter().zip(&want).all(|(a, b)| a.2 == *b) && out.last().is_none_or(|r| r.end <= w[0].0) { out.push(w[0].0..w[w.len() - 1].1); } }
+    out
+}
+fn colour(p: &Palette, t: Token, word: &str) -> Color32 {
+    use crate::term::screen::Color;
+    match t {
+        Token::Comment => p.dim, Token::Text => p.host(Color::Green), Token::Number => p.host(Color::Turquoise), Token::Quoted => p.host(Color::Yellow),
+        Token::Word if sql::keyword(word) => p.host(Color::Blue), _ => p.text,
+    }
+}
+fn highlight(s: &str, p: &Palette, hits: &[Range<usize>], now: usize, wrap: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap;
+    let font = FontId::monospace(14.0);
+    // Colouring a huge paste on every keystroke would lag.
+    let toks = if s.len() > 200_000 { vec![(Token::Space, 0..s.len())] } else { sql::tokens(s) };
+    for (k, r) in toks {
+        let color = colour(p, k, &s[r.clone()]);
+        let mut from = r.start;
+        for (i, h) in hits.iter().enumerate().filter(|(_, h)| h.start < r.end && h.end > r.start) {
+            let (a, b) = (h.start.max(r.start), h.end.min(r.end));
+            if a > from { job.append(&s[from..a], 0.0, TextFormat::simple(font.clone(), color)); }
+            job.append(&s[a..b], 0.0, TextFormat { background: p.accent.gamma_multiply(if i == now { 0.6 } else { 0.25 }), ..TextFormat::simple(font.clone(), color) });
+            from = b;
+        }
+        if from < r.end { job.append(&s[from..r.end], 0.0, TextFormat::simple(font.clone(), color)); }
+    }
+    job
+}
+
+impl Drop for SqlTab {
+    /// Closing a tab ends whatever it was running.
+    fn drop(&mut self) { if self.busy.is_some() && self.connected { self.link.stop(self.run, || {}); } }
+}
+
+impl SqlTab {
+    /// `keep` is false for the demo, which leaves nothing on disk.
+    pub fn open(system: System, keep: bool, private: bool, ctx: &Context) -> SqlTab {
+        let (ask, rx) = channel::<Ask>();
+        let (tx, got) = channel();
+        let link = Arc::new(Link::default());
+        let mut w = Worker { link: link.clone(), tx: tx.clone(), ctx: ctx.clone(), login: None, db: None };
+        std::thread::spawn(move || for a in rx { w.handle(a); });
+        let file = |n: &str| if keep { config::folder().map(|d| d.join(n)) } else { None };
+        let mut error = None;
+        let log = Log::open(file("sql-log.json"), &system.host).unwrap_or_else(|e| { error = Some(format!("The query log can't be read. {e}")); Log::default() });
+        let saved = Saved::open(file("queries.json")).unwrap_or_else(|e| { error = Some(format!("Saved queries can't be read. {e}")); Saved::default() });
+        SqlTab { gate: Gate::new(&system, private), system, ask, got, tx, link, ctx: ctx.clone(), connected: false, busy: None, cancelling: false, looking: false, saving: false, run: 0, next: 0, version: String::new(), error, note: None, untrusted: None,
+            text: String::new(), at: 0..0, focus: true, select: None, finding: false, find: String::new(), find_at: 0, find_focus: false, page_rows: 1000, show_all: false,
+            pane: Pane::Results, items: vec![], shown: 0, script: None, paging: None, record: false, log, log_at: None, clear_log: false, saved, naming: None, confirm: None, browser: Browser::default(), asking: None, answers: BTreeMap::new(), cell: None }
+    }
+    pub fn update(&mut self, s: &System) {
+        // Always take the production mark, even when signed on.
+        self.system.production = s.production;
+        if self.connected { return; }
+        if self.gate.user == self.system.user && !self.gate.private { self.gate.user = s.user.clone(); }
+        self.untrusted = None;
+        self.error = None;
+        self.system = s.clone();
+    }
+    fn sign_on(&mut self) {
+        let (l, g) = self.gate.login(&self.system);
+        self.busy = Some(Instant::now());
+        self.error = None;
+        let _ = self.ask.send(Ask::Connect(l, g));
+    }
+    /// Sign on with the system's shared sign-on, if this tab is waiting for one.
+    pub fn offer(&mut self, g: &Arc<Grant>) { if !self.connected && self.busy.is_none() && self.untrusted.is_none() && self.gate.take(g, &self.system) { self.sign_on(); } }
+    /// Start over signed off, keeping only what's in the editor.
+    pub fn signed_off(&self, system: System, keep: bool) -> SqlTab {
+        let mut t = SqlTab::open(system, keep, false, &self.ctx);
+        t.browser.open = self.browser.open;
+        (t.text, t.page_rows, t.show_all) = (self.text.clone(), self.page_rows, self.show_all);
+        t
+    }
+
+    // ---- running ----------------------------------------------------------
+
+    fn statement(&self) -> Option<Range<usize>> { sql::at_cursor(&self.text, self.at.start) }
+    /// The selection if there is one, else the statement at the cursor.
+    fn run_current(&mut self) {
+        let list: Vec<String> = if self.at.is_empty() { self.statement().map(|r| self.text[r].to_string()).into_iter().collect() } else { let s = &self.text[self.at.clone()]; sql::statements(s).into_iter().map(|r| s[r].to_string()).collect() };
+        self.consider(list);
+    }
+    fn run_all(&mut self) { let list = sql::statements(&self.text).into_iter().map(|r| self.text[r].to_string()).collect(); self.consider(list); }
+    fn consider(&mut self, list: Vec<String>) {
+        if self.busy.is_some() || self.cancelling || list.is_empty() { return; }
+        let mut names: Vec<String> = vec![];
+        for (n, _) in list.iter().flat_map(|s| edit::blanks(s)) { if !names.contains(&n) { names.push(n); } }
+        if !names.is_empty() { self.asking = Some(Asking { list, names, focus: Some(0), wrong: None }); return; }
+        self.weigh(list);
+    }
+    /// Start, or ask first if something in the list is risky.
+    fn weigh(&mut self, list: Vec<String>) {
+        let why: Vec<_> = list.iter().filter_map(|s| sql::risk(s, self.system.production).map(|w| (w, line(s, 160)))).collect();
+        if why.is_empty() { self.start(list); } else { self.confirm = Some(Confirm { list, why }); }
+    }
+    fn begin(&mut self) { self.run += 1; self.busy = Some(Instant::now()); self.error = None; self.note = None; }
+    fn start(&mut self, mut list: Vec<String>) {
+        self.begin();
+        (self.items, self.shown, self.script, self.paging, self.record) = (vec![], 0, None, None, false);
+        if self.pane != Pane::Statistics && self.pane != Pane::Fields { self.pane = Pane::Results; }
+        let _ = self.ask.send(if list.len() == 1 {
+            let rows = if self.show_all { ALL_ROWS } else { self.page_rows };
+            Ask::Run { run: self.run, sql: list.remove(0), skip: 0, rows, count: true }
+        } else {
+            self.script = Some(Script { steps: vec![], planned: list.len(), seconds: None });
+            self.pane = Pane::Results;
+            Ask::Script { run: self.run, list }
+        });
+    }
+    fn open_page(&mut self, skip: usize, rows: usize) {
+        if self.busy.is_some() || self.cancelling { return; }
+        let i = self.item_index();
+        let Some(it) = i.and_then(|i| self.items.get(i)) else { return };
+        let sql = it.sql.clone();
+        let count = it.total.is_none();
+        self.begin();
+        self.record = false;
+        self.paging = Some(Paging { item: i.unwrap_or(0), skip, rows });
+        let _ = self.ask.send(Ask::Run { run: self.run, sql, skip, rows, count });
+    }
+    fn cancel(&mut self) {
+        if self.busy.is_none() || self.cancelling { return; }
+        self.cancelling = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.link.stop(self.run, move || { let _ = tx.send(Got::CancelSent); ctx.request_repaint(); });
+    }
+    /// Which item is on screen; `None` for a script's summary.
+    fn item_index(&self) -> Option<usize> { if self.script.is_some() { self.shown.checked_sub(1) } else { Some(self.shown) }.filter(|i| *i < self.items.len()) }
+
+    fn received(&mut self, r: Ran) -> Entry {
+        let (date, time) = now();
+        let mut entry = Entry { time: format!("{date} {time}"), sql: r.sql.clone(), seconds: r.exec + r.fetch, rows: 0, error: None };
+        if let Some(pg) = self.paging.take() {
+            match r.result {
+                Ok(mut v) => if let (Some(it), Some(Outcome::Rows(d))) = (self.items.get_mut(pg.item), v.pop()) {
+                    (it.skip, it.rows, it.complete, it.exec, it.fetch) = (pg.skip, pg.rows, d.complete, r.exec, r.fetch);
+                    entry.rows = d.rows.len() as u64;
+                    if let Body::Grid(g) = &mut it.body { g.replace(Arc::new(d), pg.skip + 1); }
+                },
+                Err(e) => { self.error = Some(e.text.clone()); entry.error = Some(e.text); }
+            }
+            return entry;
+        }
+        let single = self.script.is_none();
+        let rows = if !single { SCRIPT_ROWS } else if self.show_all { ALL_ROWS } else { self.page_rows };
+        let add = |me: &mut SqlTab, body: Body, complete: bool| {
+            me.next += 1;
+            me.items.push(Item { id: me.next, sql: r.sql.clone(), body, skip: 0, rows, complete, total: None, paged: single && sql::kind(&r.sql) == crate::host::database::Kind::Query, exec: r.exec, fetch: r.fetch, details: None, asked: false });
+        };
+        let first = self.items.len();
+        let (mut said, mut ok) = (String::new(), true);
+        match r.result {
+            Ok(v) => {
+                let odd: Vec<u16> = { let mut o: Vec<u16> = v.iter().flat_map(|o| if let Outcome::Rows(d) = o { d.columns.iter().map(|c| c.ccsid).collect() } else { vec![] }).filter(|c| !known_ccsid(*c)).collect(); o.sort(); o.dedup(); o };
+                if !odd.is_empty() { self.error = Some(format!("Some text uses code page {}, which Halyard doesn't know. It was read as 037, so some characters may be wrong.", odd.iter().map(u16::to_string).collect::<Vec<_>>().join(", "))); }
+                for o in v {
+                    match o {
+                        Outcome::Rows(d) => {
+                            entry.rows += d.rows.len() as u64;
+                            said = format!("{} returned{}", count(entry.rows, "row"), if d.complete { "" } else { ", more available" });
+                            let c = d.complete;
+                            add(self, Body::Grid(Box::new(Grid::new(Arc::new(d), 1))), c);
+                        }
+                        Outcome::Changed(n) => { entry.rows = n; said = did(&r.sql, n); if single { add(self, Body::Message(said.clone()), true); } }
+                        Outcome::Done => { said = "Completed".into(); if single { add(self, Body::Message("Statement completed".into()), true); } }
+                    }
+                }
+            }
+            Err(e) => { ok = false; said = e.text.clone(); entry.error = Some(e.text.clone()); if single { add(self, Body::Error(e), true); } }
+        }
+        let item = (self.items.len() > first && ok).then_some(first);
+        if let Some(s) = &mut self.script { s.steps.push(Step { sql: r.sql.clone(), result: said, seconds: r.exec + r.fetch, item, ok }); }
+        entry
+    }
+    pub fn poll(&mut self) {
+        let mut entries = vec![];
+        while let Ok(g) = self.got.try_recv() {
+            match g {
+                Got::Connected(v) => { self.connected = true; self.version = v; self.gate.connected(); self.busy = None; self.focus = true; }
+                Got::SignOnFailed(e) => { self.connected = false; self.error = Some(e); self.busy = None; }
+                Got::Untrusted(f, r) => { self.untrusted = Some((f, r)); self.busy = None; }
+                Got::Ran(run, r) if run == self.run => { let paged = self.paging.is_some(); let e = self.received(r); if !paged { entries.push(e); } }
+                Got::Total(run, n) if run == self.run => { let i = self.item_index(); if let Some(it) = i.and_then(|i| self.items.get_mut(i)) { it.total = Some(n); } }
+                Got::Finished(run, s) if run == self.run => { self.busy = None; if let Some(x) = &mut self.script { x.seconds = Some(s); } }
+                Got::Ran(..) | Got::Total(..) | Got::Finished(..) => {}
+                Got::Browsed(w, r) => self.browser.received(w, r),
+                Got::Edited(run, r) if run == self.run => {
+                    let (date, time) = now();
+                    let changed = match &r.result { Ok(v) => v.iter().map(|o| if let Outcome::Changed(n) = o { *n } else { 0 }).sum(), Err(_) => 0 };
+                    let error = match &r.result { Ok(_) if changed == 1 => None, Ok(_) => Some(format!("The system says {} changed. Run the query again to check.", count(changed, "row"))), Err(e) => Some(e.text.clone()) };
+                    if let Some(mut c) = self.cell.take() {
+                        match (&error, c.sent.take()) {
+                            (None, Some(v)) => { if let Some(Body::Grid(g)) = self.items.iter_mut().find(|i| i.id == c.item).map(|i| &mut i.body) { g.put(c.row, c.col, v); } self.note = Some("Changed 1 cell".into()); }
+                            _ => { (c.wrong, c.focused) = (error.clone(), false); self.cell = Some(c); }
+                        }
+                    }
+                    entries.push(Entry { time: format!("{date} {time}"), sql: r.sql, seconds: r.exec + r.fetch, rows: changed, error });
+                }
+                Got::Edited(..) => {}
+                Got::CancelSent => self.cancelling = false,
+                Got::Details(id, d) => { self.looking = false; if let Some(i) = self.items.iter_mut().find(|i| i.id == id) { i.details = Some(d); } }
+                Got::Saved(r) => { self.saving = false; match r { Ok(n) => { self.note = Some(n); self.error = None; } Err(e) => { self.note = None; self.error = Some(format!("Couldn't save the file: {e}")); } } }
+            }
+        }
+        if !entries.is_empty() { if let Err(e) = self.log.add(entries) { self.error = Some(format!("The query log couldn't be saved. {e}")); } }
+    }
+
+    // ---- status bar -------------------------------------------------------
+
+    pub fn status_left(&mut self, ui: &mut Ui) {
+        let p = palette(ui.ctx());
+        if self.busy.is_some() || self.looking || self.saving { theme::status_busy(ui); }
+        if !self.connected { theme::status(ui, if self.busy.is_some() { "Signing on" } else { "Not signed on" }, p.dim); return; }
+        if let Some(t) = self.busy {
+            let what = if self.cancelling { "Cancelling".into() } else if let Some(s) = self.script.as_ref().filter(|s| s.steps.len() < s.planned) { format!("Running statement {} of {}", s.steps.len() + 1, s.planned) }
+                else if self.cell.is_some() { "Changing a cell".into() } else if self.paging.is_none() && !self.items.is_empty() { "Counting rows".into() } else { "Running".into() };
+            theme::status(ui, &format!("{what}, {} s", t.elapsed().as_secs()), p.text);
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        if let Some(it) = self.item_index().and_then(|i| self.items.get(i)) {
+            let said = match &it.body { Body::Grid(_) => it.showing(), Body::Message(m) => m.clone(), Body::Error(e) => if e.cancelled { "Cancelled".into() } else { "Failed".into() } };
+            theme::status(ui, &said, if matches!(it.body, Body::Error(_)) { p.bad } else { p.text });
+            if let Some(g) = it.grid() { if g.selected() > 1 { theme::status(ui, &format!("{} selected", commas(g.selected() as u64)), p.dim); } }
+            theme::status(ui, &seconds(it.exec + it.fetch), p.dim).on_hover_text("Time to run and to fetch these rows");
+        } else if let Some(s) = &self.script {
+            let bad = s.steps.iter().filter(|s| !s.ok).count();
+            theme::status(ui, &count(s.steps.len() as u64, "statement"), p.text);
+            if bad > 0 { theme::status(ui, &format!("{bad} failed"), p.bad); }
+            if let Some(t) = s.seconds { theme::status(ui, &seconds(t), p.dim); }
+        } else if self.busy.is_none() { theme::status(ui, "Ready", p.dim); }
+        if let Some(n) = &self.note { theme::status(ui, n, p.good).on_hover_text(n); }
+    }
+    pub fn status_right(&mut self, ui: &mut Ui) {
+        if !self.connected { return; }
+        let p = palette(ui.ctx());
+        if !self.version.is_empty() { theme::status(ui, &self.version, p.dim).on_hover_text("IBM i version"); }
+        theme::status(ui, &self.gate.user.trim().to_uppercase(), p.dim).on_hover_text("Signed on as");
+        theme::encryption(ui, self.system.tls);
+        if self.system.production { theme::status(ui, "Production", p.bad).on_hover_text("Halyard asks before every UPDATE, DELETE, MERGE, ALTER and DROP here."); }
+    }
+
+    // ---- drawing ----------------------------------------------------------
+
+    pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
+        if let Some((f, r)) = self.untrusted.clone() {
+            let ok = trust(ui, self.system.title(), &f, &r);
+            if let Some(f) = &ok { self.untrusted = None; self.system.pin = f.clone(); self.sign_on(); }
+            return ok;
+        }
+        if !self.connected {
+            if self.gate.form(ui, &self.system, self.busy.is_some(), self.error.as_deref(), "To run SQL") { self.sign_on(); }
+            return None;
+        }
+        self.keys(ui);
+        let p = palette(ui.ctx());
+        if self.browser.open {
+            let mut pick = None;
+            Panel::left(ui.scope_id().with("browser")).resizable(true).default_size(270.0).min_size(190.0).max_size(520.0).frame(Frame::new().fill(p.side).inner_margin(12)).show(ui, |ui| {
+                let ask = &self.ask;
+                pick = self.browser.show(ui, |w| { let _ = ask.send(Ask::Browse(w)); });
+            });
+            match pick { Some(Pick::Query(q)) => self.put(&q), Some(Pick::Insert(s)) => self.insert(&s), None => {} }
+        }
+        let half = (ui.available_height() * 0.38).max(150.0);
+        Panel::top(ui.scope_id().with("editor")).resizable(true).default_size(half).min_size(110.0).max_size((ui.available_height() - 180.0).max(120.0)).frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 16, right: 16, top: 12, bottom: 8 })).show(ui, |ui| self.editor(ui));
+        CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 16, right: 16, top: 8, bottom: 10 })).show(ui, |ui| self.results(ui));
+        self.dialogs(ui.ctx());
+        None
+    }
+    fn editor_id() -> Id { Id::unique("sql-editor") }
+    fn keys(&mut self, ui: &mut Ui) {
+        if self.confirm.is_some() || self.naming.is_some() || self.clear_log || self.asking.is_some() || self.cell.is_some() { return; }
+        let (mut all, mut one, mut esc, mut find) = (false, false, false, false);
+        ui.input_mut(|i| {
+            all = i.consume_key(Modifiers::COMMAND, Key::F5) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Enter);
+            one = i.consume_key(Modifiers::NONE, Key::F5) || i.consume_key(Modifiers::COMMAND, Key::Enter);
+            esc = i.key_pressed(Key::Escape);
+            find = i.consume_key(Modifiers::COMMAND, Key::F);
+        });
+        if all { self.run_all(); } else if one { self.run_current(); }
+        if find { (self.finding, self.find_focus) = (true, true); if !self.at.is_empty() && !self.text[self.at.clone()].contains('\n') { self.find = self.text[self.at.clone()].into(); } }
+        if esc && !Popup::is_any_open(ui.ctx()) {
+            if self.busy.is_some() { self.cancel(); } else if self.finding { self.finding = false; self.focus = true; } else { self.record = false; }
+        }
+    }
+    /// Put text at the cursor, or in place of the selection.
+    fn insert(&mut self, s: &str) {
+        let len = self.text.len();
+        let at = self.at.start.min(len)..self.at.end.min(len);
+        if !self.text.is_char_boundary(at.start) || !self.text.is_char_boundary(at.end) { return; }
+        self.text.replace_range(at.clone(), s);
+        let to = at.start + s.len();
+        self.select = Some(to..to);
+        self.focus = true;
+    }
+    fn put(&mut self, text: &str) {
+        // Added below what's there, so nothing typed is lost.
+        if !self.text.trim().is_empty() { let t = self.text.trim_end(); let end = if t.ends_with(';') { "" } else { ";" }; self.text = format!("{t}{end}\n\n"); } else { self.text.clear(); }
+        let from = self.text.len();
+        self.text.push_str(text);
+        self.select = Some(from..from);
+        self.focus = true;
+    }
+
+    fn editor(&mut self, ui: &mut Ui) {
+        let p = palette(ui.ctx());
+        let idle = self.busy.is_none() && !self.cancelling;
+        ui.horizontal_wrapped(|ui| {
+            let some = !self.text.trim().is_empty();
+            let label = if self.at.is_empty() { "Run" } else { "Run selection" };
+            if ui.add_enabled_ui(idle && some, |ui| primary(ui, label)).inner.on_hover_text("Run the marked statement (F5 or Ctrl+Enter)").clicked() { self.run_current(); }
+            if ui.add_enabled(idle && some, Button::new("Run all")).on_hover_text("Run every statement in order (Ctrl+F5)").clicked() { self.run_all(); }
+            if ui.add_enabled(self.busy.is_some() && !self.cancelling, Button::new("Cancel")).on_hover_text("Stop what's running (Esc)").clicked() { self.cancel(); }
+            ui.add_space(8.0);
+            if ui.add_enabled(some, Button::new("Format")).on_hover_text("Tidy the layout and keyword case").clicked() {
+                let f = sql::format(&self.text);
+                if f != self.text { self.text = f; self.select = Some(0..0); }
+            }
+            if ui.selectable_label(self.browser.open, "Schemas").on_hover_text("Browse schemas, tables and columns").clicked() { self.browser.open = !self.browser.open; }
+            let r = ui.button("Saved queries");
+            Popup::menu(&r).show(|ui| self.saved_menu(ui));
+            if ui.selectable_label(self.finding, "Find").on_hover_text("Find in the editor (Ctrl+F)").clicked() { self.finding = !self.finding; self.find_focus = self.finding; }
+            // These keep to the right, on a line of their own if there's no room.
+            if ui.available_size_before_wrap().x < 270.0 { ui.end_row(); }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(&mut self.show_all, "Show all").on_hover_text(format!("Load every row, up to {}", commas(ALL_ROWS as u64)));
+                ui.add_enabled_ui(!self.show_all, |ui| {
+                    let r = ui.add(DragValue::new(&mut self.page_rows).range(100..=10_000).speed(100.0).custom_formatter(|n, _| commas(n as u64)).custom_parser(|s| s.replace(',', "").parse().ok()));
+                    r.on_hover_text("Rows per page, 100 to 10,000. Drag, or click to type.").labelled_by(ui.label("Rows per page").id);
+                });
+            });
+        });
+        let hits = if self.finding { matches(&self.text, &self.find) } else { vec![] };
+        self.find_at = self.find_at.min(hits.len().saturating_sub(1));
+        if self.finding {
+            ui.horizontal(|ui| {
+                let r = ui.add(TextEdit::singleline(&mut self.find).id(Id::unique("sql-find")).hint_text("Find in editor").desired_width(240.0).margin(vec2(10.0, 6.0)));
+                if std::mem::take(&mut self.find_focus) { r.request_focus(); }
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let back = enter && ui.input(|i| i.modifiers.shift);
+                if enter { r.request_focus(); }
+                let mut step = if r.changed() { Some(0) } else { None };
+                let n = hits.len();
+                ui.add_enabled_ui(n > 0, |ui| {
+                    if ui.button("Previous").clicked() || back { step = Some((self.find_at + n.max(1) - 1) % n.max(1)); }
+                    if ui.button("Next").clicked() || (enter && !back) { step = Some((self.find_at + 1) % n.max(1)); }
+                });
+                theme::dim(ui, if self.find.is_empty() { String::new() } else if n == 0 { "Not found".into() } else { format!("{} of {n}", self.find_at + 1) });
+                if let Some(s) = step { self.find_at = s; if !r.changed() { self.select = hits.get(s).cloned(); } }
+            });
+        }
+        let marked = self.statement().filter(|_| self.at.is_empty());
+        let now = self.find_at;
+        let mut moved = None;
+        Frame::new().fill(p.screen).corner_radius(6).stroke(Stroke::new(1.0, if ui.memory(|m| m.has_focus(Self::editor_id())) { p.accent.gamma_multiply(0.7) } else { p.line })).show(ui, |ui| {
+            ScrollArea::vertical().id_salt("sql-text").auto_shrink(false).show(ui, |ui| {
+                let mut lay = |ui: &Ui, b: &dyn TextBuffer, w: f32| { let job = highlight(b.as_str(), &p, &hits, now, w); ui.fonts_mut(|f| f.layout_job(job)) };
+                let room = ui.available_height();
+                let before = self.text.len();
+                // Keep Ctrl+Enter from also typing a line break.
+                let out = TextEdit::multiline(&mut self.text).id(Self::editor_id()).frame(Frame::NONE.inner_margin(Margin { left: 16, right: 10, top: 10, bottom: 10 })).hint_text("Write SQL here. Separate statements with semicolons.")
+                    .font(FontId::monospace(14.0)).desired_width(f32::INFINITY).min_size(vec2(0.0, room)).lock_focus(true).layouter(&mut lay).show(ui);
+                if out.response.response.changed() && self.text.len() != before { self.note = None; }
+                if let Some(c) = out.cursor_range { let r = c.as_sorted_char_range(); let v = byte_at(&self.text, r.start.0)..byte_at(&self.text, r.end.0); if v != self.at { self.at = v; ui.ctx().request_repaint(); } }
+                // A bar beside the statement that Run would use.
+                if let Some(m) = marked.filter(|m| m.end <= self.text.len()) {
+                    let y = |b: usize| out.galley.pos_from_cursor(CCursor::new(char_at(&self.text, b)));
+                    let (a, b) = (y(m.start), y(m.end));
+                    let x = out.galley_pos.x - 8.0;
+                    ui.painter().line_segment([pos2(x, out.galley_pos.y + a.top() + 1.0), pos2(x, out.galley_pos.y + b.bottom() - 1.0)], Stroke::new(2.5, p.accent));
+                }
+                if let Some(s) = self.select.take() {
+                    let (a, b) = (char_at(&self.text, s.start), char_at(&self.text, s.end));
+                    let mut st = out.state.clone();
+                    st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+                    st.store(ui.ctx(), Self::editor_id());
+                    self.at = s.clone();
+                    moved = Some(out.galley.pos_from_cursor(CCursor::new(a)).translate(out.galley_pos.to_vec2()));
+                    ui.ctx().request_repaint();
+                }
+                if let Some(r) = moved { ui.scroll_to_rect(r.expand(20.0), None); }
+                if std::mem::take(&mut self.focus) { out.response.response.request_focus(); }
+            });
+        });
+    }
+    fn saved_menu(&mut self, ui: &mut Ui) {
+        ui.set_min_width(240.0);
+        if ui.add_enabled(!self.text.trim().is_empty(), Button::new("Save this query as…")).clicked() { self.naming = Some((String::new(), false)); }
+        if self.saved.queries.is_empty() { return; }
+        ui.separator();
+        let (mut open, mut remove) = (None, None);
+        ScrollArea::vertical().max_height(320.0).show(ui, |ui| for (n, s) in &self.saved.queries {
+            ui.horizontal(|ui| {
+                if ui.add(Button::new(n.as_str()).truncate().min_size(vec2(170.0, 0.0))).on_hover_text(line(s, 200)).clicked() { open = Some(s.clone()); ui.close(); }
+                let ask = ui.scope_id().with(("remove", n));
+                let sure = ui.data(|d| d.get_temp::<bool>(ask)).unwrap_or(false);
+                if ui.button(RichText::new(if sure { "Confirm" } else { "Remove" }).small()).clicked() { if sure { remove = Some(n.clone()); } ui.data_mut(|d| d.insert_temp(ask, !sure)); }
+            });
+        });
+        if let Some(s) = open { self.put(&s); }
+        if let Some(n) = remove { if let Err(e) = self.saved.remove(&n) { self.error = Some(e); } }
+    }
+
+    fn results(&mut self, ui: &mut Ui) {
+        let p = palette(ui.ctx());
+        if let Some(e) = &self.error { ui.add(Label::new(RichText::new(e).color(p.bad)).wrap()); }
+        let at = self.item_index();
+        ui.horizontal(|ui| {
+            for (v, l) in [(Pane::Results, "Results"), (Pane::Fields, "Fields"), (Pane::Statistics, "Statistics"), (Pane::Log, "Log")] {
+                if ui.selectable_label(self.pane == v, l).clicked() { self.pane = v; if v == Pane::Log { self.refresh_log(); } }
+            }
+            if self.pane == Pane::Results && at.is_some_and(|i| self.items[i].grid().is_some()) {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.tools(ui, at.unwrap_or(0)));
+            }
+        });
+        if self.pane != Pane::Log && (self.script.is_some() || self.items.len() > 1) {
+            ScrollArea::horizontal().id_salt("sets").auto_shrink([false, true]).show(ui, |ui| ui.horizontal(|ui| {
+                let base = self.script.is_some() as usize;
+                if base == 1 && ui.selectable_label(self.shown == 0, "Summary").clicked() { self.shown = 0; self.record = false; }
+                for i in 0..self.items.len() { if ui.selectable_label(self.shown == i + base, format!("{}: {}", i + 1, line(&self.items[i].label(), 24))).on_hover_text(line(&self.items[i].sql, 300)).clicked() { self.shown = i + base; self.record = false; } }
+            }));
+        }
+        ui.add_space(2.0);
+        let at = self.item_index();
+        // Catalog lookups wait until someone wants to see them.
+        if let Some(it) = at.and_then(|i| self.items.get_mut(i)).filter(|i| matches!(i.body, Body::Grid(_)) && !i.asked) {
+            if matches!(self.pane, Pane::Fields | Pane::Statistics) && self.busy.is_none() { it.asked = true; self.looking = true; let _ = self.ask.send(Ask::Details { id: it.id, sql: it.sql.clone() }); }
+        }
+        match (self.pane, at) {
+            (Pane::Log, _) => self.log_view(ui),
+            (Pane::Results, None) if self.script.is_some() => self.summary(ui),
+            (Pane::Results, Some(i)) => self.result(ui, i),
+            (Pane::Fields, Some(i)) => self.fields(ui, i),
+            (Pane::Statistics, None) if self.script.is_some() => self.script_statistics(ui),
+            (Pane::Statistics, Some(i)) => self.statistics(ui, i),
+            (Pane::Fields, None) if self.script.is_some() => { theme::dim(ui, "Choose one of the results above to see its columns."); }
+            _ => { ui.add_space(24.0); ui.vertical_centered(|ui| theme::dim(ui, if self.busy.is_some() { "Running" } else { "Run a statement to see its results here." })); }
+        }
+    }
+    /// Search, copy and save, laid out from the right.
+    fn tools(&mut self, ui: &mut Ui, i: usize) {
+        let mut save = None;
+        let it = &mut self.items[i];
+        let partial = it.known() != it.grid().map(|g| g.order.len() as u64);
+        let Body::Grid(g) = &mut it.body else { return };
+        let has = !g.order.is_empty();
+        let n = g.order.len() as u64;
+        let r = ui.add_enabled(!self.saving, Button::new("Save as"));
+        Popup::menu(&r).align(RectAlign::BOTTOM_END).show(|ui| {
+            ui.set_min_width(200.0);
+            theme::dim(ui, if partial { format!("The {} shown", count(n, "row")) } else { count(n, "row") });
+            for f in Format::ALL { if ui.button(f.label()).clicked() { save = Some(f); } }
+        });
+        let r = ui.add_enabled(has, Button::new("Copy"));
+        Popup::menu(&r).align(RectAlign::BOTTOM_END).show(|ui| {
+            ui.set_min_width(200.0);
+            theme::dim(ui, if g.selected() > 0 { format!("{} selected", count(g.selected() as u64, "row")) } else { "All rows shown".into() });
+            for (l, h) in [("With headings", true), ("Without headings", false)] { if ui.button(l).clicked() { let n = g.copy(ui.ctx(), h); self.note = Some(format!("Copied {}", count(n as u64, "row"))); } }
+        });
+        ui.add_space(6.0);
+        let found = g.found();
+        ui.add_enabled_ui(found > 0, |ui| { if ui.button("Next").clicked() { g.step(false); } if ui.button("Previous").clicked() { g.step(true); } });
+        if !g.find.trim().is_empty() { theme::dim(ui, if found == 0 { "Not found".into() } else { format!("{} of {}", commas(g.hit as u64 + 1), commas(found as u64)) }); }
+        let r = ui.add(TextEdit::singleline(&mut g.find).id(Id::unique("sql-rows-find")).hint_text("Search these rows").desired_width(170.0).margin(vec2(10.0, 6.0)));
+        g.searched();
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { g.step(ui.input(|i| i.modifiers.shift)); r.request_focus(); }
+        if let Some(f) = save { self.save(ui.ctx(), i, f); }
+    }
+    fn save(&mut self, ctx: &Context, i: usize, f: Format) {
+        let it = &self.items[i];
+        let Some(g) = it.grid() else { return };
+        let (d, order) = (g.data.clone(), g.order.clone());
+        let (date, time) = now();
+        let to = downloads(&format!("{}-{date}-{}.{}", it.label().to_lowercase(), time.replace(':', ""), f.extension()));
+        let of = match it.known() { Some(t) if t == order.len() as u64 => count(t, "row"), Some(t) => format!("{} of {}", commas(order.len() as u64), count(t, "row")), None => format!("the {} shown", count(order.len() as u64, "row")) };
+        self.saving = true;
+        self.note = None;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = f.write(&d, &order).and_then(|b| {
+                let (path, mut w) = create_new(to).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut w, &b).map_err(|e| { let _ = std::fs::remove_file(&path); e.to_string() })?;
+                Ok(format!("Saved {of} to {}", path.display()))
+            });
+            let _ = tx.send(Got::Saved(r));
+            ctx.request_repaint();
+        });
+    }
+
+    fn result(&mut self, ui: &mut Ui, i: usize) {
+        let p = palette(ui.ctx());
+        match &self.items[i].body {
+            Body::Message(m) => { ui.add_space(10.0); ui.label(RichText::new(m).size(17.0)); theme::dim(ui, line(&self.items[i].sql, 300)); return; }
+            Body::Error(e) => { let e = e.clone(); ScrollArea::vertical().auto_shrink(false).show(ui, |ui| fault(ui, &e, &self.items[i].sql)); return; }
+            Body::Grid(_) => {}
+        }
+        if self.record { Panel::right(ui.scope_id().with("record")).resizable(true).default_size(380.0).min_size(240.0).frame(Frame::new().fill(p.side).corner_radius(6).inner_margin(12)).show(ui, |ui| self.record_view(ui, i)); }
+        let it = &self.items[i];
+        let idle = self.busy.is_none() && !self.cancelling;
+        let mut go = None;
+        Panel::bottom(ui.scope_id().with("pager")).exact_size(40.0).show_separator_line(false).frame(Frame::new().inner_margin(Margin { top: 6, ..Margin::ZERO })).show(ui, |ui| ui.horizontal(|ui| {
+            let (n, rows) = (it.grid().map_or(0, |g| g.order.len()), it.rows);
+            let page = it.skip / rows.max(1);
+            let pages = it.pages();
+            if it.paged && (it.skip > 0 || !it.complete) {
+                let more = !it.complete;
+                if ui.add_enabled(idle && it.skip > 0, Button::new("First")).clicked() { go = Some(0); }
+                if ui.add_enabled(idle && it.skip > 0, Button::new("Previous")).clicked() { go = Some(it.skip.saturating_sub(rows)); }
+                theme::dim(ui, match pages { Some(t) => format!("Page {} of {}", commas(page as u64 + 1), commas(t as u64)), None => format!("Page {}", commas(page as u64 + 1)) });
+                if ui.add_enabled(idle && more, Button::new("Next")).clicked() { go = Some(it.skip + n); }
+                let last = ui.add_enabled(idle && more && pages.is_some(), Button::new("Last"));
+                let last = if let Some(Err(e)) = &it.total { last.on_disabled_hover_text(format!("The rows couldn't be counted. {e}")) } else { last };
+                if last.clicked() { go = pages.map(|t| (t - 1) * rows); }
+            }
+            theme::dim(ui, if !it.paged && !it.complete { format!("The first {} only", count(n as u64, "row")) } else { it.showing() });
+        }));
+        if let Some(s) = go { let r = it.rows; self.open_page(s, r); }
+        CentralPanel::default().frame(Frame::new().fill(p.screen).stroke(Stroke::new(1.0, p.line)).inner_margin(1)).show(ui, |ui| {
+            let Item { body: Body::Grid(g), sql, .. } = &mut self.items[i] else { return };
+            if g.editable.is_empty() { let ok = edit::table(sql).is_some(); g.editable = g.data.columns.iter().map(|c| ok && edit::can_edit(c)).collect(); }
+            if g.show(ui) { self.record = true; let at = g.current; g.go(at); }
+            if g.order.is_empty() { ui.put(ui.max_rect().shrink(60.0), Label::new(RichText::new("No rows").color(p.dim))); }
+            if let Some(c) = g.edit.take() { let at = g.current; self.edit_cell(i, at, c); }
+        });
+    }
+    /// One row, a line per column.
+    fn record_view(&mut self, ui: &mut Ui, i: usize) {
+        let p = palette(ui.ctx());
+        let first = self.items[i].skip as u64;
+        let Body::Grid(g) = &mut self.items[i].body else { return };
+        let n = g.order.len();
+        if n == 0 { self.record = false; return; }
+        let at = g.current.min(n - 1);
+        let mut to = None;
+        let typing = ui.memory(|m| m.focused()).is_some_and(|f| f != ui.scope_id()) && ui.ctx().egui_wants_keyboard_input() && ui.ctx().text_edit_focused();
+        if !typing { ui.input_mut(|k| {
+            if k.consume_key(Modifiers::NONE, Key::ArrowLeft) { to = Some(at.saturating_sub(1)); }
+            if k.consume_key(Modifiers::NONE, Key::ArrowRight) { to = Some(at + 1); }
+            if k.consume_key(Modifiers::NONE, Key::Home) { to = Some(0); }
+            if k.consume_key(Modifiers::NONE, Key::End) { to = Some(n - 1); }
+        }); }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Record {} of {}", commas(at as u64 + 1), commas(n as u64))).family(medium()));
+            if first > 0 { theme::dim(ui, format!("row {}", commas(first + at as u64 + 1))); }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| if ui.button("Close").clicked() { self.record = false; });
+        });
+        ui.horizontal(|ui| {
+            for (l, t, on) in [("First", 0, at > 0), ("Previous", at.saturating_sub(1), at > 0), ("Next", at + 1, at + 1 < n), ("Last", n - 1, at + 1 < n)] { if ui.add_enabled(on, Button::new(l)).clicked() { to = Some(t); } }
+        });
+        let d = g.data.clone();
+        let row = &d.rows[g.order[at]];
+        let (can, mut change) = (g.editable.clone(), None);
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| for (n, (c, v)) in d.columns.iter().zip(row).enumerate() {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&c.name).small().color(p.dim)).on_hover_text(c.type_name());
+                if can.get(n).copied().unwrap_or(false) && ui.add(Button::new(RichText::new("Edit").small().color(p.accent)).frame(false).small()).on_hover_text(format!("Change {}", c.name)).clicked() { change = Some(n); }
+            });
+            let s = v.show();
+            let long = s.chars().count() > 20_000;
+            let t = match v { Value::Null => RichText::new("null").color(p.dim), _ if long => RichText::new(s.chars().take(20_000).collect::<String>() + "…"), _ => RichText::new(if s.is_empty() { " " } else { &s }) };
+            ui.add(Label::new(t).wrap().selectable(true));
+            if long && ui.button("Copy the whole value").clicked() { ui.ctx().copy_text(s.into_owned()); }
+            ui.add_space(7.0);
+        });
+        if let Some(t) = to { g.go(t); }
+        if let Some(c) = change { self.edit_cell(i, at, c); }
+    }
+    fn edit_cell(&mut self, i: usize, at: usize, col: usize) {
+        if self.busy.is_some() || self.cancelling { return; }
+        let it = &self.items[i];
+        let (Some(g), Some(table)) = (it.grid(), edit::table(&it.sql)) else { return };
+        let Some(&row) = g.order.get(at) else { return };
+        let v = &g.data.rows[row][col];
+        self.cell = Some(Cell { item: it.id, table, row, col, text: v.show().into_owned(), null: *v == Value::Null, focused: false, sent: None, wrong: None });
+    }
+    fn cell_dialog(&mut self, ctx: &Context) {
+        let Some(mut c) = self.cell.take() else { return };
+        let Some(d) = self.items.iter().find(|i| i.id == c.item).and_then(Item::grid).map(|g| g.data.clone()) else { return };
+        let (Some(column), Some(row)) = (d.columns.get(c.col), d.rows.get(c.row)) else { return };
+        let p = palette(ctx);
+        let (mut go, mut no) = (false, false);
+        let new = if c.null { Ok(Value::Null) } else { edit::typed(column, &c.text) };
+        let sql = new.clone().and_then(|v| edit::change(&c.table, &d.columns, row, c.col, &v));
+        let same = new.as_ref().is_ok_and(|v| *v == row[c.col]);
+        let busy = self.busy.is_some();
+        let m = Modal::new(Id::unique("sql-cell")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading(format!("Change {}", column.name));
+            if self.system.production { ui.colored_label(p.bad, format!("{} is a production system.", self.system.title())); }
+            theme::dim(ui, format!("{} in {}. It was {}.", column.type_name(), c.table, match &row[c.col] { Value::Null => "null".into(), v if v.show().is_empty() => "empty".into(), v => format!("\"{}\"", line(&v.show(), 80)) }));
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.add_enabled_ui(!c.null, |ui| {
+                    let e = if column.numeric() { TextEdit::singleline(&mut c.text) } else { { let rows = if c.text.len() > 60 { 5 } else { 1 }; TextEdit::multiline(&mut c.text).desired_rows(rows) } };
+                    let r = ui.add(e.id(Id::unique("sql-cell-value")).desired_width(f32::INFINITY).margin(vec2(10.0, 7.0)));
+                    if !std::mem::replace(&mut c.focused, true) && !c.null { r.request_focus(); }
+                });
+                if column.nullable() { ui.checkbox(&mut c.null, "Null").on_hover_text("No value at all, which isn't the same as empty text"); }
+            });
+            match &sql {
+                Ok((_, u)) => {
+                    theme::dim(ui, "This will run:");
+                    ScrollArea::vertical().max_height(170.0).show(ui, |ui| ui.add(Label::new(RichText::new(u).monospace()).wrap()));
+                    theme::dim(ui, "It takes effect at once and can't be undone. Halyard first checks that exactly one row matches.");
+                }
+                Err(e) => { ui.colored_label(p.bad, e); }
+            }
+            if let Some(e) = &c.wrong { ui.add(Label::new(RichText::new(e).color(p.bad)).wrap()); }
+            ui.horizontal(|ui| {
+                go = ui.add_enabled_ui(!busy && !same && sql.is_ok(), |ui| primary(ui, "Change it")).inner.clicked();
+                no = ui.button(if busy { "Close" } else { "Cancel" }).clicked();
+                if busy { ui.spinner(); }
+            });
+        });
+        if go { if let (Ok((check, update)), Ok(v)) = (sql, new) {
+            self.begin();
+            (c.sent, c.wrong) = (Some(v), None);
+            let _ = self.ask.send(Ask::Edit { run: self.run, check, update });
+        } }
+        // Stay open while it runs, so the answer has somewhere to go.
+        if self.busy.is_some() || !(no || m.should_close()) { self.cell = Some(c); }
+    }
+    fn ask_values(&mut self, ctx: &Context) {
+        let Some(mut a) = self.asking.take() else { return };
+        let (mut go, mut no) = (false, false);
+        let m = Modal::new(Id::unique("sql-values")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(if a.names.len() == 1 { "Value for this query" } else { "Values for this query" });
+            ScrollArea::vertical().max_height(340.0).show(ui, |ui| for (i, n) in a.names.iter().enumerate() {
+                let (text, kind) = self.answers.entry(n.clone()).or_default();
+                ui.horizontal(|ui| {
+                    let l = theme::named_row(ui, n, 120.0);
+                    let r = ui.add_enabled(*kind != edit::Kind::Null, TextEdit::singleline(text).id(Id::unique(("sql-value", i))).desired_width(150.0).margin(vec2(10.0, 7.0))).labelled_by(l.id);
+                    if a.focus == Some(i) { a.focus = None; r.request_focus(); }
+                    go |= r.lost_focus() && ui.input(|k| k.key_pressed(Key::Enter));
+                    for (k, l) in [(edit::Kind::Text, "Text"), (edit::Kind::Number, "Number"), (edit::Kind::Null, "Null")] { ui.selectable_value(kind, k, l); }
+                });
+            });
+            theme::dim(ui, "Text is put in quotes for you. Choose Number for a numeric column.");
+            if let Some(e) = &a.wrong { ui.colored_label(palette(ui.ctx()).bad, e); }
+            ui.horizontal(|ui| { go |= primary(ui, "Run").clicked(); no = ui.button("Cancel").clicked(); });
+        });
+        if go {
+            let mut lit = BTreeMap::new();
+            a.wrong = None;
+            for (i, n) in a.names.iter().enumerate() {
+                let (t, k) = self.answers.get(n).cloned().unwrap_or_default();
+                match edit::literal(k, &t) { Ok(l) => { lit.insert(n.clone(), l); } Err(e) => { (a.wrong, a.focus) = (Some(format!("{n}: {e}")), Some(i)); break; } }
+            }
+            if a.wrong.is_none() { let list = a.list.iter().map(|s| edit::fill(s, |n| lit.get(n).cloned().unwrap_or_default())).collect(); return self.weigh(list); }
+        }
+        if !no && !m.should_close() { self.asking = Some(a); }
+    }
+
+    fn fields(&mut self, ui: &mut Ui, i: usize) {
+        let it = &self.items[i];
+        let Some(g) = it.grid() else { theme::dim(ui, "This statement returned no columns."); return };
+        let tables = sql::tables(&it.sql);
+        let owner = |c: &str| match (&tables[..], &it.details) {
+            ([(s, t)], _) => s.as_ref().map_or(t.clone(), |s| format!("{s}.{t}")),
+            (_, Some(d)) => d.owners.get(&c.to_uppercase()).cloned().unwrap_or_default(),
+            _ => String::new(),
+        };
+        const W: [f32; 7] = [0.2, 0.24, 0.18, 0.11, 0.09, 0.08, 0.1];
+        let cols = |v: [&str; 7], ui: &mut Ui, head: bool| {
+            let c: Vec<Col> = v.iter().zip(W).enumerate().map(|(i, (t, w))| Col { right: (3..6).contains(&i), ..col(t, w) }).collect();
+            theme::row(ui, &c, false, head);
+        };
+        cols(["Table", "Column", "Type", "Display size", "Precision", "Scale", "  Nullable"], ui, true);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ScrollArea::vertical().auto_shrink(false).show_rows(ui, theme::ROW, g.data.columns.len(), |ui, r| for c in &g.data.columns[r] {
+            cols([&owner(&c.name), &c.name, c.type_name(), &commas(c.display_size() as u64), &commas(c.declared_precision() as u64), &c.scale.to_string(), if c.nullable() { "  Yes" } else { "  No" }], ui, false);
+        });
+    }
+    fn statistics(&mut self, ui: &mut Ui, i: usize) {
+        let it = &self.items[i];
+        let looking = self.looking;
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let mut f = vec![("Execution time", seconds(it.exec)), ("Fetch time", seconds(it.fetch)), ("Total time", seconds(it.exec + it.fetch))];
+            match &it.body {
+                Body::Grid(g) => {
+                    f.push(("Rows fetched", commas(g.order.len() as u64)));
+                    f.push(("Total rows", it.known().map_or_else(|| match &it.total { Some(Err(e)) => format!("Not counted. {e}"), _ => "Not counted".into() }, commas)));
+                    f.push(("Columns", g.data.columns.len().to_string()));
+                }
+                Body::Message(m) => f.push(("Result", m.clone())),
+                Body::Error(e) => { fault(ui, e, ""); ui.add_space(8.0); }
+            }
+            facts(ui, &f);
+            ui.add_space(10.0);
+            heading(ui, "Query");
+            ui.add(Label::new(RichText::new(if it.sql.chars().count() > 500 { it.sql.chars().take(500).chain(['…']).collect() } else { it.sql.clone() }).monospace()).wrap());
+            if it.grid().is_none() { return; }
+            ui.add_space(10.0);
+            heading(ui, "Indexes");
+            match &it.details {
+                None => { theme::dim(ui, if looking { "Looking them up" } else { "Waiting for the query to finish" }); }
+                Some(d) if d.indexes.is_empty() => { theme::dim(ui, "This query doesn't name a table."); }
+                Some(d) => for (t, r) in &d.indexes {
+                    match r {
+                        Err(e) => { theme::dim(ui, format!("{t}: couldn't be looked up. {e}")); }
+                        Ok(v) if v.is_empty() => { theme::dim(ui, format!("{t}: no SQL indexes. Keyed logical files aren't listed here.")); }
+                        Ok(v) => {
+                            ui.label(RichText::new(t).family(medium()));
+                            for x in v { ui.horizontal_wrapped(|ui| { ui.add_space(14.0); ui.label(&x.name); theme::dim(ui, format!("{}, on {}", x.kind, x.columns.join(", "))); }); }
+                        }
+                    }
+                },
+            }
+        });
+    }
+    fn script_statistics(&mut self, ui: &mut Ui) {
+        let Some(s) = &self.script else { return };
+        let bad = s.steps.iter().filter(|s| !s.ok).count();
+        let mut f = vec![("Statements run", format!("{} of {}", s.steps.len(), s.planned)), ("Succeeded", (s.steps.len() - bad).to_string()), ("Failed", bad.to_string())];
+        f.push(("Total time", seconds(s.seconds.unwrap_or_else(|| s.steps.iter().map(|s| s.seconds).sum()))));
+        facts(ui, &f);
+    }
+    fn summary(&mut self, ui: &mut Ui) {
+        let p = palette(ui.ctx());
+        let Some(s) = &self.script else { return };
+        const W: [f32; 4] = [0.05, 0.45, 0.4, 0.1];
+        theme::row(ui, &[col("#", W[0]), col("Statement", W[1]), col("Result", W[2]), Col { right: true, ..col("Time", W[3]) }], false, true);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut open = None;
+        ScrollArea::vertical().auto_shrink(false).show_rows(ui, theme::ROW, s.steps.len(), |ui, r| for i in r {
+            let x = &s.steps[i];
+            let r = theme::row(ui, &[Col { color: Some(p.dim), ..col(&(i + 1).to_string(), W[0]) }, col(&line(&x.sql, 200), W[1]), Col { color: (!x.ok).then_some(p.bad), ..col(&line(&x.result, 300), W[2]) }, Col { right: true, color: Some(p.dim), ..col(&seconds(x.seconds), W[3]) }], false, false);
+            let r = r.on_hover_text(if x.ok { &x.sql } else { &x.result });
+            if r.clicked() { open = x.item; }
+        });
+        if let Some(i) = open { self.shown = i + 1; }
+    }
+
+    fn refresh_log(&mut self) { self.log_at = None; if let Err(e) = self.log.reload() { self.error = Some(format!("The query log can't be read. {e}")); } }
+    fn log_view(&mut self, ui: &mut Ui) {
+        let p = palette(ui.ctx());
+        let mut use_it = None;
+        ui.horizontal(|ui| {
+            if ui.button("Refresh").clicked() { self.refresh_log(); }
+            if ui.add_enabled(!self.log.entries.is_empty(), Button::new("Clear log")).clicked() { self.clear_log = true; }
+            let n = self.log.entries.len();
+            let chosen = self.log_at.and_then(|i| self.log.entries.get(i)).cloned();
+            if ui.add_enabled(chosen.is_some(), Button::new("Put in editor")).clicked() { use_it = chosen.as_ref().map(|e| e.sql.clone()); }
+            if ui.add_enabled(chosen.is_some(), Button::new("Copy SQL")).clicked() { if let Some(e) = &chosen { ui.ctx().copy_text(e.sql.clone()); } }
+            theme::dim(ui, format!("{} on {}, newest first. The last {} are kept.", count(n as u64, "statement"), self.system.title(), crate::history::KEEP));
+        });
+        const W: [f32; 6] = [0.15, 0.4, 0.09, 0.08, 0.08, 0.2];
+        let cells = |ui: &mut Ui, v: [&str; 6], bad: bool, sel: bool, head: bool| {
+            let c: Vec<Col> = v.iter().zip(W).enumerate().map(|(i, (t, w))| Col { right: i == 3 || i == 4, color: if bad { Some(p.bad) } else if i == 1 { None } else { Some(p.dim) }, ..col(t, w) }).collect();
+            theme::row(ui, &c, sel, head)
+        };
+        cells(ui, ["Time", "SQL", "Status", "Duration", "Rows", "  Error"], false, false, true);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let n = self.log.entries.len();
+        if n == 0 { ui.add_space(24.0); ui.vertical_centered(|ui| theme::dim(ui, "Nothing has been run yet")); }
+        ScrollArea::vertical().auto_shrink(false).show_rows(ui, theme::ROW, n, |ui, r| for k in r {
+            let i = n - 1 - k;
+            let e = &self.log.entries[i];
+            let err = format!("  {}", line(e.error.as_deref().unwrap_or(""), 200));
+            let r = cells(ui, [&e.time, &line(&e.sql, 200), if e.error.is_some() { "Failed" } else { "OK" }, &seconds(e.seconds), &commas(e.rows), &err], e.error.is_some(), self.log_at == Some(i), false);
+            if r.clicked() || r.secondary_clicked() { self.log_at = Some(i); }
+            if r.double_clicked() { use_it = Some(e.sql.clone()); }
+            r.context_menu(|ui| {
+                ui.set_min_width(170.0);
+                if ui.button("Put in editor").clicked() { use_it = Some(e.sql.clone()); }
+                if ui.button("Copy SQL").clicked() { ui.ctx().copy_text(e.sql.clone()); }
+                if let Some(x) = &e.error { if ui.button("Copy error").clicked() { ui.ctx().copy_text(x.clone()); } }
+            });
+        });
+        if let Some(s) = use_it { self.put(&s); }
+    }
+
+    fn dialogs(&mut self, ctx: &Context) {
+        self.ask_values(ctx);
+        self.cell_dialog(ctx);
+        let p = palette(ctx);
+        if let Some(c) = &self.confirm {
+            let (mut go, mut no) = (false, false);
+            let m = Modal::new(Id::unique("sql-confirm")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.heading(if self.system.production { format!("Run this on {}, a production system?", self.system.title()) } else { "Run this?".into() });
+                ScrollArea::vertical().max_height(260.0).show(ui, |ui| for (w, s) in &c.why {
+                    ui.colored_label(p.bad, format!("This {w}:"));
+                    ui.add(Label::new(RichText::new(s).monospace()).wrap());
+                });
+                if c.list.len() > c.why.len() { theme::dim(ui, format!("It's part of a script of {}.", count(c.list.len() as u64, "statement"))); }
+                ui.horizontal(|ui| {
+                    go = ui.add(Button::new(RichText::new(if c.list.len() > 1 { "Run the script" } else { "Run it" }).color(p.bad))).clicked();
+                    no = ui.button("Don't run").clicked();
+                });
+            });
+            if go { let l = self.confirm.take().map(|c| c.list).unwrap_or_default(); self.start(l); } else if no || m.should_close() { self.confirm = None; }
+        }
+        if let Some((mut name, focused)) = self.naming.take() {
+            let (mut go, mut no) = (false, false);
+            let exists = self.saved.queries.contains_key(name.trim());
+            let m = Modal::new(Id::unique("sql-name")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("Save query");
+                let r = theme::field(ui, "Name", &mut name, "", false);
+                if !focused { r.request_focus(); }
+                go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if exists { theme::dim(ui, "A query with this name exists. Saving replaces it."); }
+                ui.horizontal(|ui| {
+                    go |= ui.add_enabled_ui(!name.trim().is_empty(), |ui| primary(ui, if exists { "Replace" } else { "Save" })).inner.clicked();
+                    no = ui.button("Cancel").clicked();
+                });
+            });
+            if go && !name.trim().is_empty() {
+                match self.saved.put(name.trim(), self.text.trim()) { Ok(()) => self.note = Some(format!("Saved query \"{}\"", name.trim())), Err(e) => self.error = Some(e) }
+            } else if !no && !m.should_close() { self.naming = Some((name, true)); }
+        }
+        if self.clear_log {
+            let (mut go, mut no) = (false, false);
+            let m = Modal::new(Id::unique("sql-clear")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("Clear the log?");
+                theme::dim(ui, format!("This removes the record of what was run on {}. It can't be undone.", self.system.title()));
+                ui.horizontal(|ui| { go = ui.add(Button::new(RichText::new("Clear log").color(p.bad))).clicked(); no = ui.button("Keep it").clicked(); });
+            });
+            if go { if let Err(e) = self.log.clear() { self.error = Some(e); } self.log_at = None; }
+            if go || no || m.should_close() { self.clear_log = false; }
+        }
+    }
+}
+fn heading(ui: &mut Ui, s: &str) { ui.label(RichText::new(s).family(medium())); }
+fn facts(ui: &mut Ui, v: &[(&str, String)]) {
+    Grid_::new("facts").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| for (k, x) in v { theme::dim(ui, *k); ui.add(Label::new(x).wrap()); ui.end_row(); });
+}
+use eframe::egui::Grid as Grid_;
+fn fault(ui: &mut Ui, e: &Fault, sql: &str) {
+    let p = palette(ui.ctx());
+    ui.add_space(8.0);
+    ui.add(Label::new(RichText::new(&e.text).size(16.0).color(if e.cancelled { p.dim } else { p.bad })).wrap());
+    if !e.help.is_empty() { ui.add_space(4.0); ui.add(Label::new(&e.help).wrap()); }
+    if !sql.is_empty() { ui.add_space(6.0); ui.add(Label::new(RichText::new(line(sql, 600)).monospace().color(p.dim)).wrap()); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::database::Rows;
+    #[test]
+    fn words_and_positions() {
+        assert_eq!((did("insert into a", 1), did("delete from a", 1200), did("merge into a", 0)), ("1 row inserted".into(), "1,200 rows deleted".into(), "0 rows affected".into()));
+        assert_eq!((seconds(0.0126), seconds(61.0), seconds(125.0)), ("0.013 s".into(), "61.0 s".into(), "2 min 05 s".into()));
+        assert_eq!(line("select  a\n from   b", 50), "select a from b");
+        let s = "é select É";
+        assert_eq!(matches(s, "É"), [0..2, 10..12]);
+        assert_eq!((char_at(s, 10), byte_at(s, 9), byte_at(s, 99)), (9, 10, 12));
+        assert!(matches("aaa", "aa").len() == 1 && matches("abc", "").is_empty());
+    }
+    #[test]
+    fn highlighting_keeps_the_text() {
+        let s = "select 'é' from t -- x";
+        let j = highlight(s, &theme::DARK, &matches(s, "t"), 0, 500.0);
+        assert_eq!(j.text, s);
+    }
+    #[test]
+    fn row_ranges_in_words() {
+        let d = |n: usize| Arc::new(Rows { columns: vec![], rows: vec![vec![]; n], complete: false });
+        let mut it = Item { id: 0, sql: "select * from a.orders".into(), body: Body::Grid(Box::new(Grid::new(d(100), 1))), skip: 100, rows: 100, complete: false, total: None, paged: true, exec: 0.0, fetch: 0.0, details: None, asked: false };
+        assert_eq!((it.showing().as_str(), it.pages(), it.label().as_str()), ("Rows 101 to 200, more available", None, "ORDERS"));
+        it.total = Some(Ok(5432));
+        assert_eq!((it.showing().as_str(), it.pages()), ("Rows 101 to 200 of 5,432", Some(55)));
+        (it.skip, it.complete) = (0, true);
+        assert_eq!((it.showing().as_str(), it.pages()), ("100 rows", Some(1)));
+    }
+}

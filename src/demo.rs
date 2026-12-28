@@ -1,0 +1,560 @@
+//! A small fictional host for tests and for trying the app without a system.
+//! It speaks the real wire protocols on loopback: TN5250E, sign-on, file and print.
+use crate::ebcdic::{encode, encode_padded};
+use crate::host::packet::{from_utf16, utf16, Packet, DATABASE, FILE, PRINT, SIGNON};
+use crate::host::Ports;
+use crate::term::{stream::record, telnet::frame};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+pub struct Demo { pub telnet: u16, pub ports: Ports }
+
+fn serve(f: impl Fn(TcpStream) -> Option<()> + Send + Sync + Copy + 'static) -> std::io::Result<u16> {
+    let l = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = l.local_addr()?.port();
+    std::thread::spawn(move || for s in l.incoming().flatten() { std::thread::spawn(move || f(s)); });
+    Ok(port)
+}
+
+pub fn start() -> std::io::Result<Demo> {
+    Ok(Demo { telnet: serve(terminal)?, ports: Ports { signon: serve(sign_on)?, file: serve(files)?, print: serve(print)?, database: serve(database)? } })
+}
+
+// ---- terminal -------------------------------------------------------------
+
+struct Panel(Vec<u8>);
+impl Panel {
+    fn new() -> Self { Panel(vec![0x04, 0x40, 0x04, 0x11, 0x20, 0x08, 0x01, 7, 0, 0, 0, 24, 0, 0, 0]) }
+    fn text(mut self, r: u8, c: u8, attr: u8, s: &str) -> Self {
+        self.0.extend([0x11, r, c, attr]);
+        self.0.extend(encode(s));
+        self.0.push(0x20);
+        self
+    }
+    fn field(mut self, r: u8, c: u8, attr: u8, ffw: u16, len: u16) -> Self {
+        self.0.extend([0x11, r, c, 0x1D]);
+        self.0.extend(ffw.to_be_bytes());
+        self.0.push(attr);
+        self.0.extend(len.to_be_bytes());
+        self
+    }
+    fn cursor(mut self, r: u8, c: u8) -> Vec<u8> {
+        self.0.extend([0x13, r, c, 0x04, 0x52, 0, 0]);
+        record(0, 3, &self.0)
+    }
+}
+fn sign_on_panel() -> Vec<u8> {
+    Panel::new().text(1, 34, 0x22, "Sign On").text(2, 48, 0x20, "System  . . . . . :").text(2, 69, 0x22, "DEMO")
+        .text(6, 16, 0x20, "User  . . . . . . . . . . . . . .").field(6, 52, 0x24, 0x4020, 10)
+        .text(7, 16, 0x20, "Password  . . . . . . . . . . . .").field(7, 52, 0x27, 0x4000, 10)
+        .text(20, 16, 0x3A, "Demo host: any user and password will do.").cursor(6, 53)
+}
+fn menu(user: &str) -> Vec<u8> {
+    let mut p = Panel::new().text(1, 2, 0x3A, "DEMOMENU").text(1, 31, 0x22, "Demo Main Menu").text(2, 61, 0x20, "User:").text(2, 68, 0x30, user)
+        .text(3, 2, 0x20, "Select one of the following:");
+    for (i, s) in ["Work with orders", "Work with customers", "Inventory inquiry", "Reports"].iter().enumerate() {
+        p = p.text(5 + i as u8, 6, 0x20, &format!("{}. {s}", i + 1));
+    }
+    p.text(10, 5, 0x20, "90. Sign off").text(19, 2, 0x20, "Selection or command").text(20, 2, 0x22, "===>").field(20, 7, 0x24, 0x4000, 70)
+        .text(22, 2, 0x3A, "F3=Exit   F12=Cancel").cursor(20, 8)
+}
+fn orders() -> Vec<u8> {
+    let rows = [("10231", "Alder & Finch", "Shipped", 0x20, "1,204.50"), ("10232", "Northway Tools", "Open", 0x32, "318.00"),
+        ("10233", "Bracken Supply", "On hold", 0x28, "9,870.25"), ("10234", "Quill Stationers", "Open", 0x32, "45.99"),
+        ("10235", "Harbour Lane Cafe", "Shipped", 0x20, "612.10")];
+    let mut p = Panel::new().text(1, 31, 0x22, "Work with Orders").text(3, 2, 0x3A, "Type options, press Enter.   2=Change   5=Display")
+        .text(5, 2, 0x22, "Opt  Order  Customer              Status        Amount");
+    for (i, (n, c, s, a, amt)) in rows.iter().enumerate() {
+        let r = 6 + i as u8;
+        p = p.field(r, 2, 0x24, 0x4500, 2).text(r, 7, 0x20, n).text(r, 14, 0x20, c).text(r, 36, *a, s).text(r, 48, 0x20, &format!("{amt:>10}"));
+    }
+    p.text(22, 2, 0x3A, "F3=Exit   F5=Refresh   F12=Cancel").cursor(6, 3)
+}
+
+fn terminal(mut s: TcpStream) -> Option<()> {
+    const HELLO: [u8; 18] = [255, 253, 39, 255, 253, 24, 255, 253, 25, 255, 251, 25, 255, 253, 0, 255, 251, 0];
+    s.write_all(&HELLO).ok()?;
+    s.write_all(&[255, 250, 39, 1, 255, 240, 255, 250, 24, 1, 255, 240]).ok()?;
+    let mut boot = vec![0u8; 10];
+    boot[..5].copy_from_slice(&[0, 0x49, 0x12, 0xA0, 0x90]);
+    boot.resize(16, 0);
+    boot.extend(encode("I902"));
+    boot.extend(encode_padded("DEMO", 8));
+    boot.extend(encode_padded("HALYARD1", 10));
+    s.write_all(&frame(&boot)).ok()?;
+    s.write_all(&frame(&sign_on_panel())).ok()?;
+    let mut buf = [0u8; 4096];
+    let mut acc: Vec<u8> = vec![];
+    let (mut at, mut user) = ("signon", String::new());
+    loop {
+        let n = s.read(&mut buf).ok().filter(|&n| n > 0)?;
+        acc.extend_from_slice(&buf[..n]);
+        while let Some(end) = acc.windows(2).position(|w| w == [255, 239]) {
+            let chunk: Vec<u8> = acc.drain(..end + 2).collect();
+            // Negotiation replies precede the first record; skip to its header.
+            let Some(h) = chunk.windows(2).position(|w| w == [0x12, 0xA0]).filter(|&h| h >= 2) else { continue };
+            let r = &chunk[h - 2..chunk.len() - 2];
+            let Some(&[_, _, aid]) = r.get(10..13) else { continue };
+            let field = |k: usize| r[13..].split(|&b| b == 0x11).skip(1).nth(k).and_then(|f| f.get(2..)).map(|f| crate::ebcdic::decode(f).trim().to_string()).unwrap_or_default();
+            let out = match (at, aid) {
+                ("signon", 0xF1) if !field(0).is_empty() => { user = field(0); at = "menu"; menu(&user) }
+                ("signon", _) => error("Enter a user name."),
+                ("menu", 0x33) => { at = "signon"; sign_on_panel() }
+                ("menu", 0xF1) => match field(0).as_str() {
+                    "1" => { at = "orders"; orders() }
+                    "90" => { at = "signon"; sign_on_panel() }
+                    "" => menu(&user),
+                    _ => error("That option isn't part of the demo."),
+                },
+                ("orders", 0x33 | 0x3C) => { at = "menu"; menu(&user) }
+                ("orders", 0xF1 | 0x35) => orders(),
+                _ => error("Function key not allowed."),
+            };
+            s.write_all(&frame(&out)).ok()?;
+        }
+    }
+}
+fn error(m: &str) -> Vec<u8> {
+    let mut d = vec![0x04, 0x21, 0x22];
+    d.extend(encode(m));
+    d.extend([0x04, 0x52, 0, 0]);
+    record(0, 3, &d)
+}
+
+// ---- host servers -----------------------------------------------------------
+
+fn sign_on(mut s: TcpStream) -> Option<()> {
+    Packet::receive(&mut s).ok()?;
+    Packet::new(SIGNON, 0xF003, &[0; 4]).section(0x1101, &0x0007_0500u32.to_be_bytes()).section(0x1102, &[0, 10])
+        .section(0x1103, &[7; 8]).section(0x1119, &[3]).send(&mut s).ok()?;
+    let r = Packet::receive(&mut s).ok()?;
+    // The user name "WRONG" exercises the failure path.
+    let bad = r.sections_at(21).iter().any(|x| x.0 == 0x1104 && x.1.starts_with(&encode("WRONG ")));
+    Packet::new(SIGNON, 0xF004, &if bad { [0, 3, 0, 0x0B] } else { [0; 4] }).send(&mut s).ok()
+}
+fn handshake(s: &mut TcpStream, id: u16) -> Option<()> {
+    Packet::receive(s).ok()?;
+    Packet::new(id, 0xF001, &[0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9]).send(s).ok()?;
+    let r = Packet::receive(s).ok()?;
+    if r.sections_at(22).first().map(|x| x.1.len()) != Some(20) { return None; }
+    Packet::new(id, 0xF002, &[0; 4]).send(s).ok()
+}
+
+const NOTES: &str = "Demo notes\n==========\n\nThis file is served by the built-in demo host.\nBrowse, preview and download work the same way on a real system.\n";
+const LONG: usize = 100_000;
+/// Several blocks long, with no two lines alike.
+fn long() -> &'static [u8] {
+    static TEXT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| (0..LONG / 10).flat_map(|i| format!("line{i:05}\n").into_bytes()).collect())
+}
+/// Paths to contents; `None` is a folder. Each connection starts afresh.
+type Tree = std::collections::BTreeMap<String, Option<Vec<u8>>>;
+fn tree() -> Tree {
+    let mut t = Tree::new();
+    for d in ["", "/home", "/home/demo", "/home/demo/exports", "/tmp"] { t.insert(d.into(), None); }
+    for (p, c) in [("/readme.txt", NOTES.as_bytes()), ("/home/demo/notes.txt", NOTES.as_bytes()), ("/home/demo/exports/history.log", long()), ("/home/demo/exports/stuck.log", b"This file starts again however far you read"),
+        ("/home/demo/orders.csv", b"order,customer,amount\n10231,Alder & Finch,1204.50\n10232,Northway Tools,318.00\n10234,Q,1\n")] { t.insert(p.into(), Some(c.to_vec())); }
+    t
+}
+fn above(path: &str) -> &str { path.rsplit_once('/').map_or("", |p| p.0) }
+fn files(mut s: TcpStream) -> Option<()> {
+    handshake(&mut s, FILE)?;
+    let status = |rc: u8| Packet::new(FILE, 0x8001, &[0, 0, 0, rc]);
+    let mut fs = tree();
+    let mut open = String::new();
+    // Like a current system: replies with the newest level it knows, but
+    // speaks the one that was asked for.
+    const NEWEST: u16 = 24;
+    let mut level = 0u16;
+    loop {
+        let r = Packet::receive(&mut s).ok()?;
+        let names: Vec<String> = r.sections().iter().map(|x| from_utf16(x.1)).collect();
+        let path = names.first().map(|n| n.trim_end_matches('/').to_string()).unwrap_or_default();
+        // The name "locked" exercises a refusal.
+        let locked = path.ends_with("/locked");
+        let used = |fs: &Tree| fs.keys().any(|k| above(k) == path && !k.is_empty() && *k != path);
+        match r.id() {
+            0x0016 => { level = r.u16(22).ok()?.min(NEWEST); Packet::new(FILE, 0x8009, &[0, 0, 0, NEWEST as u8, 0, 0, 0, 0, 0x80, 0]).section(0x0A, &1200u16.to_be_bytes()).send(&mut s).ok()? }
+            0x000A => {
+                let dir = path.trim_end_matches("/*");
+                if !matches!(fs.get(dir), Some(None)) { status(3).send(&mut s).ok()?; continue; }
+                for (name, c) in fs.iter().filter(|(k, _)| !k.is_empty() && above(k) == dir) {
+                    let mut t = vec![0u8; 72];
+                    t[1] = 1;
+                    t[10..14].copy_from_slice(&1_798_000_000u32.to_be_bytes());
+                    t[33] = if c.is_none() { 0x10 } else { 0 };
+                    t[35] = if c.is_none() { 2 } else { 1 };
+                    t[61..69].copy_from_slice(&c.as_ref().map_or(0, |c| c.len() as u64).to_be_bytes());
+                    Packet::new(FILE, 0x8005, &t).section(2, &utf16(&name[dir.len() + 1..])).send(&mut s).ok()?;
+                }
+                status(18).send(&mut s).ok()?;
+            }
+            0x0002 => {
+                let there = fs.get(&path).cloned();
+                let rc = match (r.u16(30).ok()?, r.u16(36).ok()?) {
+                    _ if locked => 5,
+                    (1, 8) => if matches!(there, Some(Some(_))) { 0 } else { 2 },
+                    (2, 4) if there.is_some() => 4,
+                    (2, 2 | 4) if matches!(there, Some(None)) || !matches!(fs.get(above(&path)), Some(None)) => 3,
+                    (2, 2 | 4) => { fs.insert(path.clone(), Some(vec![])); 0 }
+                    _ => 16,
+                };
+                if rc != 0 { status(rc).send(&mut s).ok()?; continue; }
+                open = path;
+                let mut t = vec![0u8; 77];
+                t[5] = 1;
+                Packet::new(FILE, 0x8002, &t).send(&mut s).ok()?
+            }
+            0x0003 => {
+                let at = if open.ends_with("stuck.log") { 0 } else if level >= 16 { r.u64(50).ok()? as usize } else { r.u32(30).ok()? as usize };
+                let most = r.u32(34).ok()? as usize;
+                match fs.get(&open)?.as_ref()?.get(at..).filter(|d| !d.is_empty()) {
+                    None => status(22).send(&mut s).ok()?,
+                    Some(d) => Packet::new(FILE, 0x8003, &[0, 0, 0, 0]).section(0, &d[..d.len().min(most)]).send(&mut s).ok()?,
+                }
+            }
+            0x0004 => {
+                let at = if level >= 16 { r.u64(46).ok()? as usize } else { r.u32(30).ok()? as usize };
+                let sec = r.sections();
+                let &[(0x20, d)] = &sec[..] else { return None };
+                let f = fs.get_mut(&open)?.as_mut()?;
+                if at != f.len() || r.0.len() > 0x8000 { return None; }
+                f.extend_from_slice(d);
+                // Pretend to run out of space.
+                let left = if open.ends_with("full.bin") { d.len() as u32 } else { 0 };
+                Packet::new(FILE, 0x800B, &[&[0u8; 8][..], &left.to_be_bytes()].concat()).send(&mut s).ok()?
+            }
+            0x000D => { let rc = if fs.contains_key(&path) { 4 } else if !matches!(fs.get(above(&path)), Some(None)) { 3 } else { fs.insert(path, None); 0 }; status(rc).send(&mut s).ok()? }
+            0x000C => { let rc = match fs.get(&path) { _ if locked => 5, Some(Some(_)) => { fs.remove(&path); 0 } _ => 2 }; status(rc).send(&mut s).ok()? }
+            0x000E => { let rc = match fs.get(&path) { Some(None) if used(&fs) => 9, Some(None) => { fs.remove(&path); 0 } _ => 3 }; status(rc).send(&mut s).ok()? }
+            0x000F => {
+                let to = names.get(1)?.clone();
+                let rc = if !fs.contains_key(&path) { 2 } else if fs.contains_key(&to) { 4 } else {
+                    let moved: Vec<String> = fs.keys().filter(|k| **k == path || k.starts_with(&format!("{path}/"))).cloned().collect();
+                    for k in moved { let v = fs.remove(&k)?; fs.insert(format!("{to}{}", &k[path.len()..]), v); }
+                    0
+                };
+                status(rc).send(&mut s).ok()?
+            }
+            _ => status(0).send(&mut s).ok()?,
+        }
+    }
+}
+
+/// Selection holds one entry: user (0x3E), null-terminated string (type 5), "*ALL".
+fn wants_everyone(d: &[u8]) -> bool {
+    d.get(4..8) == Some(&[0, 0x3E, 0, 5]) && d.get(16..) == Some(&[encode("*ALL"), vec![0]].concat())
+}
+
+fn print(mut s: TcpStream) -> Option<()> {
+    handshake(&mut s, PRINT)?;
+    let mut list = vec![("ORDERRPT", "NIGHTLY", 3u32, "*READY", "093005", "DEMO"), ("INVLIST", "STOCKJOB", 2, "*HELD", "081412", "DEMO"), ("QPJOBLOG", "QPADEV0001", 1, "*READY", "070155", "DEMO"), ("BACKUPLOG", "SAVEJOB", 1, "*READY", "020000", "OPERATOR")];
+    // Enough of other people's files to watch the list arrive.
+    list.extend((0..1500).map(|i| ("DAYEND", "BATCHJOB", 1 + i % 9, match i % 40 { 0 => "*MESSAGE", 1..4 => "*HELD", _ => "*READY" }, "013000", "OPERATOR")));
+    let (mut open, mut sent) = (0usize, false);
+    loop {
+        let r = Packet::receive(&mut s).ok()?;
+        // The top flag bit means more replies follow; the request's ID is echoed.
+        let reply = |rc: u8, last: bool| {
+            let mut t = vec![0u8; 12];
+            t[2] = if last { 0 } else { 0x80 };
+            t[7] = rc;
+            let mut p = Packet::new(PRINT, 0x8001, &t);
+            p.0[12..16].copy_from_slice(&r.0[12..16]);
+            p
+        };
+        let sec = r.sections();
+        let pick = || sec.first().and_then(|x| x.1.try_into().ok()).map(|b| u32::from_be_bytes(b) as usize);
+        match r.u16(20).ok()? {
+            0x16 => {
+                // Like a real server, ignore a mistyped filter and fall back to the current user.
+                let everyone = sec.iter().find(|x| x.0 == 6).is_some_and(|x| wants_everyone(x.1));
+                for (i, (name, job, pages, status, time, user)) in list.iter().enumerate() {
+                    if !everyone && *user != "DEMO" { continue; }
+                    if i % 50 == 49 { std::thread::sleep(std::time::Duration::from_millis(60)); }
+                    let text = |id: u16, v: &str| (id, encode(v));
+                    let vals = [text(0x68, name), (0x69, 1u32.to_be_bytes().to_vec()), text(0x3B, job), text(0x3E, user), text(0x3C, "123456"), text(0x4A, "QPRINT"),
+                        text(0x49, "QGPL"), text(0x6A, status), (0x6F, pages.to_be_bytes().to_vec()), text(0x30, "*STD"), text(0x22, "1261228"), text(0x6E, time), text(0x5A, "*SCS")];
+                    let mut head = vec![0, vals.len() as u8, 0, 12];
+                    let mut body = vec![];
+                    for (id, v) in &vals {
+                        head.extend(id.to_be_bytes());
+                        head.extend([0, if matches!(id, 0x69 | 0x6F) { 3 } else { 6 }]);
+                        head.extend((v.len() as u32).to_be_bytes());
+                        head.extend((10 + 12 * vals.len() as u32 + body.len() as u32).to_be_bytes());
+                        body.extend_from_slice(v);
+                    }
+                    head.extend(body);
+                    reply(0, false).section(1, &(i as u32).to_be_bytes()).section(8, &head).send(&mut s).ok()?;
+                }
+                reply(0x14, true).send(&mut s).ok()?;
+            }
+            0x02 => { open = pick()?; sent = false; reply(0, true).section(0x0C, &[0, 0, 0, 1]).send(&mut s).ok()? }
+            0x03 if sent => reply(0x13, true).send(&mut s).ok()?,
+            0x03 => { sent = true; let (name, job, pages, ..) = *list.get(open)?; reply(0, true).section(9, &report(name, job, pages)).send(&mut s).ok()? }
+            a @ (0x06 | 0x07) => { list.get_mut(pick()?)?.3 = if a == 6 { "*HELD" } else { "*READY" }; reply(0, true).send(&mut s).ok()? }
+            0x0A => { let i = pick()?; if i < list.len() { list.remove(i); } reply(0, true).send(&mut s).ok()? }
+            _ => reply(0, true).send(&mut s).ok()?,
+        }
+    }
+}
+fn report(name: &str, job: &str, pages: u32) -> Vec<u8> {
+    let mut d = vec![];
+    for p in 1..=pages {
+        let mut line = |row: u8, col: u8, s: &str| { d.extend([0x34, 0xC4, row, 0x34, 0xC0, col]); d.extend(encode(s)); };
+        line(2, 2, name);
+        line(2, 34, "Demo Company");
+        line(2, 68, &format!("Page {p:>4}"));
+        line(3, 2, &format!("Job {job}"));
+        line(5, 2, "Item      Description                 On hand      Value");
+        line(6, 2, "--------  ------------------------  ---------  ---------");
+        for i in 0..18u32 {
+            let k = p * 100 + i;
+            line(7 + i as u8, 2, &format!("A-{k:05}   Sample part {k:<14}  {:>9}  {:>9}.00", k * 7 % 97, k * 13 % 890));
+        }
+        d.push(0x0C);
+    }
+    d
+}
+
+// ---- database ----------------------------------------------------------------
+
+/// Jobs asked to stop.
+static CANCELLED: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(vec![]);
+static JOBS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+fn jobs() -> std::sync::MutexGuard<'static, Vec<Vec<u8>>> { CANCELLED.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// A column: name, SQL type, length, precision, scale, code page.
+type Field = (&'static str, u16, u32, u16, u16, u16);
+/// One encoded cell; `None` is null.
+type Cell = Option<Vec<u8>>;
+struct Table { fields: Vec<Field>, rows: Vec<Vec<Cell>> }
+
+fn vary(s: &str, len: usize) -> Cell { let b = encode(s); let mut v = (b.len() as u16).to_be_bytes().to_vec(); v.extend(&b); v.resize(len, 0); Some(v) }
+fn wide(s: &str, len: usize) -> Cell { let b = utf16(s); let mut v = (b.len() as u16 / 2).to_be_bytes().to_vec(); v.extend(&b); v.resize(len, 0); Some(v) }
+fn packed(n: i64, len: usize) -> Cell {
+    let s = format!("{:0>w$}", n.unsigned_abs(), w = len * 2 - 1);
+    let mut nib: Vec<u8> = s.bytes().map(|b| b - b'0').collect();
+    nib.push(if n < 0 { 0xD } else { 0xF });
+    Some(nib.chunks(2).map(|c| c[0] << 4 | c[1]).collect())
+}
+fn int(n: i32) -> Cell { Some(n.to_be_bytes().to_vec()) }
+
+fn table(name: &str) -> Option<Table> {
+    let customers = ["Alder & Finch", "Northway Tools", "Bracken Supply", "Quill Stationers", "Harbour Lane Cafe", "Møller Optik"];
+    Some(match name {
+        "ORDERS" => Table {
+            fields: vec![("ORDER_NO", 496, 4, 10, 0, 0), ("CUSTOMER", 449, 42, 0, 0, 37), ("STATUS", 452, 10, 0, 0, 37), ("AMOUNT", 485, 5, 9, 2, 0), ("ORDERED", 385, 10, 0, 0, 37), ("CHANGED", 393, 26, 0, 0, 37), ("NOTE", 465, 62, 0, 0, 1200)],
+            rows: (0..5432).map(|i: i32| {
+                let day = format!("2026-{:02}-{:02}", 1 + i % 12, 1 + i % 28);
+                vec![int(10_000 + i), vary(customers[i as usize % 6], 42), Some(encode_padded(["Shipped", "Open", "On hold"][i as usize % 3], 10)),
+                    if i % 11 == 5 { None } else { packed((i as i64 * 7919) % 999_999 - if i % 17 == 0 { 500_000 } else { 0 }, 5) },
+                    Some(encode(&day)), Some(encode(&format!("{day}-{:02}.{:02}.05.123456", i % 24, i % 60))), if i % 4 == 0 { wide("Déjà vu, line\nsecond", 62) } else { None }]
+            }).collect(),
+        },
+        "CUSTOMERS" => Table { fields: vec![("ID", 500, 2, 5, 0, 0), ("NAME", 448, 42, 0, 0, 37), ("NOTES", 965, 4, 0, 0, 1208)],
+            rows: customers.iter().enumerate().map(|(i, c)| vec![Some((i as u16 + 1).to_be_bytes().to_vec()), vary(c, 42), int(i as i32 + 1)]).collect() },
+        "EMPTY" => Table { fields: vec![("ID", 496, 4, 10, 0, 0)], rows: vec![] },
+        "SLOW" => Table { fields: vec![("ID", 496, 4, 10, 0, 0)], rows: vec![vec![int(1)]] },
+        "SYSCOLUMNS" => Table { fields: vec![("TABLE_SCHEMA", 449, 130, 0, 0, 37), ("TABLE_NAME", 449, 130, 0, 0, 37), ("COLUMN_NAME", 449, 130, 0, 0, 37)],
+            rows: ["ORDERS", "CUSTOMERS"].iter().flat_map(|t| table(t).unwrap().fields.into_iter().map(|f| vec![vary("DEMOLIB", 130), vary(t, 130), vary(f.0, 130)])).collect() },
+        "SYSINDEXES" => Table { fields: vec![("INDEX_SCHEMA", 449, 130, 0, 0, 37), ("INDEX_NAME", 449, 130, 0, 0, 37), ("IS_UNIQUE", 452, 1, 0, 0, 37), ("COLUMN_NAME", 449, 130, 0, 0, 37), ("ORDERING", 453, 1, 0, 0, 37)],
+            rows: [("ORDERS_PK", "U", "ORDER_NO"), ("ORDERS_BY_CUSTOMER", "D", "CUSTOMER"), ("ORDERS_BY_CUSTOMER", "D", "ORDERED")].iter().map(|(n, u, c)| vec![vary("DEMOLIB", 130), vary(n, 130), Some(encode(u)), vary(c, 130), Some(encode("A"))]).collect() },
+        _ => return None,
+    })
+}
+fn describe(t: &Table) -> Vec<u8> {
+    let n = t.fields.len();
+    let mut d = vec![0u8; 16 + n * 48];
+    d[4..8].copy_from_slice(&(n as u32).to_be_bytes());
+    let size: u32 = t.fields.iter().map(|f| f.2).sum();
+    d[12..16].copy_from_slice(&size.to_be_bytes());
+    for (i, f) in t.fields.iter().enumerate() {
+        let at = 16 + i * 48;
+        let name = [&37u16.to_be_bytes()[..], &encode(f.0)].concat();
+        let var = [&(name.len() as u32 + 6).to_be_bytes()[..], &[0x38, 0x40], &name].concat();
+        let off = (d.len() - at) as u32;
+        d[at..at + 2].copy_from_slice(&[0, 48]);
+        d[at + 2..at + 4].copy_from_slice(&f.1.to_be_bytes());
+        d[at + 4..at + 8].copy_from_slice(&f.2.to_be_bytes());
+        d[at + 8..at + 10].copy_from_slice(&f.4.to_be_bytes());
+        d[at + 10..at + 12].copy_from_slice(&f.3.to_be_bytes());
+        d[at + 12..at + 14].copy_from_slice(&f.5.to_be_bytes());
+        d[at + 32..at + 36].copy_from_slice(&off.to_be_bytes());
+        d[at + 36..at + 40].copy_from_slice(&(var.len() as u32).to_be_bytes());
+        d.extend(var);
+    }
+    d
+}
+fn encode_rows(t: &Table, rows: &[Vec<Cell>]) -> Vec<u8> {
+    let size: usize = t.fields.iter().map(|f| f.2 as usize).sum();
+    let mut d = vec![0u8; 4];
+    d.extend((rows.len() as u32).to_be_bytes());
+    d.extend((t.fields.len() as u16).to_be_bytes());
+    d.extend([0, 2, 0, 0, 0, 0]);
+    d.extend((size as u32).to_be_bytes());
+    for c in rows.iter().flatten() { d.extend(if c.is_some() { [0, 0] } else { [0xFF, 0xFF] }); }
+    for r in rows { for (c, f) in r.iter().zip(&t.fields) { match c { Some(b) => d.extend(b), None => d.resize(d.len() + f.2 as usize, 0) } } }
+    d
+}
+
+fn catalog(sql: &str) -> Table {
+    let text = |n: &[&'static str]| n.iter().map(|n| (*n, 449, 130, 0, 0, 37)).collect::<Vec<Field>>();
+    let rows = |v: &[&[&str]]| v.iter().map(|r| r.iter().map(|s| vary(s, 130)).collect()).collect::<Vec<Vec<Cell>>>();
+    if sql.contains("SYSSCHEMAS") { return Table { fields: text(&["SCHEMA_NAME", "SCHEMA_TEXT"]), rows: rows(&[&["DEMOLIB", "Demo data"], &["QSYS2", "System catalog"]]) }; }
+    if sql.contains("SYSTABLES") {
+        return Table { fields: text(&["TABLE_NAME", "TABLE_TYPE", "TABLE_TEXT"]), rows: if sql.contains("'DEMOLIB'") { rows(&[&["CUSTOMERS", "T", "Customers"], &["EMPTY", "T", "A table with no rows"], &["ORDERS", "P", "Customer orders"], &["SLOW", "V", "Takes ten seconds"]]) } else { vec![] } };
+    }
+    let name = ["CUSTOMERS", "ORDERS", "EMPTY", "SLOW"].into_iter().find(|n| sql.contains(&format!("'{n}'"))).unwrap_or("EMPTY");
+    let kind = |f: &Field| match f.1 & !1 { 496 => "INTEGER", 500 => "SMALLINT", 448 => "VARCHAR", 452 => "CHAR", 484 => "DECIMAL", 384 => "DATE", 392 => "TIMESTMP", 464 => "VARG", _ => "CLOB" };
+    let list = table(name).map(|t| t.fields).unwrap_or_default();
+    Table { fields: text(&["COLUMN_NAME", "DATA_TYPE", "LENGTH", "NUMERIC_SCALE", "IS_NULLABLE", "COLUMN_TEXT"]),
+        rows: list.iter().map(|f| [f.0, kind(f), &if f.3 > 0 { f.3 as u32 } else { f.2 }.to_string(), &f.4.to_string(), if f.1 & 1 == 1 { "Y" } else { "N" }, ""].iter().map(|s| vary(s, 130)).collect()).collect() }
+}
+/// How many rows a cell-edit condition finds, by the tables' first column.
+fn keyed(sql: &str) -> Option<u32> {
+    let (_, w) = sql.split_once("\nWHERE ")?;
+    let n: i64 = w.strip_prefix("ORDER_NO = ").or_else(|| w.strip_prefix("ID = "))?.split_whitespace().next()?.parse().ok()?;
+    Some(((1..=6).contains(&n) || (10_000..15_432).contains(&n)) as u32)
+}
+
+/// What the demo makes of a statement: an error, rows to return, or a count.
+enum Plan { Refuse(i32, &'static str, String), Rows(Table), Change(u32), Results(Vec<Table>) }
+fn plan(sql: &str, answered: &mut Vec<String>) -> Plan {
+    use crate::sql;
+    if let Some(c) = sql.strip_prefix("CALL QSYS2.QCMDEXC('").and_then(|c| c.strip_suffix("')")) { return command(&c.replace("''", "'"), answered); }
+    if sql.contains("QSYS2.MESSAGE_QUEUE_INFO") { return Plan::Rows(inquiries(answered)); }
+    let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).map(str::to_uppercase).collect();
+    let after = |w: &str| words.iter().rposition(|x| x == w).and_then(|i| words.get(i + 1)).and_then(|n| n.parse::<usize>().ok());
+    match sql::verb(sql).as_str() {
+        "SELECT" | "WITH" => {
+            // The schema browser's lookups, then the check before a cell is changed.
+            if sql.contains("QSYS2.SYSSCHEMAS") || sql.contains("QSYS2.SYSTABLES") || sql.contains("ORDINAL_POSITION") && sql.contains("DATA_TYPE") { return Plan::Rows(catalog(sql)); }
+            if let Some(n) = keyed(sql) { return Plan::Rows(Table { fields: vec![("00001", 496, 4, 10, 0, 0)], rows: vec![vec![int(n as i32)]] }); }
+            let Some((schema, name)) = sql::tables(sql).into_iter().next() else { return Plan::Refuse(-104, "42601", "Token <END-OF-STATEMENT> was not valid.".into()) };
+            let Some(mut t) = table(&name) else { return Plan::Refuse(-204, "42704", format!("{name} in {} type *FILE not found.", schema.unwrap_or("DEMO".into()))) };
+            if sql.contains("nosuch") { return Plan::Refuse(-206, "42703", "Column NOSUCH not in specified tables.".into()); }
+            let counting = words.iter().take(3).map(String::as_str).eq(["SELECT", "COUNT", "*"]) || words.iter().take(2).map(String::as_str).eq(["SELECT", "COUNT*"]);
+            if let Some(n) = after("OFFSET") { t.rows.drain(..n.min(t.rows.len())); }
+            if let Some(n) = after("FIRST").or(after("LIMIT")) { t.rows.truncate(n); }
+            if counting { t = Table { fields: vec![("00001", 496, 4, 10, 0, 0)], rows: vec![vec![int(t.rows.len() as i32)]] }; }
+            Plan::Rows(t)
+        }
+        "VALUES" => Plan::Rows(Table { fields: vec![("00001", 481, 8, 53, 0, 0), ("00002", 997, 16, 34, 0, 0), ("00003", 453, 4, 0, 0, 65535)], rows: vec![vec![Some(2.5f64.to_be_bytes().to_vec()), Some(vec![0xA2, 7, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0xD0]), Some(vec![0, 1, 0xFE, 0xFF])]] }),
+        "INSERT" => Plan::Change(1),
+        "UPDATE" if keyed(sql).is_some() => Plan::Change(keyed(sql).unwrap_or(0)),
+        "UPDATE" | "DELETE" => match sql::tables(sql).first().and_then(|t| table(&t.1)) { Some(t) => Plan::Change(if words.contains(&"WHERE".into()) { 3 } else { t.rows.len() as u32 }), None => Plan::Refuse(-204, "42704", "That table was not found.".into()) },
+        "CALL" => Plan::Results(["CUSTOMERS", "EMPTY"].iter().filter_map(|n| table(n)).collect()),
+        "CREATE" | "DROP" | "SET" | "ALTER" | "DECLARE" | "COMMENT" | "LABEL" => Plan::Change(0),
+        _ => Plan::Refuse(-104, "42601", format!("Token {} was not valid.", words.first().cloned().unwrap_or_default())),
+    }
+}
+
+/// The commands Halyard sends. A queue named NOWHERE exercises a refusal.
+fn command(cl: &str, answered: &mut Vec<String>) -> Plan {
+    let part = |k: &str| cl.split_once(&format!(" {k}(")).and_then(|c| c.1.split_once(')')).map(|c| c.0.to_string());
+    let refuse = |t: &str| Plan::Refuse(-443, "38501", t.into());
+    if cl.starts_with("CHGSPLFA FILE(") && part("JOB").is_some_and(|j| j.split('/').count() == 3) && part("SPLNBR").is_some() {
+        return if part("OUTQ").is_some_and(|q| q.ends_with("/NOWHERE")) { refuse("Output queue NOWHERE in library *LIBL not found.") } else { Plan::Change(0) };
+    }
+    if cl.starts_with("SNDRPY MSGKEY(X'") && part("MSGQ").is_some() {
+        let key = cl[16..24].to_string();
+        if !cl.contains(" RPY('G')") && !cl.contains(" RPY('C')") { return refuse("Reply not valid."); }
+        answered.push(key);
+        return Plan::Change(0);
+    }
+    refuse("Command not found in library *LIBL.")
+}
+fn inquiries(answered: &[String]) -> Table {
+    let names = ["MESSAGE_QUEUE_LIBRARY", "MESSAGE_QUEUE_NAME", "00003", "00004", "MESSAGE_TYPE", "MESSAGE_ID", "MESSAGE_TEXT", "MESSAGE_SECOND_LEVEL_TEXT", "MESSAGE_TIMESTAMP", "FROM_USER", "FROM_JOB"];
+    let line = |q: &str, key: &str, to: Option<&str>, id: &str, text: &str, job: &str| -> Vec<Cell> {
+        ["QSYS", q, key, to.unwrap_or(""), if to.is_some() { "REPLY" } else { "INQUIRY" }, id, text, "&N Cause . . . . . :   The printer needs different forms. &N Recovery  . . . :   Load the forms, then type G to go on or C to cancel.", "2026-12-28-09.30.05.000000", "OPERATOR", job]
+            .iter().enumerate().map(|(i, s)| if i == 3 && to.is_none() { None } else { vary(s, 302) }).collect()
+    };
+    let mut rows = vec![line("QSYSOPR", "00000A40", None, "CPA0702", "Job SAVEJOB ended with an error. (C G)", "123400/OPERATOR/SAVEJOB"),
+        line("QSYSOPR", "00000B80", None, "CPA3394", "Load form type 'LABELS' device QPRINT writer QPRINT. (C G)", "123456/QSPLJOB/QPRINT"),
+        line("QSYSOPR", "00000C00", None, "CPA3394", "Answered long ago. (C G)", "123456/QSPLJOB/QPRINT"), line("QSYSOPR", "00000C40", Some("00000C00"), "", "G", "123456/QSPLJOB/QPRINT")];
+    rows.extend(answered.iter().map(|k| line("QSYSOPR", "00000D00", Some(k), "", "G", "1/DEMO/HALYARD")));
+    Table { fields: names.iter().map(|n| (*n, 449, 302, 0, 0, 37)).collect(), rows }
+}
+
+fn database(mut s: TcpStream) -> Option<()> {
+    handshake(&mut s, DATABASE)?;
+    let mut answered: Vec<String> = vec![];
+    let job = encode(&format!("{:<10}{:<10}{:06}", "QZDASOINIT", "QUSER", JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let (mut open, mut left, mut at, mut slow): (Option<Table>, Vec<Table>, usize, bool) = (None, vec![], 0, false);
+    let (mut change, mut last): (u32, (i32, &str, String)) = (0, (0, "00000", String::new()));
+    loop {
+        let r = Packet::receive(&mut s).ok()?;
+        let bitmap = r.u32(20).ok()?;
+        let reply = |class: u16, code: i32| {
+            let mut t = [0u8; 20];
+            t[10..12].copy_from_slice(&r.id().to_be_bytes());
+            t[14..16].copy_from_slice(&class.to_be_bytes());
+            t[16..20].copy_from_slice(&code.to_be_bytes());
+            let mut p = Packet::new(DATABASE, 0x2800, &t);
+            p.0[12..16].copy_from_slice(&r.0[12..16]);
+            p
+        };
+        let ca = |state: &str, changed: u32, sets: u32| { let mut b = vec![0u8; 136]; b[100..104].copy_from_slice(&sets.to_be_bytes()); b[104..108].copy_from_slice(&changed.to_be_bytes()); b[131..136].copy_from_slice(&encode_padded(state, 5)); b };
+        let sec = r.sections();
+        // A request must say how many parameters it carries.
+        if r.u16(38).ok()? as usize != sec.len() { return None; }
+        let get = |cp: u16| sec.iter().find(|x| x.0 == cp).map(|x| x.1);
+        // Without the reply bit, the server says nothing at all.
+        let answer = bitmap & 0x8000_0000 != 0;
+        let p = match r.id() {
+            0x1F80 => { let mut a = vec![0u8; 2 + 120]; a[90..116].copy_from_slice(&job); reply(0, 0).section(0x3804, &a) }
+            0x1D00 => reply(0, 0),
+            0x1803 => {
+                let sql = from_utf16(get(0x3831)?.get(6..)?);
+                slow = sql.to_uppercase().contains("SLOW");
+                (open, left, change) = (None, vec![], 0);
+                match plan(&sql, &mut answered) {
+                    Plan::Refuse(code, state, text) => { last = (code, state, text); reply(1, code).section(0x3807, &ca(state, 0, 0)) }
+                    Plan::Rows(t) => { let f = describe(&t); open = Some(t); reply(0, 0).section(0x3812, &f).section(0x3807, &ca("00000", 0, 0)) }
+                    Plan::Change(n) => { change = n; reply(0, 0).section(0x3812, &[]).section(0x3807, &ca("00000", 0, 0)) }
+                    Plan::Results(v) => { left = v; reply(0, 0).section(0x3807, &ca("00000", 0, 0)) }
+                }
+            }
+            0x1805 => reply(0, 0).section(0x3807, &ca("00000", change, left.len() as u32)),
+            0x1804 => {
+                at = 0;
+                if !left.is_empty() { open = Some(left.remove(0)); }
+                let mut stopped = false;
+                for _ in 0..if slow { 200 } else { 0 } {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let mut c = jobs();
+                    if let Some(i) = c.iter().position(|j| *j == job) { c.remove(i); stopped = true; break; }
+                }
+                if stopped { last = (-952, "57014", "Processing of the SQL statement ended. Reason code 1.".into()); reply(1, -952) }
+                else { let p = reply(0, 0).section(0x3807, &ca("00000", 0, 0)); match (&open, bitmap & 0x0800_0000 != 0) { (Some(t), true) => p.section(0x3812, &describe(t)), _ => p } }
+            }
+            0x180B => {
+                let t = open.as_ref()?;
+                let n = u32::from_be_bytes(get(0x380C)?.try_into().ok()?) as usize;
+                let rows = &t.rows[at.min(t.rows.len())..(at + n).min(t.rows.len())];
+                at += rows.len();
+                let end = rows.len() < n;
+                let p = if end { reply(1, 100) } else { reply(0, 0) };
+                if rows.is_empty() { p } else { p.section(0x380E, &encode_rows(t, rows)) }
+            }
+            0x1816 => {
+                let k = u32::from_be_bytes(get(0x3818)?.try_into().ok()?);
+                let text = format!("Customer {k}: préfère le matin. ").repeat(if k == 2 { 40_000 } else { 1 });
+                let ask = u32::from_be_bytes(get(0x3819)?.try_into().ok()?) as usize;
+                let b = &text.as_bytes()[..text.len().min(ask)];
+                reply(0, 0).section(0x380F, &[&1208u16.to_be_bytes()[..], &(b.len() as u32).to_be_bytes(), b].concat()).section(0x3810, &[&[0, 4][..], &(text.len() as u32).to_be_bytes()].concat())
+            }
+            0x1F00 => {
+                let msg = |s: &str| { let b = encode(s); [&37u16.to_be_bytes()[..], &(b.len() as u16).to_be_bytes(), &b].concat() };
+                reply(0, 0).section(0x3801, &[&37u16.to_be_bytes()[..], &encode(&format!("SQL{:04}", -last.0))].concat()).section(0x3802, &msg(&last.2))
+                    .section(0x3803, &msg("&N Cause . . . . . :   This is the demo host. &N Recovery  . . . :   Check the statement and try again.")).section(0x3807, &ca(last.1, 0, 0))
+            }
+            0x1818 => { jobs().push(get(0x3826)?.get(4..)?.to_vec()); reply(0, 0) }
+            0x180A => reply(0, 0),
+            _ => reply(3, -1),
+        };
+        if answer { p.send(&mut s).ok()?; }
+    }
+}

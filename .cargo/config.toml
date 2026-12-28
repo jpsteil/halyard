@@ -1,0 +1,15 @@
+# Windows only. GNU ld 2.38, which Ubuntu 22.04 pairs with mingw-w64, writes bad
+# relocations for thread-local storage: the program crashes as soon as Windows
+# loads it anywhere but its preferred address. Rust's own linker gets them right.
+# The paths are where Ubuntu's mingw-w64 package puts its libraries.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = [
+    "-C", "linker-flavor=ld.lld",
+    "-C", "link-self-contained=no",
+    "-L", "native=/usr/x86_64-w64-mingw32/lib",
+    "-L", "native=/usr/lib/gcc/x86_64-w64-mingw32/10-win32",
+    "-C", "link-arg=/usr/x86_64-w64-mingw32/lib/crt2.o",
+    "-C", "link-arg=/usr/lib/gcc/x86_64-w64-mingw32/10-win32/crtbegin.o",
+    "-C", "link-arg=/usr/lib/gcc/x86_64-w64-mingw32/10-win32/crtend.o",
+]

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Halyard
+GenericName=IBM i Client
+Comment=5250 terminal, SPOOL files, IFS files and SQL for IBM i
+Exec=halyard
+Icon=halyard
+Terminal=false
+Categories=Network;TerminalEmulator;
+Keywords=IBM i;AS400;iSeries;5250;SPOOL;SQL;
+StartupWMClass=halyard

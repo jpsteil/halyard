@@ -1,0 +1,143 @@
+//! Saved systems and preferences. Passwords are never written here.
+use crate::host::Ports;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct System {
+    pub name: String, pub host: String, pub port: u16, pub tls: bool, pub user: String, pub device: String, pub wide: bool,
+    /// Ask before running SQL that changes data.
+    pub production: bool,
+    /// Certificate fingerprint the user chose to trust.
+    pub pin: String,
+    #[serde(skip)]
+    pub ports: Option<Ports>,
+}
+impl Default for System {
+    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, production: false, pin: String::new(), ports: None } }
+}
+impl System {
+    pub fn title(&self) -> &str { if self.name.is_empty() { &self.host } else { &self.name } }
+    /// Whether an open tab was started from this saved system.
+    pub fn same_entry(&self, o: &System) -> bool { (&self.name, &self.host, self.port) == (&o.name, &o.host, o.port) }
+    pub fn host_ports(&self) -> Ports { self.ports.unwrap_or_else(|| Ports::standard(self.tls)) }
+}
+
+/// How terminals look and what their keys do, on every system.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalSettings { /// One of `theme::SCREENS`; empty means the first.
+    pub colors: String, /// Used by "Custom": background, then the seven display colours.
+    pub custom: Option<[u32; 8]>, /// Largest text size; 0 fits the window.
+    pub size: f32, pub keys: crate::ui::keys::Map, pub macros: Vec<crate::ui::macros::Macro> }
+
+/// Tabs that open together.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionSet { pub name: String, pub tabs: Vec<SavedTab>, /// Open when Halyard starts.
+    pub start: bool }
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedTab { pub system: String, pub host: String, pub port: u16, /// "5250", "spool", "files" or "sql".
+    pub tool: String }
+impl SavedTab {
+    /// The saved system this meant, even if it was renamed since.
+    pub fn find<'a>(&self, all: &'a [System]) -> Option<&'a System> {
+        let host = |s: &&System| s.host == self.host;
+        all.iter().filter(host).find(|s| s.name == self.system && s.port == self.port).or_else(|| all.iter().filter(host).find(|s| s.name == self.system || s.port == self.port)).or_else(|| all.iter().find(host))
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config { pub systems: Vec<System>, /// One of `theme::THEMES`.
+    pub theme: String, /// What version 0.1.0 used, still written for it.
+    pub light: bool, pub terminal: TerminalSettings, pub sets: Vec<SessionSet>, #[serde(skip)] pub temporary: bool }
+
+pub use crate::system::settings_folder as folder;
+pub fn file() -> Option<PathBuf> { folder().map(|d| d.join("config.json")) }
+impl Config {
+    pub fn load() -> Result<Config, String> {
+        let Some(p) = file().filter(|p| p.exists()) else { return Ok(Config::default()) };
+        let s = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
+        serde_json::from_str(&s).map(Config::upgraded).map_err(|e| format!("{}: {e}", p.display()))
+    }
+    fn upgraded(mut self) -> Config {
+        if self.theme.is_empty() { self.theme = if self.light { "Light" } else { "Dark" }.into(); }
+        self
+    }
+    pub fn save(&self) -> Result<(), String> {
+        if self.temporary { return Ok(()); }
+        let p = file().ok_or("No home folder")?;
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(p.parent().unwrap_or(Path::new(".")))?;
+            let tmp = p.with_extension("tmp");
+            std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+            std::fs::rename(tmp, &p)
+        };
+        write().map_err(|e| format!("Couldn't save settings: {e}"))
+    }
+}
+
+/// Systems described by the user's existing emulator session files (`.hod`).
+pub fn import() -> Vec<System> {
+    let Some(home) = std::env::home_dir() else { return vec![] };
+    let mut out: Vec<System> = vec![];
+    // Windows keeps these under Documents.
+    let dirs = [home.join("IBM/iAccessClient/Emulator"), home.join("Documents/IBM/iAccessClient/Emulator")];
+    for e in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| !x.eq_ignore_ascii_case("hod")) { continue; }
+        let Ok(b) = std::fs::read(&p) else { continue };
+        let name = p.file_stem().unwrap_or_default().to_string_lossy();
+        out.extend(parse_session(&String::from_utf8_lossy(&b), &name));
+    }
+    out
+}
+fn parse_session(s: &str, name: &str) -> Option<System> {
+    let mut in_terminal = false;
+    let mut v = System { name: name.to_string(), port: 23, tls: false, wide: false, ..Default::default() };
+    for line in s.lines() {
+        let line = line.trim();
+        if line.starts_with('[') { in_terminal = line == "[Terminal]"; continue; }
+        let Some((k, val)) = line.split_once('=').filter(|_| in_terminal) else { continue };
+        match k.to_ascii_lowercase().as_str() {
+            "host" => v.host = val.to_string(),
+            "port" => v.port = val.parse().unwrap_or(23),
+            "ssl" => v.tls = val == "true",
+            "userid" => v.user = val.to_string(),
+            "workstationid" => v.device = val.to_string(),
+            "screensize" => v.wide = val == "5",
+            _ => {}
+        }
+    }
+    (!v.host.is_empty()).then_some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn older_settings_still_load() {
+        let old = |s: &str| serde_json::from_str::<Config>(s).unwrap().upgraded();
+        let c = old(r#"{"systems":[{"name":"A","host":"h"}],"light":true}"#);
+        assert_eq!((c.theme.as_str(), c.systems.len(), c.sets.len(), c.terminal.size), ("Light", 1, 0, 0.0));
+        assert_eq!(old("{}").theme, "Dark");
+        let c = Config { theme: "Plum".into(), terminal: TerminalSettings { custom: Some([1; 8]), size: 18.0, ..Default::default() }, ..c };
+        assert_eq!(serde_json::to_string(&old(&serde_json::to_string(&c).unwrap())).unwrap(), serde_json::to_string(&c).unwrap());
+    }
+    #[test]
+    fn sets_find_their_systems() {
+        let s = |n: &str, h: &str, port| System { name: n.into(), host: h.into(), port, ..Default::default() };
+        let all = [s("A", "h", 23), s("B", "h", 992), s("C", "x", 23)];
+        let t = |n: &str, h: &str, port| SavedTab { system: n.into(), host: h.into(), port, tool: "sql".into() }.find(&all).map(|s| s.name.clone());
+        assert_eq!((t("B", "h", 992), t("New", "h", 992), t("New", "x", 1), t("A", "gone", 23)), (Some("B".into()), Some("B".into()), Some("C".into()), None));
+    }
+    #[test]
+    fn session_file_import() {
+        let v = parse_session("[Icon]\nhost=no\n[Terminal]\nhost=sys.example\nport=992\nSSL=true\nscreenSize=5\n[X]\nport=1\n", "work").unwrap();
+        assert_eq!((v.name.as_str(), v.host.as_str(), v.port, v.tls, v.wide), ("work", "sys.example", 992, true, true));
+        assert!(parse_session("[Terminal]\nport=23\n", "x").is_none());
+    }
+}
