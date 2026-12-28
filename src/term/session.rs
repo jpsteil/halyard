@@ -75,6 +75,7 @@ fn run(o: &Options, s: &Mutex<Shared>, rx: &mpsc::Receiver<Vec<u8>>, wake: &impl
                     for r in replies { c.write_all(&frame(&r))?; }
                 }
                 Event::Started { system, device } => { let mut g = lock(s); g.system = system; g.device = device; }
+                Event::Endless => return Err(Error::Protocol("a message that never ends".into())),
                 Event::Refused { code, reason } => return Err(Error::Host(format!("{reason} ({code})"))),
             }
         }

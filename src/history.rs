@@ -1,7 +1,6 @@
 //! What was run on each system, and queries kept by name.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::PathBuf;
 
 pub const KEEP: usize = 500;
@@ -25,15 +24,7 @@ fn read<T: serde::de::DeserializeOwned + Default>(p: &PathBuf) -> Result<T, Stri
 }
 /// Statements can hold private values, so only the owner may read these files.
 fn write<T: Serialize>(p: &PathBuf, v: &T) -> Result<(), String> {
-    let go = || -> std::io::Result<()> {
-        if let Some(d) = p.parent() { std::fs::create_dir_all(d)?; }
-        let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
-        o.open(&tmp)?.write_all(&serde_json::to_vec(v)?)?;
-        std::fs::rename(tmp, p)
-    };
+    let go = || crate::system::write_private(p, &serde_json::to_vec(v)?);
     go().map_err(|e| format!("{}: {e}", p.display()))
 }
 

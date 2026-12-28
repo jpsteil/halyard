@@ -7,6 +7,8 @@ pub struct Entry { pub name: String, pub directory: bool, pub link: bool, pub si
 
 pub struct Files { s: Stream, level: u16, block: u32 }
 
+/// The most memory one folder's listing may take: over a million files.
+const MOST: usize = 256 << 20;
 const UNICODE: u16 = 1200;
 /// The protocol level to ask for, as IBM's own client does from V6R1 on.
 const LEVEL: u16 = 16;
@@ -56,12 +58,16 @@ impl Files {
         t[16..18].copy_from_slice(&0x0101u16.to_be_bytes());
         let pattern = format!("{}/*", dir.trim_end_matches('/'));
         Packet::new(FILE, 0x000A, &t).section(0x0002, &utf16(&pattern)).send(&mut self.s)?;
-        let mut out = vec![];
+        let (mut out, mut held) = (vec![], 0);
         let mut failed = None;
         loop {
             let r = Packet::receive(&mut self.s)?;
             match r.id() {
-                0x8005 => if let Some(e) = self.entry(&r)? { out.push(e) },
+                0x8005 => if let Some(e) = self.entry(&r)? {
+                    held += size_of::<Entry>() + e.name.len();
+                    if held > MOST { return Err(Error::Protocol("a folder listing too large to hold in memory".into())); }
+                    out.push(e)
+                },
                 0x8001 => match r.u16(22)? { 0 | 18 => {} rc => failed = Some(failure(rc)) },
                 id => return Err(Error::Protocol(format!("file reply {id:04X}"))),
             }

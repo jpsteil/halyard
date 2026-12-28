@@ -20,11 +20,16 @@ impl Page {
     }
 }
 
-pub fn to_pages(d: &[u8]) -> Vec<String> {
-    let mut pages = vec![];
+pub fn to_pages(d: &[u8]) -> Vec<String> { lay_out(d, usize::MAX).0 }
+/// The pages, and whether some were left out because they'd take more than
+/// `limit` bytes. A few bytes can move the print position across a whole page.
+pub fn lay_out(d: &[u8], limit: usize) -> (Vec<String>, bool) {
+    let (mut pages, mut held, mut counted) = (vec![], 0usize, 0);
     let mut p = Page::default();
     let mut i = 0;
     while i < d.len() {
+        while let Some(p) = pages.get(counted) { held += size_of::<String>() + String::len(p); counted += 1; }
+        if held > limit { return (pages, true); }
         let b = d[i];
         i += 1;
         let arg = |k: usize| d.get(i + k).copied().unwrap_or(0) as usize;
@@ -60,12 +65,19 @@ pub fn to_pages(d: &[u8]) -> Vec<String> {
     }
     if !p.lines.is_empty() { pages.push(p.text()); }
     if pages.is_empty() { pages.push(String::new()); }
-    pages
+    (pages, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pages_stop_at_the_limit() {
+        let d = [0x34, 0xC4, 255, 0x34, 0xC0, 255, 0xC1, 0x0C].repeat(1000);
+        let (p, cut) = lay_out(&d, 100_000);
+        assert!(cut && p.len() < 250 && p[..] == to_pages(&d)[..p.len()]);
+        assert!(!lay_out(&d, 1 << 20).1);
+    }
     #[test]
     fn positions_and_page_breaks() {
         let mut d = vec![0x2B, 0xD2, 0x04, 0x29, 0, 0, 0x34, 0xC4, 2, 0x34, 0xC0, 5];

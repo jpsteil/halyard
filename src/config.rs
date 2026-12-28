@@ -1,7 +1,7 @@
 //! Saved systems and preferences. Passwords are never written here.
 use crate::host::Ports;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,12 +72,7 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         if self.temporary { return Ok(()); }
         let p = file().ok_or("No home folder")?;
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(p.parent().unwrap_or(Path::new(".")))?;
-            let tmp = p.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-            std::fs::rename(tmp, &p)
-        };
+        let write = || crate::system::write_private(&p, &serde_json::to_vec_pretty(self)?);
         write().map_err(|e| format!("Couldn't save settings: {e}"))
     }
 }

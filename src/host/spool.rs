@@ -121,6 +121,9 @@ impl Spool {
         r
     }
     fn list_batches(&mut self, user: &str, mut batch: impl FnMut(Vec<Spooled>) -> bool) -> Result<bool> {
+        // Over a million files; each arrives in about 400 bytes.
+        const MOST: usize = 1 << 30;
+        let mut held = 0;
         const WANTED: [u16; 14] = [0x68, 0x69, 0x3B, 0x3E, 0x3C, 0x4A, 0x49, 0x6A, 0x6F, 0x74, 0x30, 0x22, 0x6E, 0x5A];
         let mut ids = (WANTED.len() as u16).to_be_bytes().to_vec();
         ids.extend(2u16.to_be_bytes());
@@ -132,6 +135,8 @@ impl Spool {
         let mut failed = None;
         loop {
             let r = self.receive()?;
+            held += r.0.len();
+            if held > MOST { return Err(Error::Protocol("a list too large to hold in memory".into())); }
             match r.u16(26)? {
                 0 => {
                     let sec = r.sections();
@@ -197,7 +202,8 @@ impl Spool {
         if !f.kind.is_empty() && f.kind != "*SCS" { return Err(Error::Host(format!("Preview supports *SCS SPOOL files; this one is {}", f.kind))); }
         const LIMIT: usize = 32 << 20;
         let d = self.data(f, LIMIT)?;
-        Ok((scs::to_pages(&d), d.len() >= LIMIT))
+        let (p, cut) = scs::lay_out(&d, 256 << 20);
+        Ok((p, cut || d.len() >= LIMIT))
     }
 
     pub fn act(&mut self, f: &Spooled, a: Action) -> Result<()> {

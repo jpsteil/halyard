@@ -143,17 +143,103 @@ pub fn tables(s: &str) -> Vec<Table> {
 }
 
 /// Why a statement deserves a second look before it runs.
-pub fn risk(s: &str, production: bool) -> Option<&'static str> {
-    let v = verb(s);
-    let filtered = top(s).iter().any(|w| w.0 == "WHERE");
-    match v.as_str() {
-        "DELETE" if !filtered => Some("deletes every row in the table"),
-        "UPDATE" if !filtered => Some("updates every row in the table"),
-        "TRUNCATE" => Some("empties the table"),
-        "DROP" => Some("removes the object for good"),
-        "DELETE" if production => Some("deletes rows"),
-        "UPDATE" | "MERGE" if production => Some("changes rows"),
-        "ALTER" if production => Some("changes the structure of an object"),
+pub fn risk(s: &str, production: bool) -> Option<&'static str> { risk_in(s, production, 0) }
+
+const OBJECTS: [&str; 21] = ["ALIAS", "COLLECTION", "DISTINCT", "FUNCTION", "INDEX", "MASK", "PACKAGE", "PERMISSION", "PROCEDURE", "PROGRAM", "ROUTINE", "SCHEMA", "SEQUENCE", "SPECIFIC", "SYNONYM", "TABLE", "TRIGGER", "TYPE", "VARIABLE", "VIEW", "XSROBJECT"];
+const UNSEEN_SQL: &str = "builds SQL as it runs, so Halyard can't check it";
+const UNSEEN_COMMAND: &str = "runs a system command that Halyard can't check";
+
+/// Looks through the whole statement, since blocks, subqueries and system
+/// commands can hold a change that its first word doesn't show.
+fn risk_in(s: &str, production: bool, deep: u8) -> Option<&'static str> {
+    let t = solid(s);
+    let text = |i: usize| t.get(i).map_or("", |t| &s[t.1.clone()]);
+    let word = |i: usize| t.get(i).filter(|t| t.0 == Token::Word).map(|t| s[t.1.clone()].to_ascii_uppercase()).unwrap_or_default();
+    let first = (0..t.len()).find(|&i| text(i) != "(")?;
+    // Creating or altering a routine doesn't run what's inside it.
+    let object = first + if word(first + 1) == "OR" { 3 } else { 1 };
+    if matches!(word(first).as_str(), "CREATE" | "ALTER") && matches!(word(object).as_str(), "PROCEDURE" | "FUNCTION" | "TRIGGER" | "SPECIFIC") {
+        return (production && word(first) == "ALTER").then_some("changes the structure of an object");
+    }
+    // Whether a word follows in the same statement, outside any parentheses.
+    let has = |from: usize, w: &str| {
+        let mut depth = 0i32;
+        for i in from..t.len() {
+            match text(i) { "(" => depth += 1, ")" if depth == 0 => return false, ")" => depth -= 1, ";" if depth == 0 => return false, _ if depth == 0 && word(i) == w => return true, _ => {} }
+        }
+        false
+    };
+    let mut milder = None;
+    for i in first..t.len() {
+        let before = if i > first { text(i - 1).to_ascii_uppercase() } else { String::new() };
+        // A column or alias that happens to have such a name.
+        if matches!(before.as_str(), "." | "/" | "AS") && !text(i).trim_matches('"').eq_ignore_ascii_case("QCMDEXC") { continue; }
+        let next = word(i + 1);
+        let object = OBJECTS.contains(&next.as_str());
+        let (always, sometimes) = match word(i).as_str() {
+            "DELETE" if i == first || (next == "FROM" && !matches!(before.as_str(), "SELECT" | ",")) => ((!has(i + 1, "WHERE")).then_some("deletes every row in the table"), Some("deletes rows")),
+            "UPDATE" if i == first || (!matches!(before.as_str(), "FOR" | "ON" | "KEEP") && !matches!(next.as_str(), "SET" | "OF" | "ON" | "FROM") && has(i + 1, "SET")) => ((!has(i + 1, "WHERE")).then_some("updates every row in the table"), Some("changes rows")),
+            "TRUNCATE" if i == first || (text(i + 1) != "(" && (next == "TABLE" || matches!(before.as_str(), ";" | "THEN" | "ELSE" | "DO" | "BEGIN" | "ATOMIC" | "LOOP" | "REPEAT"))) => (Some("empties the table"), None),
+            "REPLACE" if before == "ON" && next == "DELETE" && word(i + 2) == "ROWS" => (Some("empties the table if it exists"), None),
+            "DROP" if i == first || object => (Some("removes the object for good"), None),
+            "MERGE" if i == first || next == "INTO" => (None, Some("changes rows")),
+            "ALTER" if i == first || object => (None, Some("changes the structure of an object")),
+            "EXECUTE" if next == "IMMEDIATE" => match literal(s, &t, i + 2) { Some((q, true)) if deep < 4 => (risk_in(&q, production, deep + 1), None), _ => (Some(UNSEEN_SQL), None) },
+            "PREPARE" if word(i + 2) == "FROM" => match literal(s, &t, i + 3) { Some((q, true)) if deep < 4 => (risk_in(&q, production, deep + 1), None), _ => (Some(UNSEEN_SQL), None) },
+            _ if text(i).trim_matches('"').eq_ignore_ascii_case("QCMDEXC") && text(i + 1) == "(" => {
+                // The command may be given by name: COMMAND => '...'.
+                let at = if text(i + 3) == "=" && text(i + 4) == ">" { i + 5 } else { i + 2 };
+                match literal(s, &t, at) { Some((c, whole)) => (command_risk(&c, whole, production, deep), production.then_some("runs a system command").filter(|_| !harmless(&c))), None => (Some(UNSEEN_COMMAND), None) }
+            }
+            _ => (None, None),
+        };
+        if always.is_some() { return always; }
+        if production { milder = milder.or(sometimes); }
+    }
+    milder
+}
+/// The string at a token, and whether it's the whole value rather than a piece of one.
+fn literal(s: &str, t: &[(Token, Range<usize>)], mut i: usize) -> Option<(String, bool)> {
+    let mut raw = String::new();
+    let mut end = None;
+    // A doubled quote was read as two strings side by side.
+    while let Some((Token::Text, r)) = t.get(i) {
+        if end.is_some_and(|e| e != r.start) { break; }
+        raw.push_str(&s[r.clone()]);
+        end = Some(r.end);
+        i += 1;
+    }
+    end?;
+    let q = raw.strip_prefix('\'')?;
+    let whole = t.get(i).is_none_or(|t| matches!(&s[t.1.clone()], ")" | "," | ";"));
+    Some((q.strip_suffix('\'').unwrap_or(q).replace("''", "'"), whole))
+}
+/// The name of a CL command, without its library.
+fn command_name(c: &str) -> String {
+    let w = c.trim_start_matches(|c: char| c.is_whitespace() || c == '?').split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or_default();
+    w.rsplit('/').next().unwrap_or_default().to_ascii_uppercase()
+}
+fn harmless(c: &str) -> bool {
+    let n = command_name(c);
+    ["DSP", "WRK", "PRT", "RTV", "CHK", "OVR"].iter().any(|p| n.starts_with(p)) || matches!(n.as_str(), "ADDLIBLE" | "RMVLIBLE" | "CHGLIBL" | "CHGCURLIB" | "DLTOVR" | "DLYJOB" | "PING")
+}
+fn command_risk(c: &str, whole: bool, production: bool, deep: u8) -> Option<&'static str> {
+    let n = command_name(c);
+    if !whole && !c.trim_start().contains(char::is_whitespace) { return Some(UNSEEN_COMMAND); }
+    if harmless(c) { return None; }
+    if ["DLT", "CLR", "RMV", "END", "INZ"].iter().any(|p| n.starts_with(p)) || matches!(n.as_str(), "DEL" | "ERASE" | "RD" | "RMDIR" | "PWRDWNSYS") { return Some("runs a system command that deletes or ends something"); }
+    let upper = c.to_ascii_uppercase();
+    match n.as_str() {
+        "QSH" | "STRQSH" | "RUNSQLSTM" => Some(UNSEEN_COMMAND),
+        "SBMJOB" | "RUNSQL" if !whole || deep >= 4 => Some(UNSEEN_COMMAND),
+        "SBMJOB" => {
+            let inner = upper.find("CMD(").map(|i| &c[i + 4..]).or_else(|| c.trim_start().split_once(char::is_whitespace).map(|x| x.1.trim_start().trim_start_matches('(')))?;
+            command_risk(inner, true, production, deep + 1)
+        }
+        "RUNSQL" => {
+            let (a, b) = (c.find('\'')?, c.rfind('\'')?);
+            risk_in(&c.get(a + 1..b)?.replace("''", "'"), production, deep + 1)
+        }
         _ => None,
     }
 }
@@ -273,6 +359,25 @@ mod tests {
         assert!(risk("delete from a where b=1", false).is_none() && risk("delete from a where b=1", true).is_some());
         assert!(risk("delete from a -- where b=1", false).is_some());
         assert!(risk("select 1 from a", true).is_none() && risk("insert into a values(1)", true).is_none());
+    }
+    #[test]
+    fn risks_below_the_surface() {
+        // Always asked about.
+        for s in ["begin delete from a; end", "begin atomic if x = 1 then update a set b = (select c from d where e = 1); end if; end", "l1: begin truncate table a; end", "begin drop table a; end",
+            "begin declare exit handler for sqlexception delete from a; end", "begin update a set b=1 where c=2; delete from b; end", "select * from final table(delete from a)", "select * from old table (update a set b=1) where b=1",
+            "with x as (select 1 from a where b=1) delete from b", "create or replace table a (b int) on replace delete rows",
+            "begin execute immediate 'delete from a'; end", "begin execute immediate 'delete from a where b=''x''' || v; end", "begin prepare s from v; end",
+            "call qsys2.qcmdexc('DLTLIB PROD')", "CALL QSYS/QCMDEXC('clrpfm a/b', 0000000010.00000)", "values \"QSYS2\".\"QCMDEXC\"('QSYS/DLTF A')", "select qsys2.qcmdexc('DLTF ' || name) from t", "call qsys2.qcmdexc(command => 'ENDSBS QINTER')",
+            "call qcmdexc(:c)", "call qcmdexc(x'C1')", "call qcmdexc('DL' || v)", "call qcmdexc('SBMJOB CMD(DLTF A) JOB(X)')", "call qcmdexc('SBMJOB (DLTF A)')", "call qcmdexc('RUNSQL SQL(''delete from a'') COMMIT(*NONE)')", "call qcmdexc('QSH CMD(''rm -r /x'')')"] {
+            assert!(risk(s, false).is_some(), "{s}");
+        }
+        // Asked about only in production.
+        for s in ["begin delete from a where b=1; end", "select * from final table(update a set b=1 where c=2)", "begin merge into a using b on 1=1 when matched then update set c=1; end", "begin alter table a drop column b; end", "alter trigger t disable",
+            "call qcmdexc('CHGOBJOWN A *FILE B')", "begin execute immediate 'update a set b=1 where c=''d'''; end"] { assert!(risk(s, false).is_none() && risk(s, true).is_some(), "{s}"); }
+        // Never.
+        for s in ["create or replace procedure p() begin delete from a; end", "create trigger t after delete on a for each row begin drop table b; end", "create or replace table a (b int) on replace preserve rows", "create table a (b int references c on delete cascade)",
+            "select \"DELETE\", a.update, truncate(b, 2) from a for update of c", "select delete from a", "select 'delete from a', x as update from a -- drop table b", "grant update, delete on a to b", "select replace(a, 'x', 'y') from b with rs use and keep update locks",
+            "call qcmdexc('DSPFD FILE(DLTLOG) OUTPUT(*OUTFILE)')", "call qcmdexc('ADDLIBLE A')", "values qcmdexc", "call p('DLTF A')", "", "(("] { assert_eq!(risk(s, true), None, "{s}"); }
     }
     #[test]
     fn formatting() {

@@ -20,6 +20,14 @@ const LOB_INLINE: u32 = 32 * 1024;
 /// The most read from one large object, and from all of them in one result.
 const LOB_LIMIT: u32 = 1 << 20;
 const LOB_BUDGET: usize = 64 << 20;
+/// The most memory one statement's rows may take, large objects aside.
+const ROW_BUDGET: usize = 1 << 30;
+/// Db2 allows 8,000 columns. Blocks are asked for at about 256 KB, so even
+/// empty values stay far below this many.
+const MOST_COLUMNS: usize = 8000;
+const MOST_VALUES: usize = 1 << 20;
+/// Db2's largest decimal scale.
+const MOST_SCALE: usize = 63;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -40,6 +48,8 @@ impl Value {
             Value::Bad => "++++".into(),
         }
     }
+    /// Roughly the memory this takes.
+    fn weight(&self) -> usize { size_of::<Value>() + match self { Value::Text(s) | Value::Number(s) => s.len(), Value::Bytes(b) => b.len(), _ => 0 } }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -120,7 +130,8 @@ impl Canceller {
     }
 }
 
-pub struct Database { s: Stream, request: u32, login: Login, level: u8, job: Vec<u8>,
+pub struct Database { s: Stream, request: u32, login: Login, level: u8, job: Vec<u8>, /// Memory taken by the last statement's rows.
+    held: usize,
     /// How long the last statement took to run, and to deliver its rows.
     pub took: (Duration, Duration) }
 
@@ -153,7 +164,7 @@ fn ca(r: &Packet) -> (u32, u32, String) {
 impl Database {
     pub fn connect(l: &Login, password_level: u8) -> Result<Database> {
         let s = auth::start(l, DATABASE, l.ports.database, password_level)?;
-        let mut d = Database { s, request: 0, login: l.clone(), level: password_level, job: vec![], took: Default::default() };
+        let mut d = Database { s, request: 0, login: l.clone(), level: password_level, job: vec![], held: 0, took: Default::default() };
         let text = |s: &str| [&37u16.to_be_bytes()[..], &ebcdic::encode(s)].concat();
         let set = request(0x1F80, RETURN | ATTRIBUTES)
             .section(0x3801, &UCS2.to_be_bytes()).section(0x3802, &text("2924")).section(0x3803, &text("V7R2M01   "))
@@ -209,6 +220,7 @@ impl Database {
         self.s.set_read_timeout(None).map_err(Error::from)?;
         let start = Instant::now();
         self.took = Default::default();
+        self.held = 0;
         let r = self.statement(sql, kind, skip, limit);
         self.took.0 = start.elapsed().saturating_sub(self.took.1);
         self.s.set_read_timeout(Some(Duration::from_secs(60))).map_err(Error::from)?;
@@ -268,6 +280,8 @@ impl Database {
             if let Some(b) = find(&r, 0x380E) {
                 match rows(b, &out.columns, &mut skip) { Ok((v, n)) => { got = n; out.rows.extend(v) } Err(e) => break Err(e.into()) }
             }
+            self.held += out.rows[before..].iter().map(|r| size_of::<Vec<Value>>() + r.iter().map(Value::weight).sum::<usize>()).sum::<usize>();
+            if self.held > ROW_BUDGET { break Err(Failure::Sql(SqlError { text: "This result is too large to hold in memory (over 1 GB). Load fewer rows, or select fewer columns".into(), code: -904, ..Default::default() })); }
             if let Err(e) = self.large_objects(&out.columns, &mut out.rows[before..], &mut budget) { break Err(e); }
             if end || got == 0 { out.complete = true; }
             if out.rows.len() > limit { out.rows.truncate(limit); out.complete = false; break Ok(()); }
@@ -321,6 +335,7 @@ pub(crate) fn tidy(s: &str) -> String {
 
 fn columns(b: &[u8]) -> Result<Vec<Column>> {
     let n = be32(b, 4).ok_or_else(short)? as usize;
+    if n > MOST_COLUMNS { return Err(Error::Protocol(format!("a result with {n} columns"))); }
     let mut out = vec![];
     for i in 0..n {
         let f = b.get(16 + i * 48..).filter(|f| f.len() >= 48).ok_or_else(short)?;
@@ -345,6 +360,7 @@ fn rows(b: &[u8], columns: &[Column], skip: &mut usize) -> Result<(Vec<Vec<Value
     let (n, cols, flag, size) = (be32(b, 4).ok_or_else(short)? as usize, be16(b, 8).ok_or_else(short)? as usize, be16(b, 10).ok_or_else(short)? as usize, be32(b, 16).ok_or_else(short)? as usize);
     if n == 0 { return Ok((vec![], 0)); }
     if cols != columns.len() { return Err(Error::Protocol(format!("expected {} columns, got {cols}", columns.len()))); }
+    if n.checked_mul(cols).is_none_or(|v| v > MOST_VALUES) { return Err(Error::Protocol(format!("a block of {n} rows, more than was asked for"))); }
     let data = 20 + n * cols * flag;
     if n.checked_mul(size).and_then(|x| x.checked_add(data)).is_none_or(|end| end > b.len()) { return Err(short()); }
     let mut out = vec![];
@@ -413,6 +429,7 @@ fn float(s: String) -> Value { match s.as_str() { "NaN" => Value::Text(s), "inf"
 
 /// Place a decimal point in a run of digits.
 fn point(neg: bool, digits: &str, scale: usize) -> Value {
+    if scale > MOST_SCALE { return Value::Bad; }
     let d = digits.trim_start_matches('0');
     let d = format!("{d:0>w$}", w = scale + 1);
     let (whole, part) = d.split_at(d.len() - scale);
@@ -496,6 +513,23 @@ mod tests {
     fn num(v: Value) -> String { match v { Value::Number(s) => s, v => format!("{v:?}") } }
     fn col(sql_type: u16, length: usize, scale: u16) -> Column { Column { sql_type, length, scale, ccsid: 37, ..Default::default() } }
 
+    #[test]
+    fn absurd_replies_are_refused() {
+        assert_eq!((scaled(5, 63), scaled(5, 64), scaled(-5, 65535)), (Value::Number(format!("0.{}5", "0".repeat(62))), Value::Bad, Value::Bad));
+        assert_eq!((packed(&[0x1C], 65535), zoned(&[0xF1], 65535)), (Value::Bad, Value::Bad));
+        // Rows that take no space cost the sender nothing, however many are claimed.
+        let block = |n: u32, cols: u16, flag: u16, size: u32, data: &[u8]| { let mut b = vec![0u8; 20]; b[4..8].copy_from_slice(&n.to_be_bytes()); b[8..10].copy_from_slice(&cols.to_be_bytes()); b[10..12].copy_from_slice(&flag.to_be_bytes()); b[16..20].copy_from_slice(&size.to_be_bytes()); b.extend(data); b };
+        let empty = |n: usize| vec![Column { sql_type: 452, ..Default::default() }; n];
+        assert!(rows(&block(u32::MAX, 1, 0, 0, &[]), &empty(1), &mut 0).is_err());
+        assert!(rows(&block(2000, 8000, 0, 0, &[]), &empty(8000), &mut 0).is_err());
+        assert!(rows(&block(u32::MAX, 8000, u16::MAX, u32::MAX, &[]), &empty(8000), &mut 0).is_err());
+        // The most ever asked for is fine.
+        assert_eq!(rows(&block(2000, 1, 0, 1, &[0x40; 2000]), &[Column { length: 1, ..empty(1).remove(0) }], &mut 0).unwrap().1, 2000);
+        assert_eq!(rows(&block(1, 8000, 0, 0, &[]), &empty(8000), &mut 0).unwrap().1, 1);
+        let mut many = vec![0u8; 16 + 48 * 8001];
+        many[4..8].copy_from_slice(&8001u32.to_be_bytes());
+        assert!(columns(&many).is_err());
+    }
     #[test]
     fn decimals_keep_every_digit() {
         assert_eq!(num(packed(&[0x12, 0x34, 0x5F], 2)), "123.45");

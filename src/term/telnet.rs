@@ -6,7 +6,12 @@ const SB: u8 = 250; const SE: u8 = 240; const EOR: u8 = 239;
 const BINARY: u8 = 0; const TTYPE: u8 = 24; const END_RECORD: u8 = 25; const NEW_ENVIRON: u8 = 39;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Event { Record(Vec<u8>), Send(Vec<u8>), Started { system: String, device: String }, Refused { code: String, reason: &'static str } }
+pub enum Event { Record(Vec<u8>), Send(Vec<u8>), Started { system: String, device: String }, Refused { code: String, reason: &'static str },
+    /// The host went on sending without ever ending its message.
+    Endless }
+
+/// Far more than any screen: a full 27 × 132 one takes under 100 KB.
+const MOST: usize = 1 << 20;
 
 #[derive(Default)]
 enum State { #[default] Data, Iac, Verb(u8), Sub, SubIac }
@@ -36,6 +41,7 @@ impl Telnet {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Event> {
         let mut out = vec![];
         for &b in bytes {
+            if self.rec.len().max(self.sub.len()) >= MOST { (self.rec, self.sub, self.state) = Default::default(); out.push(Event::Endless); return out; }
             self.state = match std::mem::take(&mut self.state) {
                 State::Data if b == IAC => State::Iac,
                 State::Data => { self.rec.push(b); State::Data }
@@ -137,6 +143,18 @@ mod tests {
         let Event::Send(e) = t.feed(&[IAC, SB, NEW_ENVIRON, 1, IAC, SE]).remove(0) else { panic!() };
         assert!(e.windows(13).any(|w| w == b"DEVNAME\x01DESK1"));
         assert_eq!(t.feed(&frame(&[1, IAC, 2])), [Event::Record(vec![1, IAC, 2])]);
+    }
+    #[test]
+    fn messages_must_end() {
+        for start in [&[][..], &[IAC, SB]] {
+            let mut t = Telnet::new(false, "");
+            t.feed(start);
+            let ev: Vec<_> = (0..1025).flat_map(|_| t.feed(&[0x40; 1024])).collect();
+            assert_eq!(ev, [Event::Endless]);
+            assert!(t.rec.capacity().max(t.sub.capacity()) <= MOST);
+        }
+        let big = vec![7; MOST - 1];
+        assert_eq!(Telnet::new(false, "").feed(&frame(&big)), [Event::Record(big)]);
     }
     #[test]
     fn split_reads_are_reassembled() {

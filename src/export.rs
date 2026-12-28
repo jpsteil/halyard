@@ -14,16 +14,32 @@ impl Format {
     }
 }
 
+/// Text a spreadsheet would run as a formula gets an apostrophe in front, so
+/// that a value in the database can't act on whoever opens the results.
+fn inert(s: &str) -> std::borrow::Cow<'_, str> {
+    // Leading space and quotes can be dropped on the way in.
+    let t = s.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '"');
+    let number = |t: &str| t.trim_end().parse::<f64>().is_ok_and(f64::is_finite);
+    let live = match t.chars().next() {
+        Some('=' | '@' | '＝' | '＠') => true,
+        Some('+' | '-' | '＋' | '－') => !number(t) && t.contains(char::is_alphanumeric),
+        _ => false,
+    };
+    if live { format!("'{s}").into() } else { s.into() }
+}
+/// Only text can be a formula; numbers are left alone.
+fn sheet(v: &Value) -> std::borrow::Cow<'_, str> { if let Value::Text(s) = v { inert(s) } else { v.show() } }
+
 /// Tab-separated, for pasting into a spreadsheet.
 pub fn tabbed(d: &Rows, order: &[usize], headings: bool) -> String {
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    let head = headings.then(|| d.columns.iter().map(|c| clean(&c.name)).collect::<Vec<_>>().join("\t"));
-    head.into_iter().chain(order.iter().map(|&r| d.rows[r].iter().map(|v| clean(&v.show())).collect::<Vec<_>>().join("\t"))).collect::<Vec<_>>().join("\n")
+    let head = headings.then(|| d.columns.iter().map(|c| clean(&inert(&c.name))).collect::<Vec<_>>().join("\t"));
+    head.into_iter().chain(order.iter().map(|&r| d.rows[r].iter().map(|v| clean(&sheet(v))).collect::<Vec<_>>().join("\t"))).collect::<Vec<_>>().join("\n")
 }
 pub fn csv(d: &Rows, order: &[usize]) -> String {
     let cell = |s: &str| if s.contains(['"', ',', '\n', '\r']) || s != s.trim() { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
-    let mut out = d.columns.iter().map(|c| cell(&c.name)).collect::<Vec<_>>().join(",") + "\r\n";
-    for &r in order { out.push_str(&d.rows[r].iter().map(|v| cell(&v.show())).collect::<Vec<_>>().join(",")); out.push_str("\r\n"); }
+    let mut out = d.columns.iter().map(|c| cell(&inert(&c.name))).collect::<Vec<_>>().join(",") + "\r\n";
+    for &r in order { out.push_str(&d.rows[r].iter().map(|v| cell(&sheet(v))).collect::<Vec<_>>().join(",")); out.push_str("\r\n"); }
     out
 }
 pub fn json(d: &Rows, order: &[usize]) -> String {
@@ -86,6 +102,18 @@ mod tests {
         let j: serde_json::Value = serde_json::from_str(&json(&d, &[0, 1])).unwrap();
         assert_eq!((j[0]["ID"].as_i64(), j[0]["ID_2"].is_null(), j[1]["ID_2"].as_f64(), j[0]["NAME"].as_str()), (Some(1), true, Some(0.1), Some("a,\"b\"\tc")));
         assert_eq!(json(&d, &[]), "[]\n");
+    }
+    #[test]
+    fn text_cannot_become_a_formula() {
+        for s in ["=1+1", "@SUM(1)", "+1+1", "-2+3", "=cmd|' /C calc'!A0", " =1", "\t=1", "\n@a", "\"=1+1\"", "＝1", "-A1", "-inf"] { assert_eq!(inert(s), format!("'{s}")); }
+        for s in ["", "a=b", "-5", "+15551234", "-1.5E3 ", "-", "---", "a@b.example", "'=1", "é", "2026-12-28"] { assert_eq!(inert(s), s); }
+        let mut d = sample();
+        d.columns[0] = Column::test("=ID", 497);
+        d.rows = vec![vec![Value::Number("-1".into()), Value::Text("=HYPERLINK(\"x\",\"y\")".into()), Value::Bad]];
+        assert_eq!(csv(&d, &[0]), "'=ID,NAME,ID\r\n-1,\"'=HYPERLINK(\"\"x\"\",\"\"y\"\")\",++++\r\n");
+        assert_eq!(tabbed(&d, &[0], true), "'=ID\tNAME\tID\n-1\t'=HYPERLINK(\"x\",\"y\")\t++++");
+        // JSON isn't opened as a sheet, so it stays exact.
+        assert!(json(&d, &[0]).contains(r#""NAME": "=HYPERLINK"#));
     }
     #[test]
     fn reports_split_wide_results() {

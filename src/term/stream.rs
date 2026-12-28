@@ -59,6 +59,9 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Replies to one record. Real programs ask for one or two.
+const MOST_REPLIES: usize = 32;
+
 impl Display {
     pub fn new(allow_wide: bool) -> Self { Display { allow_wide, ..Default::default() } }
 
@@ -82,6 +85,8 @@ impl Display {
 
     fn commands(&mut self, c: &mut Cursor, out: &mut Vec<Vec<u8>>) -> Parsed<()> {
         while c.peek().is_some() {
+            // One request can ask for the screen thousands of times over.
+            if out.len() >= MOST_REPLIES { return Err(BAD_COMMAND); }
             if c.next()? != ESC { return Err(BAD_COMMAND); }
             match c.next()? {
                 0x40 => { self.reset_unit(24, 80); }
@@ -396,6 +401,13 @@ mod tests {
         d.receive(&form());
         d.screen.type_char('x').unwrap();
         assert_eq!(d.press(Aid::F(3)).unwrap().len(), 13);
+    }
+    #[test]
+    fn replies_to_one_record_are_limited() {
+        let mut d = Display::new(true);
+        let out = d.receive(&record(0, 4, &[ESC, 2].repeat(8000)));
+        assert_eq!(out.len(), MOST_REPLIES + 1); // and the error
+        assert_eq!(d.receive(&record(0, 4, &[ESC, 2])).len(), 1);
     }
     #[test]
     fn save_then_restore_is_lossless() {

@@ -11,6 +11,8 @@ pub enum What { Schemas, Tables(String), Columns(String, String) }
 /// The most rows one lookup returns.
 pub const MOST: usize = 50_000;
 impl What {
+    /// How many columns the lookup below asks for.
+    fn width(&self) -> usize { match self { What::Schemas => 2, What::Tables(_) => 3, What::Columns(..) => 6 } }
     pub fn sql(&self) -> String {
         match self {
             What::Schemas => "SELECT SCHEMA_NAME, SCHEMA_TEXT FROM QSYS2.SYSSCHEMAS ORDER BY SCHEMA_NAME".into(),
@@ -37,7 +39,11 @@ fn kind(code: &str) -> &'static str { match code { "V" => "view", "A" => "alias"
 enum Line<'a> { Item { depth: usize, what: Option<What>, name: &'a str, detail: String, hint: &'a str, pick: Option<Pick>, table: Option<String> }, Note { depth: usize, text: String, retry: Option<What> } }
 
 impl Browser {
-    pub fn received(&mut self, w: What, r: Found) { self.got.insert(w, Some(r)); }
+    pub fn received(&mut self, w: What, mut r: Found) {
+        // A reply can hold fewer columns than were asked for; show those as empty.
+        if let Ok(v) = &mut r { for row in v { row.resize(w.width(), String::new()); } }
+        self.got.insert(w, Some(r));
+    }
     /// The names to show for a search: `schema.table`, or part of either.
     fn lines(&self) -> Vec<Line<'_>> {
         let q = self.find.trim().to_uppercase();
@@ -155,6 +161,13 @@ mod tests {
         assert!(b.lines().iter().any(|l| matches!(l, Line::Item { pick: Some(Pick::Query(q)), .. } if q == "SELECT *\nFROM DATA.\"Odd one\"")));
         b.received(c, Ok(vec![row(&["AMT", "DECIMAL", "9", "2", "N", ""])]));
         assert!(b.lines().iter().any(|l| matches!(l, Line::Item { detail, .. } if detail == "DECIMAL(9,2), required")));
+        // Short replies are shown as far as they go.
+        for n in 0..6 {
+            let short = |w: &What| Ok(vec![vec!["X".to_string(); n.min(w.width())]]);
+            let (t, c) = (What::Tables(if n == 0 { "" } else { "X" }.into()), What::Columns(if n == 0 { "" } else { "X" }.into(), if n == 0 { "" } else { "X" }.into()));
+            for w in [What::Schemas, t, c] { let r = short(&w); b.unfolded.insert(w.clone()); b.received(w, r); }
+            assert_eq!(b.lines().len(), 4, "{n}");
+        }
         assert!(What::Tables("O'X".into()).sql().contains("'O''X'"));
     }
 }

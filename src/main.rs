@@ -5,6 +5,7 @@ use eframe::egui;
 fn main() -> eframe::Result {
     halyard::system::report_crashes();
     halyard::system::no_crash_dumps();
+    halyard::system::protect_settings();
     let demo = std::env::args().any(|a| a == "--demo");
     // Rendered from assets/icon.svg at 256 pixels.
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();

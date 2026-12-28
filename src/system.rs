@@ -99,6 +99,45 @@ pub fn letter_paper() -> bool {
     n > 1 && matches!(b[0], 0x31 | 0x35) && b[1] == 0
 }
 
+/// Close the settings folder to other users, along with the files that older
+/// versions left readable. On Windows the user's profile already does this.
+pub fn protect_settings() {
+    #[cfg(unix)]
+    if let Some(d) = settings_folder() { protect(&d); }
+}
+#[cfg(unix)]
+fn protect(folder: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // The folder comes first: the window's place is written there by eframe, which doesn't restrict it.
+    let _ = make_private(folder);
+    for f in ["config.json", "window.ron", "queries.json", "sql-log.json"] {
+        let p = folder.join(f);
+        if p.is_file() { let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)); }
+    }
+}
+/// Make sure a folder exists and only its owner can open it.
+fn make_private(folder: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?; }
+    Ok(())
+}
+/// Replace a settings file in one step. Only the owner may read it, since it
+/// can name systems and users, and hold statements and macros.
+pub fn write_private(p: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(d) = p.parent().filter(|d| !d.exists()) { make_private(d)?; }
+    let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
+    let mut f = o.open(&tmp)?;
+    // The mode above applies only to a new file.
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; f.set_permissions(std::fs::Permissions::from_mode(0o600))?; }
+    f.write_all(data)?;
+    drop(f);
+    std::fs::rename(tmp, p)
+}
+
 /// Where settings, saved queries and the query log live.
 #[cfg(not(windows))]
 pub fn settings_folder() -> Option<PathBuf> {
@@ -134,8 +173,14 @@ fn known_downloads() -> Option<PathBuf> {
 
 /// A name from the IBM i made safe to save under here.
 pub fn file_name(name: &str) -> String { clean(name, cfg!(windows)) }
+/// Characters that show as nothing, or that reverse the text after them, and
+/// so can make a program's name look like a document's.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}')
+}
 fn clean(name: &str, windows: bool) -> String {
-    let bad = |c: char| c == '/' || c.is_control() || windows && matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    let bad = |c: char| c == '/' || c.is_control() || unseen(c) || windows && matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
     let mut s: String = name.chars().map(|c| if bad(c) { '_' } else { c }).collect();
     if windows {
         s.truncate(s.trim_end_matches(['.', ' ']).len());
@@ -155,8 +200,29 @@ mod tests {
         for (name, linux, windows) in [
             ("../../etc/passwd", ".._.._etc_passwd", ".._.._etc_passwd"), ("..", "download", "download"), ("", "download", "download"),
             ("a:b*c?.txt", "a:b*c?.txt", "a_b_c_.txt"), ("..\\..\\x", "..\\..\\x", ".._.._x"), ("C:\\x", "C:\\x", "C__x"),
-            ("report. ", "report. ", "report"), ("con.log", "con.log", "_con.log"), ("LPT1", "LPT1", "_LPT1"), ("console.log", "console.log", "console.log"), ("COM10", "COM10", "COM10"),
+            ("report. ", "report. ", "report"), ("con.log", "con.log", "_con.log"), ("LPT1", "LPT1", "_LPT1"), ("invoice\u{202E}fdp.exe", "invoice_fdp.exe", "invoice_fdp.exe"), ("a\u{200B}.pdf\u{FEFF}", "a_.pdf_", "a_.pdf_"), ("Résumé 報告.pdf", "Résumé 報告.pdf", "Résumé 報告.pdf"), ("console.log", "console.log", "console.log"), ("COM10", "COM10", "COM10"),
         ] { assert_eq!((clean(name, false).as_str(), clean(name, true).as_str()), (linux, windows), "{name}"); }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("halyard-private-{}", std::process::id()));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let open = |p: &std::path::Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        // As older versions left them.
+        std::fs::create_dir_all(&d).unwrap();
+        open(&d, 0o775);
+        for f in ["config.json", "window.ron"] { std::fs::write(d.join(f), "old").unwrap(); open(&d.join(f), 0o664); }
+        protect(&d);
+        assert_eq!((mode(&d), mode(&d.join("config.json")), mode(&d.join("window.ron"))), (0o700, 0o600, 0o600));
+        // A new version replaces the file and stays private.
+        open(&d.join("config.json"), 0o664);
+        write_private(&d.join("config.json"), b"new").unwrap();
+        assert_eq!((mode(&d.join("config.json")), std::fs::read(d.join("config.json")).unwrap().as_slice()), (0o600, &b"new"[..]));
+        write_private(&d.join("made/x.json"), b"").unwrap();
+        assert_eq!((mode(&d.join("made")), mode(&d.join("made/x.json"))), (0o700, 0o600));
+        std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn paper_follows_the_country() { assert!(letter_locale("en_US.UTF-8") && letter_locale("es_MX") && !letter_locale("en_GB.UTF-8") && !letter_locale("de_DE@euro") && !letter_locale("C") && !letter_locale("")); }

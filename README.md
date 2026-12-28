@@ -18,7 +18,9 @@ Uploads send files byte for byte. The system is told the text is UTF-8 (CCSID 12
 
 Editing a cell finds its row by the values it was read with. Halyard first checks that exactly one row matches, so a row that has changed since, or that has an identical twin, is refused.
 
-SQL runs with auto-commit and no commitment control, so changes can't be rolled back. Halyard asks before a DROP, a TRUNCATE, or an UPDATE or DELETE without WHERE. On a system marked as production it asks before every UPDATE, DELETE, MERGE and ALTER too. INSERT, CREATE and CALL never ask.
+SQL runs with auto-commit and no commitment control, so changes can't be rolled back. Halyard asks before a DROP, a TRUNCATE, an UPDATE or DELETE without WHERE, or a CREATE OR REPLACE TABLE that deletes the rows, including inside a BEGIN … END block or a subquery. It also asks before QCMDEXC runs a command that deletes or ends something, and before SQL or commands it can't read in advance. On a system marked as production it asks before every UPDATE, DELETE, MERGE, ALTER and most QCMDEXC commands too. Other INSERT, CREATE and CALL statements don't ask, so what a procedure or trigger does isn't checked.
+
+In CSV files and copied rows, text that a spreadsheet would run as a formula (such as `=A1`) gets an apostrophe in front. Excel, JSON and PDF files, and a single copied cell, keep the exact text.
 
 ## Keys
 These are the usual ones. Preferences, Terminal keys changes them, and can tell the left Ctrl from the right.
