@@ -74,7 +74,7 @@ The result is `dist/halyard.exe`, one file that needs nothing else installed. It
 
 ## Mac
 
-GitHub builds the Mac version on its own Macs, because Apple's SDK may only be used on one: see `.github/workflows/mac.yml`. Pushing a version tag such as `v0.1.4` runs the tests, builds `halyard-VERSION.dmg` and adds it to that tag's release, which has to exist by then. Pushing a branch whose name starts with `mac` builds without releasing. On a Mac, `tools/build-mac.sh` does the same.
+The Mac version is built on a Mac, because Apple's SDK may only be used on one. GitHub does it, see Releases below, or run `tools/build-mac.sh` on a Mac of your own.
 
 One app covers Apple Silicon and Intel, from macOS 11. It isn't signed by an Apple developer account, so macOS blocks it the first time: open it once, then choose Open Anyway in System Settings, Privacy & Security. In the SQL tab use Cmd where the keys above say Ctrl, and Shift+Cmd+Enter to run every statement. Terminal keys keep Ctrl. Cmd+Q asks about uncommitted changes, but Quit in the Dock's menu doesn't.
 
@@ -86,6 +86,10 @@ tools/build-setup.sh
 ```
 
 The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's version of Linux or newer. The second makes `dist/halyard-setup-VERSION.exe` and needs the `nsis` package. It installs for the current user without an administrator, and `/S` installs it silently. Removing Halyard on either system leaves settings, saved queries and the SQL log in place. The version comes from `Cargo.toml`.
+
+## Releases
+
+GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.4`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
 
 ## License
 MIT, see `LICENSE`. The Fira fonts are under the SIL Open Font License, see `assets/README.md`.
