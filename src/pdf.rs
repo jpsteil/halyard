@@ -1,10 +1,9 @@
 //! Turns text pages into a PDF, using the Courier font every PDF reader has.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Paper { Letter, A4 }
+/// Letter unless something else is asked for, whatever the computer's region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Paper { #[default] Letter, A4 }
 impl Paper {
-    /// The paper people use where this computer's region settings say it is.
-    pub fn local() -> Paper { if crate::system::letter_paper() { Paper::Letter } else { Paper::A4 } }
     pub fn name(self) -> &'static str { match self { Paper::Letter => "Letter", Paper::A4 => "A4" } }
     fn size(self) -> (f32, f32) { match self { Paper::Letter => (612.0, 792.0), Paper::A4 => (595.0, 842.0) } }
 }

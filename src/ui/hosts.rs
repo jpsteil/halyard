@@ -652,7 +652,7 @@ impl HostTab {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 let ready = !self.pages.is_empty();
-                if ui.add_enabled(ready, Button::new("Save as PDF")).clicked() { self.save(&f, "pdf", &pdf::render(&title(&f), &self.pages, pdf::Paper::local())); }
+                if ui.add_enabled(ready, Button::new("Save as PDF")).clicked() { self.save(&f, "pdf", &pdf::render(&title(&f), &self.pages, pdf::Paper::default())); }
                 if ui.add_enabled(ready, Button::new("Save as text")).clicked() { self.save(&f, "txt", self.pages.join("\n\u{c}\n").as_bytes()); }
                 if ui.add_enabled(ready && !self.printing, Button::new("Print")).clicked() { self.open_print(ui.ctx()); }
                 if f.status == "*HELD" { if ui.button("Release").clicked() { self.send(Ask::Act(f.clone(), Action::Release)); } }
@@ -706,7 +706,7 @@ impl HostTab {
         let m = Modal::new(Id::unique("print-spool")).frame(theme::dialog(ctx)).show(ctx, |ui| {
             ui.set_width(400.0);
             ui.heading(format!("Print {}", f.name));
-            theme::dim(ui, format!("{} on {} paper", count(self.pages.len() as u64, "page"), pdf::Paper::local().name()));
+            theme::dim(ui, format!("{} on {} paper", count(self.pages.len() as u64, "page"), pdf::Paper::default().name()));
             ui.add_space(4.0);
             match &d.printers {
                 None => { ui.horizontal(|ui| { ui.spinner(); theme::dim(ui, "Finding printers"); }); }
@@ -744,7 +744,7 @@ impl HostTab {
             self.note = Some(format!("Sending {} to {printer}", f.name));
             let (tx, ctx, pages, title, name) = (self.tx.clone(), ctx.clone(), self.pages.clone(), title(f), f.name.clone());
             std::thread::spawn(move || {
-                let paper = pdf::Paper::local();
+                let paper = pdf::Paper::default();
                 let r = printing::print(&printer, d.copies, &title, &pages, paper);
                 let _ = tx.send(Got::Printed(r.map(|_| format!("Sent {name} to {printer}"))));
                 ctx.request_repaint();

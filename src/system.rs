@@ -1,4 +1,4 @@
-//! What differs between Linux and Windows: the clock, folders, paper and file names.
+//! What differs between Linux and Windows: the clock, folders and file names.
 use std::path::PathBuf;
 
 /// Say why the app can't open. On Linux the error printed at exit is enough.
@@ -76,27 +76,6 @@ pub fn prefers_light() -> bool { false }
 pub fn prefers_light() -> bool {
     let out = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.interface", "color-scheme"]).stderr(std::process::Stdio::null()).output();
     out.is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("prefer-dark"))
-}
-
-/// Whether people here use US Letter paper rather than A4.
-#[cfg(not(windows))]
-pub fn letter_paper() -> bool {
-    let get = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
-    letter_locale(&get("LC_ALL").or_else(|| get("LC_PAPER")).or_else(|| get("LANG")).unwrap_or_default())
-}
-#[cfg(any(not(windows), test))]
-fn letter_locale(locale: &str) -> bool {
-    let country = locale.split(['.', '@']).next().and_then(|l| l.split_once('_')).map_or("", |l| l.1);
-    matches!(country, "US" | "CA" | "MX" | "PH" | "CL" | "CO" | "VE" | "PR")
-}
-#[cfg(windows)]
-pub fn letter_paper() -> bool {
-    use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IPAPERSIZE};
-    let mut b = [0u16; 8];
-    // Safe: a null name means the user's own region, and the length is the buffer's.
-    let n = unsafe { GetLocaleInfoEx(std::ptr::null(), LOCALE_IPAPERSIZE, b.as_mut_ptr(), b.len() as i32) };
-    // 1 is Letter, 5 Legal, 8 A3 and 9 A4.
-    n > 1 && matches!(b[0], 0x31 | 0x35) && b[1] == 0
 }
 
 /// Close the settings folder to other users, along with the files that older
@@ -224,8 +203,6 @@ mod tests {
         assert_eq!((mode(&d.join("made")), mode(&d.join("made/x.json"))), (0o700, 0o600));
         std::fs::remove_dir_all(d).unwrap();
     }
-    #[test]
-    fn paper_follows_the_country() { assert!(letter_locale("en_US.UTF-8") && letter_locale("es_MX") && !letter_locale("en_GB.UTF-8") && !letter_locale("de_DE@euro") && !letter_locale("C") && !letter_locale("")); }
     #[test]
     fn the_clock_looks_right() {
         let (d, t) = now();

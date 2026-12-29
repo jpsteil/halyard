@@ -10,7 +10,7 @@ impl Format {
     pub fn label(self) -> &'static str { match self { Format::Excel => "Excel (.xlsx)", Format::Csv => "CSV", Format::Json => "JSON", Format::Pdf => "PDF" } }
     pub fn extension(self) -> &'static str { match self { Format::Excel => "xlsx", Format::Csv => "csv", Format::Json => "json", Format::Pdf => "pdf" } }
     pub fn write(self, d: &Rows, order: &[usize]) -> Result<Vec<u8>, String> {
-        match self { Format::Excel => xlsx::write(d, order), Format::Csv => Ok(csv(d, order).into_bytes()), Format::Json => Ok(json(d, order).into_bytes()), Format::Pdf => Ok(pdf::render("Query results", &report(d, order), pdf::Paper::local())) }
+        match self { Format::Excel => xlsx::write(d, order), Format::Csv => Ok(csv(d, order).into_bytes()), Format::Json => Ok(json(d, order).into_bytes()), Format::Pdf => Ok(pdf::render("Query results", &report(d, order), pdf::Paper::default())) }
     }
 }
 
