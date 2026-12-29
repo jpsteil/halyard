@@ -67,18 +67,24 @@ impl Tube {
         let n = |c: Color32| (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
         std::array::from_fn(|i| n(if i == 0 { self.bg } else { self.host[i - 1] }))
     }
+    /// Input fields, their lines and the cursor, as saved for "Custom".
+    pub fn surface(&self) -> [u32; 3] { [self.input, self.line, self.cursor].map(|c| (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32) }
     fn of(v: [u32; 8]) -> Tube {
         let v = v.map(c);
         Tube { bg: v[0], input: mix(v[0], v[2], 0.10), line: mix(v[0], v[2], 0.35), cursor: v[2], host: std::array::from_fn(|i| v[i + 1]) }
     }
 }
-pub fn tube(p: &Palette, t: &crate::config::TerminalSettings) -> Tube {
+pub fn tube(p: &Palette, t: &crate::config::Look) -> Tube {
     match t.colors.as_str() {
         "Classic" => Tube::of(CLASSIC),
         "Green" => Tube::of([0x050F07, 0x3FD468, 0xB8FFC8, 0x8CFF9E, 0x55E880, 0x86F5A0, 0x6CEB90, 0x35B85A]),
         "Amber" => Tube::of([0x120B02, 0xF2A33A, 0xFFE0A8, 0xFFC04D, 0xF7B04A, 0xFFD27A, 0xF9BC62, 0xD08A2C]),
         "Paper" => Tube::of([0xFBF7EC, 0x1B6B43, 0x1A1A1A, 0xB3261E, 0x0B6970, 0x7A5600, 0x95317A, 0x1F56A8]),
-        "Custom" => Tube::of(t.custom.unwrap_or(CLASSIC)),
+        "Custom" => {
+            let mut v = Tube::of(t.custom.unwrap_or(CLASSIC));
+            if let Some(s) = t.surface { [v.input, v.line, v.cursor] = s.map(c); }
+            v
+        }
         _ => Tube { bg: p.screen, input: p.input, line: p.line, cursor: p.accent, host: DISPLAY.map(|d| p.host(d.0)) },
     }
 }
@@ -271,9 +277,13 @@ mod tests {
             for col in [Green, White, Red, Turquoise, Yellow, Pink, Blue] { assert!(contrast(p.host(col), p.screen) >= 4.5, "{t}: {col:?} on the terminal"); }
         }
         for s in &SCREENS[1..5] {
-            let t = tube(&DARK, &crate::config::TerminalSettings { colors: s.to_string(), ..Default::default() });
+            let t = tube(&DARK, &crate::config::Look { colors: s.to_string(), ..Default::default() });
             for (col, name) in DISPLAY { for (what, bg) in [("screen", t.bg), ("field", t.input)] { assert!(contrast(t.host(col), bg) >= 4.5, "{s}: {name} on the {what} is {:.2}", contrast(t.host(col), bg)); } }
         }
+        let mut own = crate::config::Look { colors: "Custom".into(), custom: Some(CLASSIC), ..Default::default() };
+        let usual = tube(&DARK, &own).surface();
+        own.surface = Some([0, 1, 2]);
+        assert!(usual != [0, 1, 2] && tube(&DARK, &own).surface() == [0, 1, 2] && tube(&DARK, &own).numbers() == CLASSIC);
         assert!(TINTED.iter().all(|t| THEMES.contains(&t.0)));
     }
 }

@@ -13,11 +13,15 @@ pub struct System {
     pub pin: String,
     /// The password level this system used last; a weaker one needs the user's say-so.
     pub level: Option<u8>,
+    /// A theme for while its tabs are showing; empty for the usual one.
+    pub theme: String,
+    /// How its terminals look, if not like the others.
+    pub look: Option<Look>,
     #[serde(skip)]
     pub ports: Option<Ports>,
 }
 impl Default for System {
-    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, production: false, pin: String::new(), level: None, ports: None } }
+    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, production: false, pin: String::new(), level: None, theme: String::new(), look: None, ports: None } }
 }
 impl System {
     pub fn title(&self) -> &str { if self.name.is_empty() { &self.host } else { &self.name } }
@@ -26,13 +30,24 @@ impl System {
     pub fn host_ports(&self) -> Ports { self.ports.unwrap_or_else(|| Ports::standard(self.tls)) }
 }
 
-/// How terminals look and what their keys do, on every system.
+/// The shape of the terminal's cursor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Cursor { #[default] Bar, Block, Underline }
+
+/// How terminals look.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look { /// One of `theme::SCREENS`; empty means the first.
+    pub colors: String, /// Used by "Custom": background, then the seven display colours.
+    pub custom: Option<[u32; 8]>, /// Used by "Custom": input fields, their lines and the cursor. Worked out from the others if missing.
+    pub surface: Option<[u32; 3]>, /// Largest text size; 0 fits the window.
+    pub size: f32, pub cursor: Cursor }
+
+/// How terminals look, unless a system has its own look, and what their keys do.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct TerminalSettings { /// One of `theme::SCREENS`; empty means the first.
-    pub colors: String, /// Used by "Custom": background, then the seven display colours.
-    pub custom: Option<[u32; 8]>, /// Largest text size; 0 fits the window.
-    pub size: f32, pub keys: crate::ui::keys::Map, pub macros: Vec<crate::ui::macros::Macro> }
+pub struct TerminalSettings { #[serde(flatten)] pub look: Look, pub keys: crate::ui::keys::Map, pub macros: Vec<crate::ui::macros::Macro> }
 
 /// Tabs that open together.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -69,6 +84,10 @@ impl Config {
         if self.theme.is_empty() { self.theme = if self.light { "Light" } else { "Dark" }.into(); }
         self
     }
+    /// The saved system a tab was opened from.
+    fn entry(&self, s: &System) -> Option<&System> { self.systems.iter().find(|x| x.same_entry(s)) }
+    pub fn look(&self, s: &System) -> &Look { self.entry(s).and_then(|x| x.look.as_ref()).unwrap_or(&self.terminal.look) }
+    pub fn theme(&self, s: Option<&System>) -> &str { s.and_then(|s| self.entry(s)).map(|x| x.theme.as_str()).filter(|t| !t.is_empty()).unwrap_or(&self.theme) }
     pub fn save(&self) -> Result<(), String> {
         if self.temporary { return Ok(()); }
         let p = file().ok_or("No home folder")?;
@@ -119,10 +138,21 @@ mod tests {
     fn older_settings_still_load() {
         let old = |s: &str| serde_json::from_str::<Config>(s).unwrap().upgraded();
         let c = old(r#"{"systems":[{"name":"A","host":"h"}],"light":true}"#);
-        assert_eq!((c.theme.as_str(), c.systems.len(), c.sets.len(), c.terminal.size), ("Light", 1, 0, 0.0));
+        assert_eq!((c.theme.as_str(), c.systems.len(), c.sets.len(), c.terminal.look.size), ("Light", 1, 0, 0.0));
         assert_eq!(old("{}").theme, "Dark");
-        let c = Config { theme: "Plum".into(), terminal: TerminalSettings { custom: Some([1; 8]), size: 18.0, ..Default::default() }, ..c };
+        let c = Config { theme: "Plum".into(), terminal: TerminalSettings { look: Look { custom: Some([1; 8]), surface: Some([2; 3]), size: 18.0, cursor: Cursor::Block, ..Default::default() }, ..Default::default() }, ..c };
         assert_eq!(serde_json::to_string(&old(&serde_json::to_string(&c).unwrap())).unwrap(), serde_json::to_string(&c).unwrap());
+    }
+    #[test]
+    fn a_system_can_look_different() {
+        // As 0.1.4 wrote it.
+        let mut c = serde_json::from_str::<Config>(r#"{"systems":[{"name":"A","host":"h"},{"name":"B","host":"h"}],"theme":"Plum","terminal":{"colors":"Green","size":18.0,"keys":{},"macros":[]}}"#).unwrap();
+        assert_eq!((c.terminal.look.colors.as_str(), c.terminal.look.size, c.terminal.look.cursor), ("Green", 18.0, Cursor::Bar));
+        (c.systems[1].theme, c.systems[1].look) = ("Light".into(), Some(Look { colors: "Amber".into(), ..Default::default() }));
+        let c: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        let (a, b) = (&c.systems[0], &c.systems[1]);
+        assert_eq!((c.look(a).colors.as_str(), c.look(b).colors.as_str()), ("Green", "Amber"));
+        assert_eq!((c.theme(Some(a)), c.theme(Some(b)), c.theme(None)), ("Plum", "Light", "Plum"));
     }
     #[test]
     fn sets_find_their_systems() {

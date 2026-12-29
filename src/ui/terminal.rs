@@ -1,7 +1,7 @@
 //! Terminal tab: draws the display and turns input into operator actions.
 use super::theme::{self, palette, primary};
 use super::{keys::{self, Do}, macros::{self, Macro, Next, Player, Recorder, Step}};
-use crate::config::{System, TerminalSettings};
+use crate::config::{Cursor, Look, System, TerminalSettings};
 use crate::term::{screen::KeyError, session::{Options, Session, Status}, stream::Aid};
 use eframe::egui::*;
 use std::collections::VecDeque;
@@ -29,7 +29,7 @@ pub struct Terminal {
     naming: Option<(Macro, bool)>,
     /// A macro to keep, for the app to save.
     pub recorded: Option<Macro>,
-    settings: TerminalSettings,
+    settings: TerminalSettings, look: Look,
 }
 
 /// Function keys the host has printed on the screen, such as "F3=Exit".
@@ -56,7 +56,7 @@ impl Terminal {
     pub fn open(system: System, ctx: &Context) -> Terminal {
         let o = Options { host: system.host.clone(), port: system.port, tls: system.tls, pin: system.pin.clone(), device: system.device.clone(), wide: system.wide };
         let ctx = ctx.clone();
-        Terminal { tls: o.tls, session: Session::start(o, move || ctx.request_repaint()), system, queue: VecDeque::new(), notice: None, select: None, ctrl_alone: None, swallow: false, want_focus: true, recorder: None, player: None, naming: None, recorded: None, settings: Default::default() }
+        Terminal { tls: o.tls, session: Session::start(o, move || ctx.request_repaint()), system, queue: VecDeque::new(), notice: None, select: None, ctrl_alone: None, swallow: false, want_focus: true, recorder: None, player: None, naming: None, recorded: None, settings: Default::default(), look: Default::default() }
     }
     pub fn focus(&mut self) { self.want_focus = true; }
     pub fn live(&self) -> bool { matches!(self.session.lock().status, Status::Connected) }
@@ -209,13 +209,14 @@ impl Terminal {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, settings: &TerminalSettings) -> Option<String> {
+    pub fn show(&mut self, ui: &mut Ui, settings: &TerminalSettings, look: &Look) -> Option<String> {
         self.settings.clone_from(settings);
+        self.look.clone_from(look);
         let id = ui.scope_id().with("terminal");
         let status = self.session.lock().status.clone();
         let mut pin = None;
         if status == Status::Connected { Panel::bottom(id.with("keys")).exact_size(42.0).frame(Frame::new().fill(palette(ui.ctx()).bg).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| self.keys(ui)); }
-        let bg = if status == Status::Connected { theme::tube(&palette(ui.ctx()), settings).bg } else { palette(ui.ctx()).screen };
+        let bg = if status == Status::Connected { theme::tube(&palette(ui.ctx()), look).bg } else { palette(ui.ctx()).screen };
         self.name_macro(ui.ctx());
         CentralPanel::default().frame(Frame::new().fill(bg).inner_margin(12)).show(ui, |ui| match &status {
             Status::Connected => self.canvas(ui, id),
@@ -235,7 +236,7 @@ impl Terminal {
     }
 
     fn canvas(&mut self, ui: &mut Ui, id: Id) {
-        let t = theme::tube(&palette(ui.ctx()), &self.settings);
+        let t = theme::tube(&palette(ui.ctx()), &self.look);
         let area = ui.available_rect_before_wrap();
         let resp = ui.interact(area, id, Sense::click_and_drag());
         if std::mem::take(&mut self.want_focus) || resp.clicked() { resp.request_focus(); }
@@ -253,7 +254,7 @@ impl Terminal {
         drop(g);
         // Fit the character grid to the window, keeping a comfortable cell shape.
         let probe = ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(100.0), '0')) / 100.0;
-        let size = (area.width() / s.cols as f32 / probe).min(area.height() / s.rows as f32 / 1.28).min(if self.settings.size > 0.0 { self.settings.size } else { 26.0 });
+        let size = (area.width() / s.cols as f32 / probe).min(area.height() / s.rows as f32 / 1.28).min(if self.look.size > 0.0 { self.look.size } else { 26.0 });
         let cell = vec2(size * probe, size * 1.28);
         let origin = area.min + (area.size() - vec2(cell.x * s.cols as f32, cell.y * s.rows as f32)) * vec2(0.5, 0.5);
         let at = |r: usize, c: usize| Rect::from_min_size(origin + vec2(c as f32 * cell.x, r as f32 * cell.y), cell);
@@ -302,8 +303,11 @@ impl Terminal {
         }
         let (r, c) = s.row_col(s.cursor);
         let cur = at(r, c);
-        let bar = if s.insert { Rect::from_min_max(pos2(cur.left(), cur.center().y), cur.max) } else { Rect::from_min_size(cur.min, vec2(2.0, cur.height())) };
-        paint.rect_filled(bar, 1, if resp.has_focus() { t.cursor } else { t.line });
+        let (color, at_cursor) = (if resp.has_focus() { t.cursor } else { t.line }, &styles[s.cursor]);
+        let shape = cursor(self.look.cursor, s.insert, cur);
+        paint.rect_filled(shape, 1, color);
+        // The character under a block shows through it.
+        if self.look.cursor == Cursor::Block && !s.insert && !at_cursor.hidden { paint.text(cur.center(), Align2::CENTER_CENTER, s.glyph(s.cursor), font.clone(), t.bg); }
         if any_blink { ui.ctx().request_repaint_after(Duration::from_millis(300)); }
         // Screen text for assistive technology.
         let all = || (0..s.rows).map(|r| s.row_text(r).trim_end().to_string()).collect::<Vec<_>>().join("\n");
@@ -416,6 +420,15 @@ impl Terminal {
             });
         }
         if let Some(d) = run { let ctx = ui.ctx().clone(); self.command(d, &ctx); self.want_focus = true; }
+    }
+}
+/// The part of a character cell the cursor covers. Insert mode always shows the lower half.
+pub fn cursor(shape: Cursor, insert: bool, cell: Rect) -> Rect {
+    match shape {
+        _ if insert => Rect::from_min_max(pos2(cell.left(), cell.center().y), cell.max),
+        Cursor::Bar => Rect::from_min_size(cell.min, vec2(2.0, cell.height())),
+        Cursor::Block => cell,
+        Cursor::Underline => Rect::from_min_max(pos2(cell.left(), cell.bottom() - (cell.height() * 0.14).max(2.0)), cell.max),
     }
 }
 fn tapped(k: Key) -> &'static str { if k == Key::ControlLeft { "LeftCtrl" } else { "RightCtrl" } }

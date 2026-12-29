@@ -24,6 +24,7 @@ use theme::{palette, primary};
 enum View { Terminal(Box<Terminal>), Host(Box<HostTab>), Sql(Box<SqlTab>) }
 struct Tab { id: u64, view: View }
 impl Tab {
+    fn system(&self) -> &System { match &self.view { View::Terminal(t) => &t.system, View::Host(h) => &h.system, View::Sql(q) => &q.system } }
     fn label(&self) -> String {
         let (system, what, gate) = match &self.view { View::Terminal(t) => return t.system.title().into(), View::Host(h) => (&h.system, if h.kind == Kind::Spool { "SPOOL" } else { "files" }, &h.gate), View::Sql(q) => (&q.system, "SQL", &q.gate) };
         let who = gate.user.trim().to_uppercase();
@@ -47,6 +48,8 @@ struct Editor { index: Option<usize>, draft: System, port: String, remove: bool 
 pub struct App { cfg: Config, tabs: Vec<Tab>, active: usize, next: u64, open: Option<usize>, shared: Shared, editor: Option<Editor>, prefs: Option<Prefs>, message: Option<String>,
     leaving: Option<Leaving>, /// Nothing holds up closing the window any more.
     quitting: bool,
+    /// The theme on show, which may be a system's own.
+    themed: String,
     /// The message on show and when it appeared.
     shown: Option<(String, Instant)> }
 
@@ -61,7 +64,7 @@ impl App {
             Config::load().unwrap_or_else(|e| { message = Some(format!("Settings weren't loaded. {e}")); Config { temporary: true, ..Default::default() } })
         };
         theme::install(&cc.egui_ctx, &cfg.theme);
-        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, quitting: false, shown: None };
+        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, quitting: false, themed: String::new(), shown: None };
         for i in 0..app.cfg.sets.len() { if app.cfg.sets[i].start { app.open_set(i, &cc.egui_ctx); } }
         app
     }
@@ -96,10 +99,15 @@ impl App {
     }
     fn save(&mut self) { if let Err(e) = self.cfg.save() { self.message = Some(e); } }
     fn set_theme(&mut self, ctx: &Context, t: &str) {
-        theme::apply(ctx, t);
         self.cfg.theme = t.into();
+        self.wear(ctx);
         self.cfg.light = t == "Light";
         self.save();
+    }
+    /// Show the theme of the system whose tab is open.
+    fn wear(&mut self, ctx: &Context) {
+        let t = self.cfg.theme(self.tabs.get(self.active).map(Tab::system));
+        if t != self.themed { theme::apply(ctx, t); self.themed = t.into(); }
     }
     fn add(&mut self, view: View) { self.next += 1; self.tabs.push(Tab { id: self.next, view }); self.active = self.tabs.len() - 1; }
     /// Open a tool, signed on already if the system has a shared sign-on.
@@ -415,6 +423,7 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.wear(&ctx);
         let p = palette(&ctx);
         // Take in background results first, so the bar and the view agree.
         for t in &mut self.tabs { match &mut t.view { View::Host(h) => h.poll(), View::Sql(q) => q.poll(), View::Terminal(_) => {} } }
@@ -426,7 +435,7 @@ impl eframe::App for App {
         if !self.tabs.is_empty() { Panel::top("tabs").exact_size(46.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(10, 6))).show(ui, |ui| self.tab_strip(ui)); }
         CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
             let Some(t) = self.tabs.get_mut(self.active) else { return self.welcome(ui) };
-            let (pin, host) = ui.push_id(t.id, |ui| match &mut t.view { View::Terminal(v) => (v.show(ui, &self.cfg.terminal), v.system.host.clone()), View::Host(v) => (v.show(ui), v.system.host.clone()), View::Sql(v) => (v.show(ui), v.system.host.clone()) }).inner;
+            let (pin, host) = ui.push_id(t.id, |ui| match &mut t.view { View::Terminal(v) => { let look = self.cfg.look(&v.system); (v.show(ui, &self.cfg.terminal, look), v.system.host.clone()) }, View::Host(v) => (v.show(ui), v.system.host.clone()), View::Sql(v) => (v.show(ui), v.system.host.clone()) }).inner;
             if let Some(f) = pin { for s in self.cfg.systems.iter_mut().filter(|s| s.host == host) { s.pin = f.clone(); } self.save(); }
         });
         let recorded: Vec<_> = self.tabs.iter_mut().filter_map(|t| match &mut t.view { View::Terminal(v) => v.recorded.take(), _ => None }).collect();
