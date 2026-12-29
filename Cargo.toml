@@ -22,6 +22,10 @@ zeroize = "1.9.2"
 eframe = { version = "0.38", default-features = false, features = ["glow", "x11", "wayland"] }
 libc = "0.2"
 
+# The same winit as eframe, only to turn off its menu.
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false }
+
 # DirectX first: OpenGL is often missing over Remote Desktop and in virtual
 # machines, so it is only the fallback.
 [target.'cfg(windows)'.dependencies]

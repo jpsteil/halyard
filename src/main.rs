@@ -9,11 +9,17 @@ fn main() -> eframe::Result {
     let demo = std::env::args().any(|a| a == "--demo");
     // Rendered from assets/icon.svg at 256 pixels.
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
+    // The Mac app has its own icon, drawn to Apple's proportions. An empty one here leaves it alone.
+    let icon = if cfg!(target_os = "macos") { Default::default() } else { icon };
     let o = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("Halyard").with_app_id("halyard").with_icon(icon).with_inner_size([1240.0, 780.0]).with_min_inner_size([820.0, 520.0]),
         // The window reopens where it was, at the size it was.
         persist_window: true,
         persistence_path: halyard::config::file().map(|p| p.with_file_name("window.ron")),
+        // The usual Mac menu's Quit ends the app at once, without asking about uncommitted SQL changes.
+        // Without that menu, Cmd+Q closes the window like its close button, and Halyard can ask.
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|b| { use winit::platform::macos::EventLoopBuilderExtMacOS; b.with_default_menu(false); })),
         ..Default::default()
     };
     let r = eframe::run_native("halyard", o, Box::new(move |cc| Ok(Box::new(halyard::ui::App::new(cc, demo)))));

@@ -72,6 +72,12 @@ tools/build-windows.sh
 
 The result is `dist/halyard.exe`, one file that needs nothing else installed. It draws with DirectX 12, falling back to OpenGL. `.cargo/config.toml` picks Rust's own linker, because the one in Ubuntu 22.04 makes programs that crash on real Windows; the script checks for that. Printing draws the pages straight on the printer, laid out as the PDF is, because Windows has no dependable way to print a PDF.
 
+## Mac
+
+GitHub builds the Mac version on its own Macs, because Apple's SDK may only be used on one: see `.github/workflows/mac.yml`. Pushing a version tag such as `v0.1.4` runs the tests, builds `halyard-VERSION.dmg` and adds it to that tag's release, which has to exist by then. Pushing a branch whose name starts with `mac` builds without releasing. On a Mac, `tools/build-mac.sh` does the same.
+
+One app covers Apple Silicon and Intel, from macOS 11. It isn't signed by an Apple developer account, so macOS blocks it the first time: open it once, then choose Open Anyway in System Settings, Privacy & Security. In the SQL tab use Cmd where the keys above say Ctrl, and Shift+Cmd+Enter to run every statement. Terminal keys keep Ctrl. Cmd+Q asks about uncommitted changes, but Quit in the Dock's menu doesn't.
+
 ## Installers
 
 ```
