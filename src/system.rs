@@ -2,8 +2,14 @@
 use std::path::PathBuf;
 
 /// Say why the app can't open. On Linux the error printed at exit is enough.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn alert(_: &str) {}
+/// An app opened from Finder has no console either. The text is passed as an argument, so it can't run as script.
+#[cfg(target_os = "macos")]
+pub fn alert(text: &str) {
+    let script = ["-e", "on run a", "-e", "display dialog (item 1 of a) with title \"Halyard\" buttons {\"OK\"} default button 1 with icon stop", "-e", "end run", "--"];
+    let _ = std::process::Command::new("/usr/bin/osascript").args(script).arg(text).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+}
 /// There is no console here, so without this a failed start shows nothing.
 #[cfg(windows)]
 pub fn alert(text: &str) {
@@ -31,7 +37,7 @@ pub fn no_crash_dumps() {
 
 /// Say so when Halyard crashes, rather than just closing.
 pub fn report_crashes() {
-    if !cfg!(windows) { return; }
+    if !cfg!(any(windows, target_os = "macos")) { return; }
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
         usual(p);

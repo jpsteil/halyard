@@ -24,6 +24,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Shortcuts use Cmd here, and Cmd+F5 belongs to VoiceOver.
+const MAC: bool = cfg!(target_os = "macos");
+
 /// The most rows loaded by "Show all", and by each statement of a script.
 const ALL_ROWS: usize = 100_000;
 const SCRIPT_ROWS: usize = 10_000;
@@ -733,8 +736,8 @@ impl SqlTab {
         ui.horizontal_wrapped(|ui| {
             let some = !self.text.trim().is_empty();
             let label = if self.at.is_empty() { "Run" } else { "Run selection" };
-            if ui.add_enabled_ui(idle && some, |ui| primary(ui, label)).inner.on_hover_text("Run the marked statement (F5 or Ctrl+Enter)").clicked() { self.run_current(); }
-            if ui.add_enabled(idle && some, Button::new("Run all")).on_hover_text("Run every statement in order (Ctrl+F5)").clicked() { self.run_all(); }
+            if ui.add_enabled_ui(idle && some, |ui| primary(ui, label)).inner.on_hover_text(if MAC { "Run the marked statement (F5 or Cmd+Enter)" } else { "Run the marked statement (F5 or Ctrl+Enter)" }).clicked() { self.run_current(); }
+            if ui.add_enabled(idle && some, Button::new("Run all")).on_hover_text(if MAC { "Run every statement in order (Shift+Cmd+Enter)" } else { "Run every statement in order (Ctrl+F5)" }).clicked() { self.run_all(); }
             if ui.add_enabled(self.busy.is_some() && !self.cancelling && self.ending.is_none() && !self.switching, Button::new("Cancel")).on_hover_text("Stop what's running (Esc)").clicked() { self.cancel(); }
             if !self.auto {
                 ui.add_space(8.0);
@@ -754,7 +757,7 @@ impl SqlTab {
             if ui.selectable_label(self.browser.open, "Schemas").on_hover_text("Browse schemas, tables and columns").clicked() { self.browser.open = !self.browser.open; }
             let r = ui.button("Saved queries");
             Popup::menu(&r).show(|ui| self.saved_menu(ui));
-            if ui.selectable_label(self.finding, "Find").on_hover_text("Find in the editor (Ctrl+F)").clicked() { self.finding = !self.finding; self.find_focus = self.finding; }
+            if ui.selectable_label(self.finding, "Find").on_hover_text(if MAC { "Find in the editor (Cmd+F)" } else { "Find in the editor (Ctrl+F)" }).clicked() { self.finding = !self.finding; self.find_focus = self.finding; }
             // These keep to the right, on a line of their own if there's no room.
             if ui.available_size_before_wrap().x < 400.0 { ui.end_row(); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
