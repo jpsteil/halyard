@@ -31,7 +31,7 @@ impl Tab {
         if gate.private && !who.is_empty() { format!("{} {what} as {who}", system.title()) } else { format!("{} {what}", system.title()) }
     }
     fn gate(&mut self) -> Option<(&System, &mut Gate)> {
-        match &mut self.view { View::Terminal(_) => None, View::Host(h) => Some((&h.system, &mut h.gate)), View::Sql(q) => Some((&q.system, &mut q.gate)) }
+        match &mut self.view { View::Terminal(t) => t.gate(), View::Host(h) => Some((&h.system, &mut h.gate)), View::Sql(q) => Some((&q.system, &mut q.gate)) }
     }
 }
 /// Something that would undo uncommitted changes, held back until the user says
@@ -54,7 +54,7 @@ pub struct App { cfg: Config, tabs: Vec<Tab>, active: usize, next: u64, open: Op
     shown: Option<(String, Instant)> }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, demo: bool) -> App {
+    pub fn new(ctx: &Context, demo: bool) -> App {
         let mut message = None;
         let cfg = if demo {
             let system = crate::demo::start().map(|d| System { name: "Demo".into(), host: "127.0.0.1".into(), port: d.telnet, tls: false, user: "DEMO".into(), ports: Some(d.ports), ..Default::default() });
@@ -63,9 +63,9 @@ impl App {
             // An unreadable file is left alone rather than overwritten with defaults.
             Config::load().unwrap_or_else(|e| { message = Some(format!("Settings weren't loaded. {e}")); Config { temporary: true, ..Default::default() } })
         };
-        theme::install(&cc.egui_ctx, &cfg.theme);
+        theme::install(ctx, &cfg.theme);
         let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, quitting: false, themed: String::new(), shown: None };
-        for i in 0..app.cfg.sets.len() { if app.cfg.sets[i].start { app.open_set(i, &cc.egui_ctx); } }
+        for i in 0..app.cfg.sets.len() { if app.cfg.sets[i].start { app.open_set(i, ctx); } }
         app
     }
     fn open_set(&mut self, i: usize, ctx: &Context) {
@@ -263,7 +263,7 @@ impl App {
                     let r = theme::row(ui, &[Col { color: Some(p.dim), ..theme::col(&who, 1.0) }], false, false).on_hover_text("Sign off or use another user");
                     Popup::menu(&r).show(|ui| {
                         ui.set_min_width(220.0);
-                        if ui.button("Sign off").on_hover_text("Forgets the password and signs off this system's tabs. Terminals and tabs opened as someone else stay.").clicked() { self.leave(Exit::SignOff(s.clone()), &ctx); }
+                        if ui.button("Sign off").on_hover_text("Forgets the password and signs off this system's tabs. Open terminals and tabs opened as someone else stay.").clicked() { self.leave(Exit::SignOff(s.clone()), &ctx); }
                         ui.separator();
                         theme::dim(ui, "Open as someone else");
                         for (tool, name) in TOOLS { if ui.button(name).clicked() { self.launch(&s, tool, true, &ctx); } }
@@ -368,6 +368,7 @@ impl App {
             }
             if !e.draft.tls { ui.label(RichText::new("Without TLS, terminal passwords cross the network in the clear.").small().color(p.bad)); }
             ui.checkbox(&mut e.draft.wide, "Allow 27 × 132 screens");
+            ui.checkbox(&mut e.draft.sign_on, "Sign on to terminals from Halyard").on_hover_text("One sign-on opens terminals along with SPOOL files, Files and SQL. The system decides whether to allow it (QRMTSIGN). Most that don't will show their own sign-on screen, but one set to *REJECT refuses the terminal: turn this off for it.");
             ui.checkbox(&mut e.draft.production, "Production system").on_hover_text("Ask before every SQL UPDATE, DELETE, MERGE, ALTER and DROP, and start SQL tabs with Auto-commit off");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -421,12 +422,16 @@ impl eframe::App for App {
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         if self.leaving.as_ref().is_none_or(|l| l.chosen.is_none()) { self.leaving = Some(Leaving { exit: Exit::Quit, chosen: None }); }
     }
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) { self.draw(ui); }
+}
+impl App {
+    /// One frame of the whole window.
+    pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.wear(&ctx);
         let p = palette(&ctx);
         // Take in background results first, so the bar and the view agree.
-        for t in &mut self.tabs { match &mut t.view { View::Host(h) => h.poll(), View::Sql(q) => q.poll(), View::Terminal(_) => {} } }
+        for t in &mut self.tabs { match &mut t.view { View::Host(h) => h.poll(), View::Sql(q) => q.poll(), View::Terminal(v) => { v.poll(&ctx); if let Some(g) = self.shared.get(&v.system) { v.offer(&g, &ctx); } } } }
         self.levels();
         self.share();
         for t in &mut self.tabs { if let View::Sql(q) = &mut t.view { q.blocked = self.leaving.is_some(); } }
@@ -448,5 +453,78 @@ impl eframe::App for App {
         self.editor(&ctx);
         self.preferences(&ctx);
         self.leaving(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::{Cursor, Look}, paint::Offscreen};
+    /// The app without a window, on the demo system.
+    struct Rig { o: Offscreen, app: App }
+    impl Rig {
+        fn new() -> Rig { let o = Offscreen::new(vec2(1240.0, 780.0), 1.0); let app = App::new(&o.ctx, true); Rig { o, app } }
+        fn step(&mut self, events: Vec<Event>) { let app = &mut self.app; self.o.frame(events, |ui| app.draw(ui)); }
+        /// Draw until something is true.
+        fn until(&mut self, what: &str, f: impl Fn(&App) -> bool) {
+            for _ in 0..500 { self.step(vec![]); if f(&self.app) { return; } std::thread::sleep(Duration::from_millis(10)); }
+            panic!("never happened: {what}");
+        }
+        fn key(&mut self, key: Key) { for pressed in [true, false] { self.step(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]); } }
+        /// Keep a picture where HALYARD_SHOTS says, for looking at by hand.
+        fn shot(&mut self, name: &str) {
+            self.step(vec![]);
+            if let Some(d) = std::env::var_os("HALYARD_SHOTS") {
+                // Dialogs take a moment to appear.
+                for _ in 0..8 { std::thread::sleep(Duration::from_millis(40)); self.step(vec![]); }
+                std::fs::write(std::path::Path::new(&d).join(format!("{name}.png")), self.o.png().unwrap()).unwrap(); }
+        }
+        fn terminal(&mut self) {
+            let (s, ctx) = (self.app.cfg.systems[0].clone(), self.o.ctx.clone());
+            self.app.add(View::Terminal(Box::new(Terminal::open(s, &ctx))));
+            self.until("connected", |a| matches!(&a.tabs[a.active].view, View::Terminal(t) if t.live()));
+        }
+    }
+    #[test]
+    fn systems_show_their_own_look() {
+        let mut r = Rig::new();
+        r.terminal();
+        r.app.cfg.systems[0].theme = "Light".into();
+        r.app.cfg.systems[0].look = Some(Look { colors: "Custom".into(), custom: Some([0, 0x24D830, 0xFFFFFF, 0xFF5050, 0x58F0F0, 0xFFFF00, 0xFF80FF, 0x7890F0]), surface: Some([0, 0x202020, 0xFFFFFF]), cursor: Cursor::Block, ..Default::default() });
+        r.step(vec![Event::Text("jim".into())]);
+        r.shot("own-look");
+        assert_eq!(r.app.themed, "Light");
+        let mut p = Prefs::new(Page::Look);
+        p.choose(0);
+        r.app.prefs = Some(p);
+        r.shot("own-look-preferences");
+        r.app.prefs = None;
+        r.key(Key::Enter);
+        r.app.tabs.clear();
+        r.shot("no-tabs");
+        assert_eq!(r.app.themed, "Dark");
+    }
+    #[test]
+    fn one_sign_on_opens_terminals_too() {
+        let text = |a: &App, i: usize| match &a.tabs[i].view { View::Terminal(t) => t.text(), _ => String::new() };
+        let mut r = Rig::new();
+        r.app.cfg.systems[0].sign_on = true;
+        let (s, ctx) = (r.app.cfg.systems[0].clone(), r.o.ctx.clone());
+        r.app.add(View::Terminal(Box::new(Terminal::open(s.clone(), &ctx))));
+        for _ in 0..3 { r.step(vec![]); }
+        r.shot("terminal-sign-on");
+        r.step(vec![Event::Text("secret".into())]);
+        r.key(Key::Enter);
+        r.until("the terminal signs on", |a| text(a, 0).contains("Demo Main Menu"));
+        assert!(text(&r.app, 0).contains("DEMO"));
+        // Tabs of every kind follow without asking.
+        r.app.launch(&s, Tool::Files, false, &ctx);
+        r.until("files signs on", |a| matches!(&a.tabs[1].view, View::Host(h) if h.connected()));
+        r.app.add(View::Terminal(Box::new(Terminal::open(s.clone(), &ctx))));
+        r.until("a second terminal signs on", |a| text(a, 2).contains("Demo Main Menu"));
+        // The other way round, and off again.
+        let mut r = Rig::new();
+        r.terminal();
+        r.until("the system's own screen", |a| text(a, 0).contains("Sign On"));
     }
 }

@@ -22,7 +22,7 @@ fn main() -> eframe::Result {
         event_loop_builder: Some(Box::new(|b| { use winit::platform::macos::EventLoopBuilderExtMacOS; b.with_default_menu(false); })),
         ..Default::default()
     };
-    let r = eframe::run_native("halyard", o, Box::new(move |cc| Ok(Box::new(halyard::ui::App::new(cc, demo)))));
+    let r = eframe::run_native("halyard", o, Box::new(move |cc| Ok(Box::new(halyard::ui::App::new(&cc.egui_ctx, demo)))));
     if let Err(e) = &r { halyard::system::alert(&format!("Halyard couldn't start its window.\n\n{e}")); }
     r
 }

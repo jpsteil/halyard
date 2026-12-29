@@ -299,6 +299,8 @@ impl HostTab {
             owner: "*CURRENT".into(), spool: vec![], chosen: None, pages: vec![], page: 0, cut: false, confirm: false,
             dir: "/home".into(), path_edit: "/home".into(), entries: vec![], file: None, peek: None, as_ebcdic: false, task: None, picking: false, sending: false, change: None, inbox: None }
     }
+    #[cfg(test)]
+    pub fn connected(&self) -> bool { self.connected }
     /// Adopt edited settings; a signed-on tab keeps the connection it has.
     pub fn update(&mut self, s: &System) {
         if self.connected { return; }

@@ -74,7 +74,19 @@ fn orders() -> Vec<u8> {
 fn terminal(mut s: TcpStream) -> Option<()> {
     const HELLO: [u8; 18] = [255, 253, 39, 255, 253, 24, 255, 253, 25, 255, 251, 25, 255, 253, 0, 255, 251, 0];
     s.write_all(&HELLO).ok()?;
-    s.write_all(&[255, 250, 39, 1, 255, 240, 255, 250, 24, 1, 255, 240]).ok()?;
+    s.write_all(b"\xff\xfa\x27\x01\x03IBMRSEED\x07\x07\x07\x07\x07\x07\x07\x07\x03IBMSUBSPW\x00\x03\xff\xf0\xff\xfa\x18\x01\xff\xf0").ok()?;
+    let mut buf = [0u8; 4096];
+    let mut acc: Vec<u8> = vec![];
+    // The answer may sign on straight away, as any user.
+    let mut user = loop {
+        let n = s.read(&mut buf).ok().filter(|&n| n > 0)?;
+        acc.extend_from_slice(&buf[..n]);
+        let Some(a) = acc.windows(4).position(|w| w == [255, 250, 39, 0]) else { continue };
+        let Some(b) = acc[a..].windows(2).position(|w| w == [255, 240]) else { continue };
+        let reply = &acc[a + 4..a + b];
+        let name = reply.strip_prefix(b"\0USER\x01").filter(|_| reply.windows(10).any(|w| w == b"\x03IBMSUBSPW")).and_then(|r| r.split(|b| *b == 3).next());
+        break name.map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+    };
     let mut boot = vec![0u8; 10];
     boot[..5].copy_from_slice(&[0, 0x49, 0x12, 0xA0, 0x90]);
     boot.resize(16, 0);
@@ -82,10 +94,8 @@ fn terminal(mut s: TcpStream) -> Option<()> {
     boot.extend(encode_padded("DEMO", 8));
     boot.extend(encode_padded("HALYARD1", 10));
     s.write_all(&frame(&boot)).ok()?;
-    s.write_all(&frame(&sign_on_panel())).ok()?;
-    let mut buf = [0u8; 4096];
-    let mut acc: Vec<u8> = vec![];
-    let (mut at, mut user) = ("signon", String::new());
+    s.write_all(&frame(&if user.is_empty() { sign_on_panel() } else { menu(&user) })).ok()?;
+    let mut at = if user.is_empty() { "signon" } else { "menu" };
     loop {
         let n = s.read(&mut buf).ok().filter(|&n| n > 0)?;
         acc.extend_from_slice(&buf[..n]);

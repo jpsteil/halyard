@@ -7,6 +7,7 @@ pub mod export;
 pub mod history;
 pub mod host;
 pub mod net;
+pub mod paint;
 pub mod pdf;
 pub mod printing;
 pub mod sql;

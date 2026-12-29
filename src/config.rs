@@ -7,6 +7,8 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct System {
     pub name: String, pub host: String, pub port: u16, pub tls: bool, pub user: String, pub device: String, pub wide: bool,
+    /// Sign terminals on with the sign-on the other tabs share.
+    pub sign_on: bool,
     /// Ask before running SQL that changes data.
     pub production: bool,
     /// Certificate fingerprint the user chose to trust.
@@ -21,7 +23,7 @@ pub struct System {
     pub ports: Option<Ports>,
 }
 impl Default for System {
-    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, production: false, pin: String::new(), level: None, theme: String::new(), look: None, ports: None } }
+    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, sign_on: false, production: false, pin: String::new(), level: None, theme: String::new(), look: None, ports: None } }
 }
 impl System {
     pub fn title(&self) -> &str { if self.name.is_empty() { &self.host } else { &self.name } }

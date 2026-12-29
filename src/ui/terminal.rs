@@ -1,17 +1,25 @@
 //! Terminal tab: draws the display and turns input into operator actions.
+use super::signon::{Gate, Grant};
 use super::theme::{self, palette, primary};
 use super::{keys::{self, Do}, macros::{self, Macro, Next, Player, Recorder, Step}};
 use crate::config::{Cursor, Look, System, TerminalSettings};
-use crate::term::{screen::KeyError, session::{Options, Session, Status}, stream::Aid};
+use crate::term::{screen::{KeyError, Screen}, session::{Options, Session, Status}, stream::Aid};
 use eframe::egui::*;
 use std::collections::VecDeque;
+use std::sync::{mpsc::{channel, Receiver}, Arc};
+use crate::net::Error;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act { Copy, Char(char), Send(Aid), Move(isize, isize), Tab, BackTab, Home, End, Back, Del, EraseEof, EraseInput, Insert, FieldExit, FieldMinus, Dup, Paste(String) }
 
+/// Signing on before the terminal opens, so its sign-on screen isn't needed.
+struct Entry { gate: Gate, checking: Option<Receiver<Result<Arc<Grant>, Error>>>, error: Option<String>, untrusted: Option<(String, String)>, weaker: Option<(u8, u8)>, /// The last shared sign-on tried, so each is tried by itself only once.
+    offered: Option<Arc<Grant>> }
+
 pub struct Terminal {
     pub system: System,
+    entry: Entry,
     session: Session,
     /// Whether this session uses TLS; `system` may be edited while it runs.
     tls: bool,
@@ -54,12 +62,73 @@ fn key_legend(rows: &[String]) -> Vec<(u8, String)> {
 
 impl Terminal {
     pub fn open(system: System, ctx: &Context) -> Terminal {
-        let o = Options { host: system.host.clone(), port: system.port, tls: system.tls, pin: system.pin.clone(), device: system.device.clone(), wide: system.wide };
+        let entry = Entry { gate: Gate::new(&system, false), checking: None, error: None, untrusted: None, weaker: None, offered: None };
+        let mut t = Terminal { tls: system.tls, session: Session::idle(), entry, system, queue: VecDeque::new(), notice: None, select: None, ctrl_alone: None, swallow: false, want_focus: true, recorder: None, player: None, naming: None, recorded: None, settings: Default::default(), look: Default::default() };
+        if !t.system.sign_on { t.connect(None, ctx); }
+        t
+    }
+    /// Start the session, signed on if there's a sign-on to use.
+    fn connect(&mut self, sign_on: Option<Arc<Grant>>, ctx: &Context) {
+        let s = &self.system;
+        let o = Options { host: s.host.clone(), port: s.port, tls: s.tls, pin: s.pin.clone(), device: s.device.clone(), wide: s.wide, sign_on: sign_on.and_then(|g| g.terminal()) };
         let ctx = ctx.clone();
-        Terminal { tls: o.tls, session: Session::start(o, move || ctx.request_repaint()), system, queue: VecDeque::new(), notice: None, select: None, ctrl_alone: None, swallow: false, want_focus: true, recorder: None, player: None, naming: None, recorded: None, settings: Default::default(), look: Default::default() }
+        self.tls = o.tls;
+        self.session = Session::start(o, move || ctx.request_repaint());
+        self.want_focus = true;
+    }
+    /// The sign-on this tab uses or is asking for, if it isn't left to the system's own screen.
+    pub fn gate(&mut self) -> Option<(&System, &mut Gate)> { self.system.sign_on.then_some((&self.system, &mut self.entry.gate)) }
+    fn idle(&self) -> bool { self.session.lock().status == Status::Idle }
+    /// Use the system's shared sign-on, if this tab is waiting for one.
+    pub fn offer(&mut self, g: &Arc<Grant>, ctx: &Context) {
+        let e = &self.entry;
+        if !self.system.sign_on || !self.idle() || e.offered.as_ref().is_some_and(|o| Arc::ptr_eq(o, g)) { return; }
+        self.entry.offered = Some(g.clone());
+        let e = &self.entry;
+        if e.checking.is_none() && e.untrusted.is_none() && e.weaker.is_none() && self.entry.gate.take(g, &self.system) { self.check(ctx); }
+    }
+    /// Ask the sign-on server first: a wrong password shouldn't use up tries on the terminal too.
+    fn check(&mut self, ctx: &Context) {
+        let (l, g) = self.entry.gate.login(&self.system);
+        let ((tx, rx), ctx) = (channel(), ctx.clone());
+        self.entry.error = None;
+        self.entry.checking = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(g.sign_on(&l).map(|_| g)); ctx.request_repaint(); });
+    }
+    pub fn poll(&mut self, ctx: &Context) {
+        let Some(r) = self.entry.checking.as_ref().and_then(|c| c.try_recv().ok()) else { return };
+        self.entry.checking = None;
+        match r {
+            Ok(g) => { self.entry.gate.connected(); self.connect(Some(g), ctx); }
+            Err(Error::Untrusted { fingerprint, reason }) => self.entry.untrusted = Some((fingerprint, reason)),
+            Err(Error::Weaker { was, now }) => self.entry.weaker = Some((was, now)),
+            Err(e) => self.entry.error = Some(e.to_string()),
+        }
+    }
+    /// Ask who is signing on. Returns a certificate the user accepted.
+    fn enter(&mut self, ui: &mut Ui) -> Option<String> {
+        let ctx = ui.ctx().clone();
+        if let Some((f, r)) = self.entry.untrusted.clone() {
+            let ok = trust(ui, self.system.title(), &f, &r);
+            if let Some(f) = &ok { self.entry.untrusted = None; self.system.pin = f.clone(); self.check(&ctx); }
+            return ok;
+        }
+        if let Some((was, now)) = self.entry.weaker {
+            if let Some(yes) = weaker(ui, self.system.title(), was, now) {
+                self.entry.weaker = None;
+                if yes { self.system.level = Some(now); self.check(&ctx); } else { self.entry.gate.decline(); }
+            }
+            return None;
+        }
+        let e = &mut self.entry;
+        if e.gate.form(ui, &self.system, e.checking.is_some(), e.error.as_deref(), "To open a terminal, and for this system's other tabs") { self.check(&ctx); }
+        else if self.entry.checking.is_none() { ui.vertical_centered(|ui| { ui.add_space(18.0); if ui.button("Use the system's own sign-on screen").clicked() { self.connect(None, &ctx); } }); }
+        None
     }
     pub fn focus(&mut self) { self.want_focus = true; }
     pub fn live(&self) -> bool { matches!(self.session.lock().status, Status::Connected) }
+    /// What the screen says. Hidden input is left out.
+    pub fn text(&self) -> String { let g = self.session.lock(); let s = &g.display.screen; (0..s.rows).map(|r| s.row_text(r).trim_end().to_string()).collect::<Vec<_>>().join("\n") }
     fn note(&mut self, s: &str) { self.notice = Some((s.into(), Instant::now())); }
 
     fn apply(&mut self, a: Act) {
@@ -219,6 +288,7 @@ impl Terminal {
         let bg = if status == Status::Connected { theme::tube(&palette(ui.ctx()), look).bg } else { palette(ui.ctx()).screen };
         self.name_macro(ui.ctx());
         CentralPanel::default().frame(Frame::new().fill(bg).inner_margin(12)).show(ui, |ui| match &status {
+            Status::Idle => pin = self.enter(ui),
             Status::Connected => self.canvas(ui, id),
             Status::Connecting => centered(ui, |ui| { ui.spinner(); ui.label(format!("Connecting to {}", self.system.title())); }),
             Status::Closed(why) => {
@@ -226,14 +296,16 @@ impl Terminal {
                 centered(ui, |ui| {
                     ui.heading("Disconnected");
                     theme::dim(ui, why);
-                    if primary(ui, "Reconnect").clicked() { let ctx = ui.ctx().clone(); *self = Terminal::open(self.system.clone(), &ctx); }
+                    if primary(ui, "Reconnect").clicked() { let ctx = ui.ctx().clone(); self.reopen(&ctx); }
                 });
             }
             Status::Untrusted { fingerprint, reason } => pin = trust(ui, self.system.title(), fingerprint, reason),
         });
-        if let Some(f) = &pin { self.system.pin = f.clone(); let ctx = ui.ctx().clone(); *self = Terminal::open(self.system.clone(), &ctx); }
+        if let Some(f) = pin.as_ref().filter(|_| !matches!(status, Status::Idle)) { self.system.pin = f.clone(); let ctx = ui.ctx().clone(); self.reopen(&ctx); }
         pin
     }
+    /// Start again. The next frame offers the shared sign-on, if there is one.
+    fn reopen(&mut self, ctx: &Context) { *self = Terminal::open(self.system.clone(), ctx); }
 
     fn canvas(&mut self, ui: &mut Ui, id: Id) {
         let t = theme::tube(&palette(ui.ctx()), &self.look);
@@ -252,12 +324,8 @@ impl Terminal {
         if std::mem::take(&mut g.display.screen.alarm) { ui.ctx().send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational)); }
         let s = g.display.screen.clone();
         drop(g);
-        // Fit the character grid to the window, keeping a comfortable cell shape.
-        let probe = ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(100.0), '0')) / 100.0;
-        let size = (area.width() / s.cols as f32 / probe).min(area.height() / s.rows as f32 / 1.28).min(if self.look.size > 0.0 { self.look.size } else { 26.0 });
-        let cell = vec2(size * probe, size * 1.28);
-        let origin = area.min + (area.size() - vec2(cell.x * s.cols as f32, cell.y * s.rows as f32)) * vec2(0.5, 0.5);
-        let at = |r: usize, c: usize| Rect::from_min_size(origin + vec2(c as f32 * cell.x, r as f32 * cell.y), cell);
+        let grid = Grid::fit(ui.ctx(), area, &s, self.look.size);
+        let (origin, cell) = (grid.origin, grid.cell);
         let hit = |q: Pos2| {
             let v = (q - origin) / cell;
             ((v.y.max(0.0) as usize).min(s.rows - 1), (v.x.max(0.0) as usize).min(s.cols - 1))
@@ -269,45 +337,7 @@ impl Terminal {
             if let Some(q) = resp.interact_pointer_pos() { let (r, c) = hit(q); if self.player.is_none() { let g = &mut self.session.lock().display.screen; if let Some(rec) = &mut self.recorder { rec.add(g, Step::Cursor(r, c), false); } g.cursor = r * s.cols + c; } ui.ctx().request_repaint(); }
         }
         let paint = ui.painter_at(area);
-        for f in s.fields.iter().filter(|f| !f.bypass()) {
-            let active = f.contains(s.cursor);
-            let mut a = f.start;
-            while a < f.end() {
-                let (r, c) = s.row_col(a);
-                let b = f.end().min((r + 1) * s.cols);
-                let rect = at(r, c).union(at(r, c + b - a - 1)).shrink2(vec2(0.0, 1.0));
-                paint.rect_filled(rect, 3, t.input);
-                paint.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, if active { t.cursor } else { t.line }));
-                a = b;
-            }
-        }
-        let styles = s.styles();
-        let font = FontId::monospace(size);
-        let blink = ui.input(|i| i.time) % 1.2 < 0.6;
-        let mut any_blink = false;
-        for (i, st) in styles.iter().enumerate() {
-            let (r, c) = s.row_col(i);
-            let rect = at(r, c);
-            let mut color = t.host(st.color);
-            if st.reverse && !st.hidden { paint.rect_filled(rect.expand2(vec2(0.4, 0.0)), 0, color); color = t.bg; }
-            if st.underline && !st.hidden && !s.field_at(i).is_some_and(|f| !s.fields[f].bypass()) {
-                paint.line_segment([rect.left_bottom() - vec2(0.0, 1.5), rect.right_bottom() - vec2(0.0, 1.5)], Stroke::new(1.0, color));
-            }
-            any_blink |= st.blink;
-            let ch = if st.hidden && s.cells[i] > 0x40 && s.field_at(i).is_some() { '•' } else if st.hidden { ' ' } else { s.glyph(i) };
-            if ch != ' ' && !(st.blink && !blink) { paint.text(rect.center(), Align2::CENTER_CENTER, ch, font.clone(), color); }
-        }
-        if let Some((a, b)) = self.select {
-            let r = at(a.0.min(b.0), a.1.min(b.1)).union(at(a.0.max(b.0), a.1.max(b.1)));
-            paint.rect_filled(r, 2, t.cursor.gamma_multiply(0.25));
-        }
-        let (r, c) = s.row_col(s.cursor);
-        let cur = at(r, c);
-        let (color, at_cursor) = (if resp.has_focus() { t.cursor } else { t.line }, &styles[s.cursor]);
-        let shape = cursor(self.look.cursor, s.insert, cur);
-        paint.rect_filled(shape, 1, color);
-        // The character under a block shows through it.
-        if self.look.cursor == Cursor::Block && !s.insert && !at_cursor.hidden { paint.text(cur.center(), Align2::CENTER_CENTER, s.glyph(s.cursor), font.clone(), t.bg); }
+        let any_blink = draw(&paint, &grid, &s, &t, self.look.cursor, resp.has_focus(), self.select);
         if any_blink { ui.ctx().request_repaint_after(Duration::from_millis(300)); }
         // Screen text for assistive technology.
         let all = || (0..s.rows).map(|r| s.row_text(r).trim_end().to_string()).collect::<Vec<_>>().join("\n");
@@ -341,6 +371,7 @@ impl Terminal {
         let (status, locked, error) = (g.status.clone(), g.display.screen.locked, g.display.screen.error.is_some());
         drop(g);
         match status {
+            Status::Idle => { theme::status(ui, if self.entry.checking.is_some() { "Signing on" } else { "Not signed on" }, p.dim); }
             Status::Connecting => { theme::status_busy(ui); theme::status(ui, "Connecting", p.dim); }
             Status::Closed(_) => { theme::status(ui, "Disconnected", p.bad); }
             Status::Untrusted { .. } => { theme::status(ui, "Certificate needs your approval", p.accent); }
@@ -421,6 +452,78 @@ impl Terminal {
         }
         if let Some(d) = run { let ctx = ui.ctx().clone(); self.command(d, &ctx); self.want_focus = true; }
     }
+}
+/// Where each character of a screen goes.
+struct Grid { origin: Pos2, cell: Vec2, size: f32 }
+impl Grid {
+    /// Fit the screen to an area, keeping a comfortable cell shape.
+    fn fit(ctx: &Context, area: Rect, s: &Screen, most: f32) -> Grid {
+        let probe = ctx.fonts_mut(|f| f.glyph_width(&FontId::monospace(100.0), '0')) / 100.0;
+        let size = (area.width() / s.cols as f32 / probe).min(area.height() / s.rows as f32 / 1.28).min(if most > 0.0 { most } else { 26.0 });
+        let cell = vec2(size * probe, size * 1.28);
+        Grid { origin: area.min + (area.size() - vec2(cell.x * s.cols as f32, cell.y * s.rows as f32)) * vec2(0.5, 0.5), cell, size }
+    }
+    fn at(&self, r: usize, c: usize) -> Rect { Rect::from_min_size(self.origin + vec2(c as f32 * self.cell.x, r as f32 * self.cell.y), self.cell) }
+}
+/// Draw a screen. Returns whether anything on it blinks.
+fn draw(paint: &Painter, grid: &Grid, s: &Screen, t: &theme::Tube, shape: Cursor, focused: bool, select: Option<((usize, usize), (usize, usize))>) -> bool {
+    let at = |r, c| grid.at(r, c);
+    let size = grid.size;
+    for f in s.fields.iter().filter(|f| !f.bypass()) {
+        let active = f.contains(s.cursor);
+        let mut a = f.start;
+        while a < f.end() {
+            let (r, c) = s.row_col(a);
+            let b = f.end().min((r + 1) * s.cols);
+            let rect = at(r, c).union(at(r, c + b - a - 1)).shrink2(vec2(0.0, 1.0));
+            paint.rect_filled(rect, 3, t.input);
+            paint.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, if active { t.cursor } else { t.line }));
+            a = b;
+        }
+    }
+    let styles = s.styles();
+    let font = FontId::monospace(size);
+    let blink = paint.ctx().input(|i| i.time) % 1.2 < 0.6;
+    let mut any_blink = false;
+    for (i, st) in styles.iter().enumerate() {
+        let (r, c) = s.row_col(i);
+        let rect = at(r, c);
+        let mut color = t.host(st.color);
+        if st.reverse && !st.hidden { paint.rect_filled(rect.expand2(vec2(0.4, 0.0)), 0, color); color = t.bg; }
+        if st.underline && !st.hidden && !s.field_at(i).is_some_and(|f| !s.fields[f].bypass()) {
+            paint.line_segment([rect.left_bottom() - vec2(0.0, 1.5), rect.right_bottom() - vec2(0.0, 1.5)], Stroke::new(1.0, color));
+        }
+        any_blink |= st.blink;
+        let ch = if st.hidden && s.cells[i] > 0x40 && s.field_at(i).is_some() { '•' } else if st.hidden { ' ' } else { s.glyph(i) };
+        if ch != ' ' && !(st.blink && !blink) { paint.text(rect.center(), Align2::CENTER_CENTER, ch, font.clone(), color); }
+    }
+    if let Some((a, b)) = select {
+        let r = at(a.0.min(b.0), a.1.min(b.1)).union(at(a.0.max(b.0), a.1.max(b.1)));
+        paint.rect_filled(r, 2, t.cursor.gamma_multiply(0.25));
+    }
+    let (r, c) = s.row_col(s.cursor);
+    let cur = at(r, c);
+    let (color, at_cursor) = (if focused { t.cursor } else { t.line }, &styles[s.cursor]);
+    let covers = cursor(shape, s.insert, cur);
+    paint.rect_filled(covers, 1, color);
+    // The character under a block shows through it.
+    if shape == Cursor::Block && !s.insert && !at_cursor.hidden { paint.text(cur.center(), Align2::CENTER_CENTER, s.glyph(s.cursor), font.clone(), t.bg); }
+    any_blink
+}
+/// A screen by itself, with a small margin, as large as its text needs.
+pub fn picture(s: &Screen, look: &Look, theme: &str) -> Result<Vec<u8>, String> {
+    let mut o = crate::paint::Offscreen::new(vec2(s.cols as f32 * 9.6 + 24.0, s.rows as f32 * 20.5 + 24.0), 2.0);
+    theme::install(&o.ctx, theme);
+    // The first frame only loads the fonts.
+    for _ in 0..2 {
+        o.frame(vec![], |ui| {
+            let t = theme::tube(&palette(ui.ctx()), look);
+            ui.painter().rect_filled(ui.max_rect().expand(100.0), 0, t.bg);
+            let area = Rect::from_min_size(Pos2::ZERO, ui.ctx().content_rect().size()).shrink(12.0);
+            draw(ui.painter(), &Grid::fit(ui.ctx(), area, s, 0.0), s, &t, look.cursor, true, None);
+        });
+    }
+    o.png()
 }
 /// The part of a character cell the cursor covers. Insert mode always shows the lower half.
 pub fn cursor(shape: Cursor, insert: bool, cell: Rect) -> Rect {

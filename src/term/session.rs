@@ -6,16 +6,20 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Status { Connecting, Connected, Closed(String), Untrusted { fingerprint: String, reason: String } }
+pub enum Status { /// Not started.
+    Idle, Connecting, Connected, Closed(String), Untrusted { fingerprint: String, reason: String } }
 
 #[derive(Clone, Debug, Default)]
-pub struct Options { pub host: String, pub port: u16, pub tls: bool, pub pin: String, pub device: String, pub wide: bool }
+pub struct Options { pub host: String, pub port: u16, pub tls: bool, pub pin: String, pub device: String, pub wide: bool, /// Skip the sign-on screen, if the system allows it.
+    pub sign_on: Option<crate::host::auth::Terminal> }
 
 pub struct Shared { pub display: Display, pub status: Status, pub system: String, pub device: String }
 
 pub struct Session { shared: Arc<Mutex<Shared>>, tx: mpsc::Sender<Vec<u8>> }
 
 impl Session {
+    /// Connected to nothing, until something replaces it.
+    pub fn idle() -> Session { Session { shared: Arc::new(Mutex::new(Shared { display: Display::new(false), status: Status::Idle, system: String::new(), device: String::new() })), tx: mpsc::channel().0 } }
     /// `wake` runs on the I/O thread whenever something visible changes.
     pub fn start(o: Options, wake: impl Fn() + Send + 'static) -> Session {
         let shared = Arc::new(Mutex::new(Shared {
@@ -51,6 +55,7 @@ fn run(o: &Options, s: &Mutex<Shared>, rx: &mpsc::Receiver<Vec<u8>>, wake: &impl
     let mut c = net::connect(&o.host, o.port, o.tls.then_some(o.pin.as_str()))?;
     c.set_read_timeout(Some(Duration::from_millis(12)))?;
     let mut t = Telnet::new(o.wide, &o.device);
+    t.sign_on = o.sign_on.clone();
     let mut buf = [0u8; 16384];
     loop {
         loop {

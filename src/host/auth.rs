@@ -1,5 +1,5 @@
 //! Password substitutes and server sign-on. Clear passwords are never sent.
-use super::{packet::*, Login};
+use super::{packet::*, secret::Secret, Login};
 use crate::ebcdic;
 use crate::net::{self, Error, Result, Stream};
 use des::cipher::{BlockCipherEncrypt, KeyInit};
@@ -90,13 +90,22 @@ pub(super) fn token(scheme: u8, user: &str, password: &str) -> Zeroizing<Vec<u8>
     Zeroizing::new(match scheme { 0 => des_token(user, password).to_vec(), 1 => sha1_token(user, password), _ => sha512_token(user, password) })
 }
 /// Proof of the password for one connection.
-fn substitute(level: u8, l: &Login, server: Seed, client: Seed) -> Result<(u8, Vec<u8>)> {
+fn substitute(level: u8, secret: &Secret, user: &str, server: Seed, client: Seed) -> Result<(u8, Vec<u8>)> {
     let k = scheme(level);
-    l.secret.with(k, &l.user, |t| match k {
-        0 => (1, des_substitute(t.try_into().expect("a DES token is 8 bytes"), &l.user, server, client)),
-        1 => (3, sha1_substitute(t, &l.user, server, client)),
-        _ => (7, sha512_substitute(t, &l.user, server, client)),
+    secret.with(k, user, |t| match k {
+        0 => (1, des_substitute(t.try_into().expect("a DES token is 8 bytes"), user, server, client)),
+        1 => (3, sha1_substitute(t, user, server, client)),
+        _ => (7, sha512_substitute(t, user, server, client)),
     })
+}
+
+/// Signs a terminal on without its sign-on screen (RFC 4777 section 5).
+#[derive(Clone)]
+pub struct Terminal { pub user: String, pub secret: std::sync::Arc<Secret>, pub level: u8 }
+impl std::fmt::Debug for Terminal { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Terminal({})", self.user) } }
+impl Terminal {
+    /// Answer the system's seed with one of our own and proof of the password.
+    pub fn prove(&self, server: Seed) -> Result<(Seed, Vec<u8>)> { let client = seed()?; Ok((client, substitute(self.level, &self.secret, &self.user, server, client)?.1)) }
 }
 
 fn seed() -> Result<Seed> {
@@ -145,7 +154,7 @@ pub fn sign_on(l: &Login) -> Result<SystemInfo> {
     let level = find(0x1119).and_then(|b| b.first().copied()).unwrap_or(0);
     if let Some(was) = l.level.filter(|was| scheme(level) < scheme(*was)) { return Err(Error::Weaker { was, now: level }); }
     let server = seed_from(find(0x1103).unwrap_or_default())?;
-    let (kind, sub) = substitute(level, l, server, client)?;
+    let (kind, sub) = substitute(level, &l.secret, &l.user, server, client)?;
     Packet::new(SIGNON, 0x7004, &[kind]).section(0x1113, &1200u32.to_be_bytes()).section(0x1105, &sub)
         .section(0x1104, &ebcdic::encode_padded(&l.user.to_uppercase(), 10)).section(0x1128, &[1]).send(&mut s)?;
     let a = Packet::receive(&mut s)?;
@@ -160,7 +169,7 @@ pub fn start(l: &Login, server_id: u16, port: u16, level: u8) -> Result<Stream> 
     Packet::new(server_id, 0x7001, &client).attributes(3).send(&mut s)?;
     let r = Packet::receive(&mut s)?;
     check(r.u32(20)?)?;
-    let (kind, sub) = substitute(level, l, seed_from(r.0.get(24..).unwrap_or_default())?, client)?;
+    let (kind, sub) = substitute(level, &l.secret, &l.user, seed_from(r.0.get(24..).unwrap_or_default())?, client)?;
     Packet::new(server_id, 0x7002, &[kind, 1]).attributes(2).section(0x1105, &sub)
         .section(0x1104, &ebcdic::encode_padded(&l.user.to_uppercase(), 10)).send(&mut s)?;
     check(Packet::receive(&mut s)?.u32(20)?)?;

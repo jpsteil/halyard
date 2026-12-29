@@ -26,6 +26,8 @@ impl Grant {
         if matches!(r, Err(Error::Refused(_))) { self.refused.store(true, Ordering::SeqCst); }
         r
     }
+    /// The same sign-on, as a terminal gives it. Only once the system has accepted it.
+    pub fn terminal(&self) -> Option<auth::Terminal> { Some(auth::Terminal { user: self.user.clone(), secret: self.secret.clone(), level: self.info.get().filter(|_| self.live())?.2.password_level }) }
     /// Check this sign-on with the system, once for all tabs. Each server a tab
     /// goes on to use checks it again anyway.
     pub fn sign_on(&self, l: &Login) -> Result<SystemInfo, Error> {

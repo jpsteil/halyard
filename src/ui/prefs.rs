@@ -19,6 +19,8 @@ pub struct Outcome { pub close: bool, pub save: bool, pub theme: Option<&'static
 impl Prefs {
     pub fn new(page: Page) -> Prefs { Prefs { page, system: None, find: String::new(), waiting: None, held: None, said: None, name: String::new(), remove: None, rename: None } }
 
+    #[cfg(test)]
+    pub fn choose(&mut self, system: usize) { self.system = Some(system); }
     pub fn show(&mut self, ctx: &Context, cfg: &mut Config, tabs: usize) -> Outcome {
         let mut out = Outcome::default();
         if self.waiting.is_some() { self.capture(ctx, cfg, &mut out); }
@@ -190,7 +192,7 @@ fn look(ui: &mut Ui, cfg: &mut Config, system: &mut Option<usize>, out: &mut Out
         let now = system.map_or(&cfg.theme, |i| &cfg.systems[i].theme).clone();
         let mut set = None;
         ui.horizontal_wrapped(|ui| {
-            if system.is_some() && ui.add(Button::selectable(now.is_empty(), "The usual one").min_size(vec2(150.0, 30.0))).on_hover_text("The theme chosen for every system").clicked() { set = Some(""); }
+            if system.is_some() { ui.allocate_ui_with_layout(vec2(150.0, 30.0), Layout::top_down(Align::Min), |ui| { ui.set_width(150.0); if ui.add(Button::selectable(now.is_empty(), "The usual one").min_size(vec2(0.0, 30.0))).on_hover_text("The theme chosen for every system").clicked() { set = Some(""); } }); }
             for t in THEMES { ui.allocate_ui_with_layout(vec2(150.0, 30.0), Layout::top_down(Align::Min), |ui| { ui.set_width(150.0); if theme::choice(ui, t, now == t).clicked() { set = Some(t); } }); }
         });
         if system.is_some() { theme::dim(ui, "Shown while one of this system's tabs is open."); }
