@@ -1,12 +1,13 @@
 //! Preferences: appearance, terminal keys, macros and session sets.
 use super::keys;
+use super::updates::Updates;
 use super::theme::{self, medium, palette, primary, DISPLAY, SCREENS, THEMES};
 use crate::config::{Config, Cursor, Look, System};
 use crate::term::screen::Color;
 use eframe::egui::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Page { Look, Keys, Macros, Sets, Api }
+pub enum Page { Look, Keys, Macros, Sets, Api, Updates }
 pub struct Prefs { page: Page, /// The system whose theme is being changed, if only one.
     system: Option<usize>, find: String, /// The command waiting for a key press.
     waiting: Option<String>, held: Option<Key>, said: Option<String>, name: String, /// A macro or set about to go: its page and place.
@@ -21,18 +22,18 @@ impl Prefs {
 
     #[cfg(test)]
     pub fn choose(&mut self, system: usize) { self.system = Some(system); }
-    pub fn show(&mut self, ctx: &Context, cfg: &mut Config, tabs: usize) -> Outcome {
+    pub fn show(&mut self, ctx: &Context, cfg: &mut Config, tabs: usize, updates: &mut Updates) -> Outcome {
         let mut out = Outcome::default();
         if self.waiting.is_some() { self.capture(ctx, cfg, &mut out); }
         let m = Modal::new(Id::unique("preferences")).frame(theme::dialog(ctx)).show(ctx, |ui| {
             ui.set_width(660.0);
             ui.heading("Preferences");
             ui.add_space(4.0);
-            if theme::tabs(ui, &mut self.page, &[(Page::Look, "Appearance"), (Page::Keys, "Terminal keys"), (Page::Macros, "Macros"), (Page::Sets, "Session sets"), (Page::Api, "API")]) { self.remove = None; self.rename = None; self.waiting = None; self.said = None; }
+            if theme::tabs(ui, &mut self.page, &[(Page::Look, "Appearance"), (Page::Keys, "Terminal keys"), (Page::Macros, "Macros"), (Page::Sets, "Session sets"), (Page::Api, "API"), (Page::Updates, "Updates")]) { self.remove = None; self.rename = None; self.waiting = None; self.said = None; }
             ui.add_space(8.0);
             ui.allocate_ui_with_layout(vec2(660.0, 450.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_min_size(vec2(660.0, 450.0));
-                match self.page { Page::Look => look(ui, cfg, &mut self.system, &mut out), Page::Keys => self.keys(ui, cfg, &mut out), Page::Macros => self.macros(ui, cfg, &mut out), Page::Sets => self.sets(ui, cfg, tabs, &mut out), Page::Api => self.api(ui, cfg, &mut out) }
+                match self.page { Page::Look => look(ui, cfg, &mut self.system, &mut out), Page::Keys => self.keys(ui, cfg, &mut out), Page::Macros => self.macros(ui, cfg, &mut out), Page::Sets => self.sets(ui, cfg, tabs, &mut out), Page::Api => self.api(ui, cfg, &mut out), Page::Updates => { out.save |= updates.page(ui, cfg); out.close |= updates.show; } }
             });
             ui.add_space(8.0);
             if primary(ui, "Done").clicked() { out.close = true; }

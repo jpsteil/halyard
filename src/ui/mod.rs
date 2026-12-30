@@ -13,9 +13,11 @@ mod sql;
 mod terminal;
 pub mod theme;
 mod typing;
+mod updates;
 
 use crate::config::{self, Config, SavedTab, SessionSet, System};
 use eframe::egui::*;
+pub use hosts::create_new;
 use hosts::{HostTab, Kind};
 use prefs::{Page, Prefs};
 use signon::{Gate, Shared};
@@ -60,7 +62,7 @@ pub struct App { cfg: Config, /// How opening the manual went.
     quitting: bool,
     /// The theme on show, which may be a system's own.
     themed: String,
-    remote: remote::Remote,
+    remote: remote::Remote, updates: updates::Updates,
     /// The message on show and when it appeared.
     shown: Option<(String, Instant)> }
 
@@ -83,7 +85,7 @@ impl App {
             Config::load().unwrap_or_else(|e| { message = Some(format!("Settings weren't loaded. {e}")); Config { temporary: true, ..Default::default() } })
         };
         theme::install(ctx, &cfg.theme);
-        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, opening: None, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, quitting: false, themed: String::new(), remote: Default::default(), shown: None };
+        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, opening: None, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, quitting: false, themed: String::new(), remote: Default::default(), updates: Default::default(), shown: None };
         if !sets { return app; }
         for i in 0..app.cfg.sets.len() { if app.cfg.sets[i].start { app.open_set(i, ctx); } }
         app
@@ -111,7 +113,7 @@ impl App {
     }
     fn preferences(&mut self, ctx: &Context) {
         let Some(mut p) = self.prefs.take() else { return };
-        let o = p.show(ctx, &mut self.cfg, self.tabs.len());
+        let o = p.show(ctx, &mut self.cfg, self.tabs.len(), &mut self.updates);
         if o.save { self.save(); }
         if let Some(t) = o.theme { self.set_theme(ctx, t); }
         if let Some(n) = o.keep { self.keep_set(n); }
@@ -356,6 +358,7 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Manual").on_hover_text("Open the manual, a PDF").clicked() { self.manual(ui.ctx()); }
+                self.updates.button(ui);
                 if let Some(Tab { view: View::Terminal(t), .. }) = self.tabs.get_mut(self.active) { ui.menu_button("Keys", |ui| t.menu(ui)); if t.recording() && primary(ui, "Stop recording").clicked() { t.stop_recording(); } }
             });
         });
@@ -518,6 +521,8 @@ impl App {
         Panel::bottom("status").exact_size(32.0).frame(Frame::new().fill(p.side).inner_margin(Margin::symmetric(16, 3))).show(ui, |ui| self.status_bar(ui));
         Panel::left("systems").exact_size(216.0).resizable(false).frame(Frame::new().fill(p.side).inner_margin(16)).show(ui, |ui| self.sidebar(ui));
         if let Some(Err(e)) = self.opening.as_ref().and_then(|o| o.try_recv().ok()) { self.message = Some(e); }
+        // Not in the demo or without a window, where nothing should happen unasked.
+        self.updates.poll(&ctx, !self.cfg.temporary && !self.cfg.skip_updates);
         Panel::top("tabs").exact_size(46.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(10, 6))).show(ui, |ui| self.tab_strip(ui));
         CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
             let Some(t) = self.tabs.get_mut(self.active) else { return self.welcome(ui) };
@@ -533,6 +538,7 @@ impl App {
         }
         self.editor(&ctx);
         self.preferences(&ctx);
+        self.updates.dialog(&ctx);
         self.leaving(&ctx);
     }
 }
@@ -728,6 +734,35 @@ mod tests {
         r.terminal();
         r.o.find("Manual");
         r.o.find("Keys");
+    }
+    #[test]
+    fn a_newer_version_is_offered() {
+        let mut r = Rig::new();
+        // The demo never asks by itself.
+        r.step(vec![]);
+        assert!(r.app.updates.idle());
+        r.app.updates.found = Some(crate::update::Release { version: "9.8.7".into(), file: Some(("halyard-9.8.7".into(), "ab".into())) });
+        r.terminal();
+        r.shot("update-button");
+        r.click("9.8.7 is available");
+        r.shot("update-dialog");
+        r.o.find("Halyard 9.8.7 is available");
+        r.click("Close");
+        assert!(!r.app.updates.show);
+        r.app.updates.arrived("/home/demo/Downloads/halyard_9.8.7_amd64.deb");
+        r.shot("update-saved");
+        r.o.find("Open folder");
+        r.click("Close");
+        // Its page in Preferences leads to the same dialog, and turning it off takes the button away.
+        r.app.prefs = Some(Prefs::new(Page::Updates));
+        r.shot("update-preferences");
+        r.click("9.8.7 is available");
+        assert!(r.app.updates.show && r.app.prefs.is_none());
+        r.click("Close");
+        r.app.prefs = Some(Prefs::new(Page::Updates));
+        r.step(vec![]);
+        r.click("Look for new versions");
+        assert!(r.app.cfg.skip_updates && r.app.updates.found.is_none());
     }
     #[test]
     fn tabs_can_be_dragged_into_order() {

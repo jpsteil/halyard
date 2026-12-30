@@ -74,7 +74,8 @@ impl SavedTab {
 #[serde(default)]
 pub struct Config { pub systems: Vec<System>, /// One of `theme::THEMES`.
     pub theme: String, /// What version 0.1.0 used, still written for it.
-    pub light: bool, pub terminal: TerminalSettings, pub sets: Vec<SessionSet>, pub api: Api, #[serde(skip)] pub temporary: bool }
+    pub light: bool, pub terminal: TerminalSettings, pub sets: Vec<SessionSet>, pub api: Api, /// Never look for a newer version.
+    pub skip_updates: bool, #[serde(skip)] pub temporary: bool }
 
 /// The REST API, for other programs on this computer.
 #[derive(Clone, Serialize, Deserialize)]
@@ -150,7 +151,7 @@ mod tests {
         let old = |s: &str| serde_json::from_str::<Config>(s).unwrap().upgraded();
         let c = old(r#"{"systems":[{"name":"A","host":"h"}],"light":true}"#);
         assert_eq!((c.theme.as_str(), c.systems.len(), c.sets.len(), c.terminal.look.size), ("Light", 1, 0, 0.0));
-        assert_eq!(old("{}").theme, "Dark");
+        assert_eq!((old("{}").theme.as_str(), old("{}").skip_updates), ("Dark", false));
         let c = Config { theme: "Plum".into(), terminal: TerminalSettings { look: Look { custom: Some([1; 8]), surface: Some([2; 3]), size: 18.0, cursor: Cursor::Block, ..Default::default() }, ..Default::default() }, ..c };
         assert_eq!(serde_json::to_string(&old(&serde_json::to_string(&c).unwrap())).unwrap(), serde_json::to_string(&c).unwrap());
     }

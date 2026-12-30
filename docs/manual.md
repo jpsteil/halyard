@@ -145,6 +145,13 @@ Mark a system as **Production system** in its Settings to have it ask before eve
 
 A session set remembers a group of tabs and their order. Open the tabs you want, then choose **New set** in the sidebar. A set can open when Halyard starts.
 
+## New versions
+When Halyard starts, and once a day while it's open, it asks GitHub whether there is a newer version. If there is, a button at the top right says so. Choose it, then **Download**, and the right installer for your computer is saved in your Downloads folder. Halyard checks that the file is complete, then tells you how to install it. It never installs anything itself.
+
+**Preferences, Updates** has **Check now**, and turns the daily check off. The check sends nothing about you or your systems. It needs a direct connection to `api.github.com` and `github.com`: it doesn't use a proxy server, and says nothing if it can't get through, unless you chose **Check now**.
+
+Versions before 0.1.6 don't have this, so install a newer one over them by hand.
+
 ## What it doesn't do
 Data transfer to IBM i tables, printer sessions, Visual Explain, double-byte languages, code pages other than 037, enhanced 5250 windows, field resequencing, AFP preview, and uploading or deleting whole folder trees.
 

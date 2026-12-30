@@ -19,4 +19,5 @@ pub mod system;
 pub mod term;
 pub mod text;
 pub mod ui;
+pub mod update;
 pub mod xlsx;

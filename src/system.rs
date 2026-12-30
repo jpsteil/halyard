@@ -164,14 +164,14 @@ pub fn write_private(p: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(tmp, p)
 }
 
-/// Open a file with the program this computer uses for its kind.
+/// Open a file, folder or web page with the program this computer uses for its kind.
 #[cfg(test)]
 pub fn open(_: &std::path::Path) -> std::io::Result<()> { Ok(()) }
 #[cfg(not(any(windows, test)))]
 pub fn open(p: &std::path::Path) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let s = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-    if s.success() { Ok(()) } else { Err(std::io::Error::other("no program here opens PDF files")) }
+    if s.success() { Ok(()) } else { Err(std::io::Error::other("no program here opens it")) }
 }
 #[cfg(all(windows, not(test)))]
 pub fn open(p: &std::path::Path) -> std::io::Result<()> {
@@ -181,7 +181,7 @@ pub fn open(p: &std::path::Path) -> std::io::Result<()> {
     // Safe: the path is null-terminated and outlives the call; the rest may be null.
     let r = unsafe { ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
     // Up to 32 is an error.
-    if r as usize > 32 { Ok(()) } else { Err(std::io::Error::other("no program here opens PDF files")) }
+    if r as usize > 32 { Ok(()) } else { Err(std::io::Error::other("no program here opens it")) }
 }
 
 /// Where settings, saved queries and the query log live.

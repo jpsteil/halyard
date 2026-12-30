@@ -16,6 +16,7 @@ The user manual is `docs/manual.pdf`, which the Manual button at the top right o
 
   Browse schemas, tables and columns, fill in `:name` or `?` when a query runs, and edit cells of a simple one-table query.
 - **Everywhere**: nine themes, which Preferences can set for one system, a coloured dot on each tab that is connected, tabs you can drag into any order, and session sets that open a group of tabs together, from the sidebar or when Halyard starts. The window reopens where you left it, at the same size.
+- **New versions**: at the start, and daily while open, Halyard asks GitHub for the list of releases and offers a newer one with a button. It downloads the installer for this computer, checks it against the SHA-256 GitHub gives, and leaves installing to you. Preferences, Updates turns this off. `--demo` and `--headless` never ask.
 
 Uploads send files byte for byte. The system is told the text is UTF-8 (CCSID 1208) if it is, and Windows-1252 otherwise. Only empty folders can be deleted. SPOOL changes and message replies run CL commands (CHGSPLFA, SNDRPY) through the database server, so they need its port as well. Replies to messages leave the message on its queue. The list of messages covers QSYSOPR and queues named like the printers concerned.
 
@@ -133,7 +134,9 @@ The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's ve
 
 ## Releases
 
-GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.5`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.6`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+
+Halyard's own update check finds a release once it's published, pre-releases included. It goes by the tag and the installers' names, so keep both in the form they have now. `cargo test --lib asks_github -- --ignored` tries the check for real.
 
 ## License
 MIT, see `LICENSE`. The Fira fonts are under the SIL Open Font License, see `assets/README.md`.
