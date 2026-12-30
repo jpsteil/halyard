@@ -1,17 +1,22 @@
 //! Halyard: a native client for IBM i systems.
+pub mod api;
 pub mod config;
 pub mod demo;
 pub mod ebcdic;
 pub mod edit;
 pub mod export;
 pub mod history;
+pub mod headless;
 pub mod host;
+pub mod lines;
 pub mod net;
 pub mod paint;
 pub mod pdf;
 pub mod printing;
 pub mod sql;
+pub mod syntax;
 pub mod system;
 pub mod term;
+pub mod text;
 pub mod ui;
 pub mod xlsx;

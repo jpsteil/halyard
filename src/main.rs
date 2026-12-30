@@ -3,6 +3,11 @@
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--headless") {
+        halyard::system::no_crash_dumps();
+        halyard::system::protect_settings();
+        std::process::exit(halyard::headless::run(std::env::args().skip(1)));
+    }
     halyard::system::report_crashes();
     halyard::system::no_crash_dumps();
     halyard::system::protect_settings();
@@ -20,6 +25,9 @@ fn main() -> eframe::Result {
         // Without that menu, Cmd+Q closes the window like its close button, and Halyard can ask.
         #[cfg(target_os = "macos")]
         event_loop_builder: Some(Box::new(|b| { use winit::platform::macos::EventLoopBuilderExtMacOS; b.with_default_menu(false); })),
+        // GNOME draws title bars for X11 windows, but leaves Wayland ones to draw something of their own.
+        #[cfg(target_os = "linux")]
+        event_loop_builder: halyard::system::title_bar_needs_x11().then(|| -> eframe::EventLoopBuilderHook { Box::new(|b| { use winit::platform::x11::EventLoopBuilderExtX11; b.with_x11(); }) }),
         ..Default::default()
     };
     let r = eframe::run_native("halyard", o, Box::new(move |cc| Ok(Box::new(halyard::ui::App::new(&cc.egui_ctx, demo)))));

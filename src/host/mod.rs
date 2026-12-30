@@ -6,6 +6,7 @@ pub mod files;
 pub mod packet;
 pub mod scs;
 pub mod secret;
+pub mod source;
 pub mod spool;
 
 /// Where and how to reach a system's host servers. Copies share one secret.

@@ -155,6 +155,33 @@ pub fn choice(ui: &mut Ui, theme: &str, on: bool) -> Response {
     r
 }
 /// A name in a column of its own width, with what goes beside it.
+/// A row of tabs for a dialog's pages. The open one joins the page below. Returns whether another was picked.
+pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, now: &mut T, list: &[(T, &str)]) -> bool {
+    let p = palette(ui.ctx());
+    let before = *now;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    let (mut x, foot, line) = (row.left(), row.bottom() - 0.5, Stroke::new(1.0, p.dim.gamma_multiply(0.6)));
+    let mut open = Rect::NOTHING;
+    for &(page, name) in list {
+        let font = FontId::new(15.0, if page == before { medium() } else { FontFamily::Proportional });
+        let text = ui.painter().layout_no_wrap(name.into(), font, Color32::PLACEHOLDER);
+        let r = Rect::from_min_max(pos2(x, row.top()), pos2(x + text.size().x + 28.0, foot));
+        let resp = ui.interact(r, ui.scope_id().with(name), Sense::click());
+        resp.widget_info(|| WidgetInfo::selected(Role::Tab, true, page == before, name));
+        if resp.clicked() { *now = page; }
+        if page == before { open = r; }
+        let round = CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
+        if page != before && resp.hovered() { ui.painter().rect_filled(r, round, p.dim.gamma_multiply(0.15)); }
+        if resp.has_focus() { ui.painter().rect_stroke(r.shrink(3.0), 4, Stroke::new(1.0, p.accent), StrokeKind::Inside); }
+        ui.painter().galley(r.center() - text.size() / 2.0, text, if page == before || resp.hovered() { p.text } else { p.dim });
+        x = r.right() + 2.0;
+    }
+    // One line runs under the closed tabs and up around the open one.
+    let (l, t, r) = (open.left() + 0.5, open.top() + 0.5, open.right() - 0.5);
+    ui.painter().add(Shape::line(vec![pos2(row.left(), foot), pos2(l, foot), pos2(l, t + 5.0), pos2(l + 1.5, t + 1.5), pos2(l + 5.0, t), pos2(r - 5.0, t), pos2(r - 1.5, t + 1.5), pos2(r, t + 5.0), pos2(r, foot), pos2(row.right(), foot)], line));
+    ui.painter().line_segment([pos2(l + 5.0, t), pos2(r - 5.0, t)], Stroke::new(2.0, p.accent));
+    *now != before
+}
 pub fn named_row(ui: &mut Ui, name: &str, width: f32) -> Response {
     ui.allocate_ui_with_layout(vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| { ui.set_min_width(width); ui.add(Label::new(name).truncate()) }).inner
 }

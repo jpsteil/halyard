@@ -1,5 +1,7 @@
 //! SQL tab: an editor above, results below. One worker thread per tab keeps
 //! one database connection, so SET options and QTEMP last between statements.
+use super::{icons::{self, Icon, Style}, typing::{self, byte_at, char_at}};
+use crate::lines::Remark;
 use super::grid::Grid;
 use super::hosts::{commas, count, create_new, downloads};
 use super::schema::{self, Browser, Pick, What};
@@ -321,8 +323,6 @@ fn line(s: &str, max: usize) -> String {
     for w in s.split_whitespace() { if out.chars().count() > max { out = out.chars().take(max).collect(); out.push('…'); break; } if !out.is_empty() { out.push(' '); } out.push_str(w); }
     out
 }
-fn char_at(s: &str, byte: usize) -> usize { s[..byte.min(s.len())].chars().count() }
-fn byte_at(s: &str, ch: usize) -> usize { s.char_indices().nth(ch).map_or(s.len(), |c| c.0) }
 
 /// Case-insensitive matches as byte ranges.
 fn matches(s: &str, q: &str) -> Vec<Range<usize>> {
@@ -415,6 +415,9 @@ impl SqlTab {
 
     /// Before signing on, or on a tab that has nothing waiting.
     fn set_auto(&mut self, on: bool) { self.auto = on; let _ = self.ask.send(Ask::Auto(on)); }
+    pub fn connected(&self) -> bool { self.connected }
+    #[cfg(test)]
+    pub fn text(&self) -> &str { &self.text }
     /// Whether closing this tab would undo something.
     pub fn holding(&self) -> bool { self.connected && !self.auto && (self.pending.is_some() || self.busy.is_some() && self.changing) }
     /// There is news about lost changes that the user hasn't seen.
@@ -736,9 +739,9 @@ impl SqlTab {
         ui.horizontal_wrapped(|ui| {
             let some = !self.text.trim().is_empty();
             let label = if self.at.is_empty() { "Run" } else { "Run selection" };
-            if ui.add_enabled_ui(idle && some, |ui| primary(ui, label)).inner.on_hover_text(if MAC { "Run the marked statement (F5 or Cmd+Enter)" } else { "Run the marked statement (F5 or Ctrl+Enter)" }).clicked() { self.run_current(); }
-            if ui.add_enabled(idle && some, Button::new("Run all")).on_hover_text(if MAC { "Run every statement in order (Shift+Cmd+Enter)" } else { "Run every statement in order (Ctrl+F5)" }).clicked() { self.run_all(); }
-            if ui.add_enabled(self.busy.is_some() && !self.cancelling && self.ending.is_none() && !self.switching, Button::new("Cancel")).on_hover_text("Stop what's running (Esc)").clicked() { self.cancel(); }
+            if icons::styled(ui, idle && some, Icon::Release, label, if MAC { "The marked statement (F5 or Cmd+Enter)" } else { "The marked statement (F5 or Ctrl+Enter)" }, Style::Main).clicked() { self.run_current(); }
+            if icons::hinted(ui, idle && some, Icon::RunAll, "Run all", if MAC { "Run every statement in order (Shift+Cmd+Enter)" } else { "Run every statement in order (Ctrl+F5)" }).clicked() { self.run_all(); }
+            if icons::hinted(ui, self.busy.is_some() && !self.cancelling && self.ending.is_none() && !self.switching, Icon::Stop, "Cancel", "Stop what's running (Esc)").clicked() { self.cancel(); }
             if !self.auto {
                 ui.add_space(8.0);
                 let mut end = None;
@@ -750,14 +753,16 @@ impl SqlTab {
                 if let Some(c) = end { self.end(c); }
             }
             ui.add_space(8.0);
-            if ui.add_enabled(some, Button::new("Format")).on_hover_text("Tidy the layout and keyword case").clicked() {
+            if icons::hinted(ui, some, Icon::Format, "Format", "Tidy the layout and keyword case").clicked() {
                 let f = sql::format(&self.text);
                 if f != self.text { self.text = f; self.at = 0..0; self.select = Some(0..0); }
             }
-            if ui.selectable_label(self.browser.open, "Schemas").on_hover_text("Browse schemas, tables and columns").clicked() { self.browser.open = !self.browser.open; }
-            let r = ui.button("Saved queries");
+            if icons::styled(ui, true, Icon::Schemas, "Schemas", "Browse schemas, tables and columns", if self.browser.open { Style::On } else { Style::Usual }).clicked() { self.browser.open = !self.browser.open; }
+            let r = icons::button(ui, true, Icon::Saved, "Saved queries");
             Popup::menu(&r).show(|ui| self.saved_menu(ui));
-            if ui.selectable_label(self.finding, "Find").on_hover_text(if MAC { "Find in the editor (Cmd+F)" } else { "Find in the editor (Ctrl+F)" }).clicked() { self.finding = !self.finding; self.find_focus = self.finding; }
+            if icons::styled(ui, true, Icon::Find, "Find", if MAC { "In the editor (Cmd+F)" } else { "In the editor (Ctrl+F)" }, if self.finding { Style::On } else { Style::Usual }).clicked() { self.finding = !self.finding; self.find_focus = self.finding; }
+            let r = icons::button(ui, true, Icon::Keyboard, "Keyboard shortcuts");
+            Popup::menu(&r).show(|ui| typing::list(ui, &[("F5, Ctrl+Enter", "Run"), ("Ctrl+F5", "Run all"), ("Esc", "Cancel"), ("Ctrl+F", "Find"), ("F3 / Shift+F3", "Next / previous match")]));
             // These keep to the right, on a line of their own if there's no room.
             if ui.available_size_before_wrap().x < 400.0 { ui.end_row(); }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -776,14 +781,15 @@ impl SqlTab {
             ui.horizontal(|ui| {
                 let r = ui.add(TextEdit::singleline(&mut self.find).id(Id::unique("sql-find")).hint_text("Find in editor").desired_width(240.0).margin(vec2(10.0, 6.0)));
                 if std::mem::take(&mut self.find_focus) { r.request_focus(); }
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let back = enter && ui.input(|i| i.modifiers.shift);
+                let mut enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if enter { r.request_focus(); }
+                enter |= ui.input(|i| i.key_pressed(Key::F3));
+                let back = enter && ui.input(|i| i.modifiers.shift);
                 let mut step = if r.changed() { Some(0) } else { None };
                 let n = hits.len();
                 ui.add_enabled_ui(n > 0, |ui| {
-                    if ui.button("Previous").clicked() || back { step = Some((self.find_at + n.max(1) - 1) % n.max(1)); }
-                    if ui.button("Next").clicked() || (enter && !back) { step = Some((self.find_at + 1) % n.max(1)); }
+                    if icons::hinted(ui, true, Icon::Previous, "Previous", "Shift+F3").clicked() || back { step = Some((self.find_at + n.max(1) - 1) % n.max(1)); }
+                    if icons::hinted(ui, true, Icon::Next, "Next", "F3").clicked() || (enter && !back) { step = Some((self.find_at + 1) % n.max(1)); }
                 });
                 theme::dim(ui, if self.find.is_empty() { String::new() } else if n == 0 { "Not found".into() } else { format!("{} of {n}", self.find_at + 1) });
                 if let Some(s) = step { self.find_at = s; if !r.changed() { self.select = hits.get(s).cloned(); } }
@@ -797,6 +803,7 @@ impl SqlTab {
                 let mut lay = |ui: &Ui, b: &dyn TextBuffer, w: f32| { let job = highlight(b.as_str(), &p, &hits, now, w); ui.fonts_mut(|f| f.layout_job(job)) };
                 let room = ui.available_height();
                 let before = self.text.len();
+                if let Some(r) = typing::keys(ui, Self::editor_id(), &mut self.text, "    ", Remark::Start("--")) { self.at = r.clone(); self.select = Some(r); }
                 // Keep Ctrl+Enter from also typing a line break.
                 let out = TextEdit::multiline(&mut self.text).id(Self::editor_id()).frame(Frame::NONE.inner_margin(Margin { left: 16, right: 10, top: 10, bottom: 10 })).hint_text("Write SQL here. Separate statements with semicolons.")
                     .font(FontId::monospace(14.0)).desired_width(f32::INFINITY).min_size(vec2(0.0, room)).lock_focus(true).layouter(&mut lay).show(ui);
@@ -885,13 +892,13 @@ impl SqlTab {
         let Body::Grid(g) = &mut it.body else { return };
         let has = !g.order.is_empty();
         let n = g.order.len() as u64;
-        let r = ui.add_enabled(!self.saving, Button::new("Save as"));
+        let r = icons::button(ui, !self.saving, Icon::Download, "Save as");
         Popup::menu(&r).align(RectAlign::BOTTOM_END).show(|ui| {
             ui.set_min_width(200.0);
             theme::dim(ui, if partial { format!("The {} shown", count(n, "row")) } else { count(n, "row") });
             for f in Format::ALL { if ui.button(f.label()).clicked() { save = Some(f); } }
         });
-        let r = ui.add_enabled(has, Button::new("Copy"));
+        let r = icons::button(ui, has, Icon::Copy, "Copy");
         Popup::menu(&r).align(RectAlign::BOTTOM_END).show(|ui| {
             ui.set_min_width(200.0);
             theme::dim(ui, if g.selected() > 0 { format!("{} selected", count(g.selected() as u64, "row")) } else { "All rows shown".into() });
@@ -899,7 +906,7 @@ impl SqlTab {
         });
         ui.add_space(6.0);
         let found = g.found();
-        ui.add_enabled_ui(found > 0, |ui| { if ui.button("Next").clicked() { g.step(false); } if ui.button("Previous").clicked() { g.step(true); } });
+        ui.add_enabled_ui(found > 0, |ui| { if icons::button(ui, true, Icon::Next, "Next").clicked() { g.step(false); } if icons::button(ui, true, Icon::Previous, "Previous").clicked() { g.step(true); } });
         if !g.find.trim().is_empty() { theme::dim(ui, if found == 0 { "Not found".into() } else { format!("{} of {}", commas(g.hit as u64 + 1), commas(found as u64)) }); }
         let r = ui.add(TextEdit::singleline(&mut g.find).id(Id::unique("sql-rows-find")).hint_text("Search these rows").desired_width(170.0).margin(vec2(10.0, 6.0)));
         g.searched();

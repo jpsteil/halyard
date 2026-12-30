@@ -206,6 +206,7 @@ fn files(mut s: TcpStream) -> Option<()> {
                     (1, 8) => if matches!(there, Some(Some(_))) { 0 } else { 2 },
                     (2, 4) if there.is_some() => 4,
                     (2, 2 | 4) if matches!(there, Some(None)) || !matches!(fs.get(above(&path)), Some(None)) => 3,
+                    (2, 16) => match there { Some(Some(_)) => { fs.insert(path.clone(), Some(vec![])); 0 } _ => 2 },
                     (2, 2 | 4) => { fs.insert(path.clone(), Some(vec![])); 0 }
                     _ => 16,
                 };
@@ -442,6 +443,7 @@ enum Plan { Refuse(i32, &'static str, String), Rows(Table), Change(u32), Results
 fn plan(sql: &str, answered: &mut Vec<String>) -> Plan {
     use crate::sql;
     if let Some(c) = sql.strip_prefix("CALL QSYS2.QCMDEXC('").and_then(|c| c.strip_suffix("')")) { return command(&c.replace("''", "'"), answered); }
+    if let Some(p) = source(sql) { return p; }
     if sql.contains("QSYS2.MESSAGE_QUEUE_INFO") { return Plan::Rows(inquiries(answered)); }
     let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).map(str::to_uppercase).collect();
     let after = |w: &str| words.iter().rposition(|x| x == w).and_then(|i| words.get(i + 1)).and_then(|n| n.parse::<usize>().ok());
@@ -469,6 +471,13 @@ fn plan(sql: &str, answered: &mut Vec<String>) -> Plan {
     }
 }
 
+/// A macro to try, which signs on and shows the orders.
+pub fn example() -> crate::ui::macros::Macro {
+    use crate::ui::macros::{Macro, Step::*};
+    let key = |k: &str| Key(k.into());
+    Macro { name: "Show orders".into(), steps: vec![Screen("Sign On".into()), Type("DEMO".into()), key("tab"), Hidden, key("enter"), Screen("DEMOMENU Demo Main Menu".into()), Type("1".into()), key("enter"), Screen("Work with Orders".into())] }
+}
+
 /// The commands Halyard sends. A queue named NOWHERE exercises a refusal.
 fn command(cl: &str, answered: &mut Vec<String>) -> Plan {
     let part = |k: &str| cl.split_once(&format!(" {k}(")).and_then(|c| c.1.split_once(')')).map(|c| c.0.to_string());
@@ -482,7 +491,111 @@ fn command(cl: &str, answered: &mut Vec<String>) -> Plan {
         answered.push(key);
         return Plan::Change(0);
     }
-    refuse("Command not found in library *LIBL.")
+    if cl.starts_with("CRTSRCPF FILE(QTEMP/HALYARDNEW)") { NEW.set(vec![]); return Plan::Change(0); }
+    if cl.starts_with("CPYF FROMFILE(QTEMP/HALYARDNEW)") {
+        let name = format!("{}/{}", part("TOFILE").unwrap_or_default().trim_start_matches("DEMOLIB/"), part("TOMBR").unwrap_or_default());
+        if name.ends_with("/LOCKED") { return refuse("Member LOCKED file QRPGLESRC in library DEMOLIB in use."); }
+        sources().insert(name, NEW.take());
+        return Plan::Change(0);
+    }
+    // Renaming and deleting members and source files in DEMOLIB.
+    let gone = |yes: bool| if yes { Plan::Change(0) } else { refuse("It isn't there, or the new name is taken.") };
+    if let Some(f) = part("FILE").and_then(|f| f.strip_prefix("DEMOLIB/").map(String::from)) {
+        let mut all = sources();
+        let from = format!("{f}/{}", part("MBR").unwrap_or_default());
+        if cl.starts_with("RMVM ") { return gone(all.remove(&from).is_some()); }
+        if cl.starts_with("DLTF ") { let n = all.len(); all.retain(|k, _| !k.starts_with(&from)); return gone(all.len() < n); }
+        if cl.starts_with("RNMM ") { let to = format!("{f}/{}", part("NEWMBR").unwrap_or_default()); if all.contains_key(&to) { return gone(false); } let old = all.remove(&from); return gone(old.map(|m| all.insert(to, m)).is_some()); }
+    }
+    if let (true, Some(a), Some(b)) = (cl.starts_with("RNMOBJ "), part("OBJ").and_then(|f| f.strip_prefix("DEMOLIB/").map(|f| format!("{f}/"))), part("NEWOBJ")) {
+        let mut all = sources();
+        let old: Vec<_> = all.keys().filter(|k| k.starts_with(&a)).cloned().collect();
+        if old.is_empty() || all.contains_key(&format!("{b}/")) { return gone(false); }
+        for k in old { if let Some(m) = all.remove(&k) { all.insert(format!("{b}/{}", &k[a.len()..]), m); } }
+        return gone(true);
+    }
+    // What's said about each, for the lists.
+    let about = || (part("SRCTYPE").map(|k| if k == "*NONE" { String::new() } else { k }), cl.split_once(" TEXT('").and_then(|t| t.1.replace("''", "\0").split_once('\'').map(|t| t.0.replace('\0', "'"))).unwrap_or_default());
+    if let (true, Some(f)) = (cl.starts_with("CHGSRCPF ") || cl.starts_with("CHGPFM "), part("FILE").and_then(|f| f.strip_prefix("DEMOLIB/").map(String::from))) {
+        let n = format!("{f}/{}", part("MBR").unwrap_or_default());
+        if !sources().contains_key(&n) { return gone(false); }
+        let (kind, text) = about();
+        let kind = kind.unwrap_or_else(|| said(&n).0);
+        ABOUT.lock().unwrap_or_else(|e| e.into_inner()).insert(n, (kind, text));
+        return gone(true);
+    }
+    let new = part("FILE").and_then(|f| Some(f.strip_prefix("DEMOLIB/")?.to_string()));
+    let made = match new { Some(f) if cl.starts_with("CRTSRCPF ") => Some((format!("{f}/"), true)), Some(f) if cl.starts_with("ADDPFM ") => { let there = sources().contains_key(&format!("{f}/")); part("MBR").map(|m| (format!("{f}/{m}"), there)) } _ => None };
+    match made {
+        Some((n, true)) if !sources().contains_key(&n) => { sources().insert(n, vec![]); Plan::Change(0) }
+        Some(_) => refuse("It wasn't created: the name is taken, or its file isn't there."),
+        None => refuse("Command not found in library *LIBL."),
+    }
+}
+
+/// A source line: sequence number in hundredths, date and text.
+type SourceLine = (i64, i64, String);
+type Members = std::collections::BTreeMap<String, Vec<SourceLine>>;
+/// Everyone sees the same members in DEMOLIB, by `FILE/MEMBER`. `FILE/` is the file itself.
+static SOURCES: std::sync::Mutex<Option<Members>> = std::sync::Mutex::new(None);
+/// The type and text of those that have been changed.
+static ABOUT: std::sync::Mutex<std::collections::BTreeMap<String, (String, String)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+fn said(n: &str) -> (String, String) { ABOUT.lock().unwrap_or_else(|e| e.into_inner()).get(n).cloned().unwrap_or_else(|| if n.ends_with('/') { (String::new(), "Source".into()) } else { ("RPGLE".into(), "Totals the orders".into()) }) }
+/// Hands over the members; they're made the first time.
+struct Sources(std::sync::MutexGuard<'static, Option<Members>>);
+impl std::ops::Deref for Sources { type Target = Members; fn deref(&self) -> &Members { self.0.as_ref().expect("made") } }
+impl std::ops::DerefMut for Sources { fn deref_mut(&mut self) -> &mut Members { self.0.as_mut().expect("made") } }
+fn sources() -> Sources {
+    let mut g = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| {
+        let text = |s: &str| s.lines().enumerate().map(|(i, l)| ((i as i64 + 1) * 100, 240_115, l.to_string())).collect::<Vec<SourceLine>>();
+        let orders = "**free\nctl-opt dftactgrp(*no) actgrp(*caller);\n\ndcl-f orders usage(*input) keyed;\ndcl-s total packed(11:2);\n\nsetll *start orders;\nread orders;\ndow not %eof(orders);\n  total += amount;\n  read orders;\nenddo;\n\ndsply ('Total: ' + %char(total));\n*inlr = *on;";
+        ["", "ORDERS", "INVOICE", "LOCKED", "TEAMWORK"].iter().map(|n| (format!("QRPGLESRC/{n}"), text(orders))).collect()
+    });
+    Sources(g)
+}
+thread_local! {
+    /// The member this connection's alias stands for, and the version it is building.
+    static ALIAS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static NEW: std::cell::RefCell<Vec<SourceLine>> = const { std::cell::RefCell::new(vec![]) };
+}
+/// Statements used for source members.
+fn source(sql: &str) -> Option<Plan> {
+    let text = |n: &[&'static str], rows: Vec<Vec<String>>| Plan::Rows(Table { fields: n.iter().map(|n| (*n, 449, 130, 0, 0, 37)).collect(), rows: rows.iter().map(|r| r.iter().map(|s| vary(s, 130)).collect()).collect() });
+    let list = |v: &[[&str; 5]]| text(&["NAME", "KIND", "TEXT", "LINES", "CHANGED"], v.iter().map(|r| r.map(String::from).to_vec()).collect());
+    if sql.contains("QSYS2.LIBRARY_LIST_INFO") { return Some(list(&[["DEMOLIB", "", "Demo data", "0", ""], ["QGPL", "", "General purpose library", "0", ""]])); }
+    if sql.contains("FILE_TYPE = 'S'") { return Some(text(&["NAME", "KIND", "TEXT", "LINES", "CHANGED"], if sql.contains("'DEMOLIB'") { sources().keys().filter_map(|k| k.strip_suffix('/')).map(|f| vec![f.to_string(), String::new(), said(&format!("{f}/")).1, "0".into(), String::new()]).collect() } else { vec![] })); }
+    if sql.contains("QSYS2.SYSPARTITIONSTAT") {
+        return Some(text(&["NAME", "KIND", "TEXT", "LINES", "CHANGED"], if let Some(f) = sql.split_once("SYSTEM_TABLE_NAME = '").and_then(|a| a.1.split_once('\'')).map(|f| format!("{}/", f.0)) { sources().iter().filter_map(|(n, l)| Some((n.strip_prefix(&f)?, l))).filter(|m| !m.0.is_empty()).map(|(n, l)| { let (kind, about) = said(&format!("{f}{n}")); vec![n.to_string(), kind, about, l.len().to_string(), "2026-01-15 09:30:00.000000".into()] }).collect() } else { vec![] }));
+    }
+    if let Some(a) = sql.strip_prefix("CREATE OR REPLACE ALIAS QTEMP.HALYARDSRC FOR ") {
+        let name = a.strip_prefix("\"DEMOLIB\".\"").and_then(|a| a.strip_suffix("\")")).map(|a| a.replace("\"(\"", "/")).filter(|n| sources().contains_key(n));
+        return Some(match name { Some(n) => { ALIAS.set(n); Plan::Change(0) } None => Plan::Refuse(-204, "42704", "That member was not found.".into()) });
+    }
+    let now = || sources().get(&ALIAS.with_borrow(String::clone)).cloned().unwrap_or_default();
+    if sql.starts_with("SELECT S.*, RRN(S) FROM QTEMP.HALYARDSRC S") {
+        let zoned = |n: i64| Some(encode(&format!("{n:06}")));
+        return Some(Plan::Rows(Table { fields: vec![("SRCSEQ", 488, 6, 6, 2, 0), ("SRCDAT", 488, 6, 6, 0, 0), ("SRCDTA", 452, 80, 0, 0, 37), ("00004", 492, 8, 19, 0, 0)],
+            rows: now().iter().enumerate().map(|(i, l)| vec![zoned(l.0), zoned(l.1), Some(encode_padded(&l.2, 80)), Some((i as i64 + 1).to_be_bytes().to_vec())]).collect() }));
+    }
+    let add = sql.strip_prefix("INSERT INTO QTEMP.HALYARDNEW (SRCSEQ, SRCDAT, SRCDTA) ")?;
+    let mut lines: Vec<SourceLine> = vec![];
+    if let Some(mut v) = add.strip_prefix("VALUES ") {
+        while let Some((seq, rest)) = v.strip_prefix('(').and_then(|r| r.split_once(", CAST(VARCHAR_FORMAT(CURRENT TIMESTAMP, 'YYMMDD') AS NUMERIC(6, 0)), '")) {
+            let (mut s, mut it, mut end) = (String::new(), rest.char_indices().peekable(), 0);
+            while let Some((i, c)) = it.next() { if c != '\'' { s.push(c); } else if it.next_if(|n| n.1 == '\'').is_some() { s.push(c); } else { end = i + 1; break; } }
+            lines.push((seq.replace('.', "").parse().ok()?, 261_229, s));
+            v = rest[end..].strip_prefix(')')?.trim_start_matches(", ");
+        }
+    } else {
+        let (from, to) = add.split_once(" BETWEEN ")?.1.split_once(" ORDER BY")?.0.split_once(" AND ")?;
+        lines = now().get(from.parse::<usize>().ok()? - 1..to.parse().ok()?)?.to_vec();
+        // Numbering everything again.
+        if let Some((start, step)) = add.strip_prefix("SELECT CAST((").and_then(|a| Some((a.split_once(' ')?.0.parse::<i64>().ok()?, a.split_once(" * ")?.1.split_once(' ')?.0.replace('.', "").parse::<i64>().ok()?))) { for (i, l) in lines.iter_mut().enumerate() { l.0 = (start + i as i64 + 1) * step; } }
+    }
+    let n = lines.len() as u32;
+    NEW.with_borrow_mut(|v| v.extend(lines));
+    Some(Plan::Change(n))
 }
 fn inquiries(answered: &[String]) -> Table {
     let names = ["MESSAGE_QUEUE_LIBRARY", "MESSAGE_QUEUE_NAME", "00003", "00004", "MESSAGE_TYPE", "MESSAGE_ID", "MESSAGE_TEXT", "MESSAGE_SECOND_LEVEL_TEXT", "MESSAGE_TIMESTAMP", "FROM_USER", "FROM_JOB"];

@@ -1,13 +1,13 @@
 //! Preferences: appearance, terminal keys, macros and session sets.
 use super::keys;
 use super::theme::{self, medium, palette, primary, DISPLAY, SCREENS, THEMES};
-use crate::config::{Config, Cursor, Look};
+use crate::config::{Config, Cursor, Look, System};
 use crate::term::screen::Color;
 use eframe::egui::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Page { Look, Keys, Macros, Sets }
-pub struct Prefs { page: Page, /// The system whose look is being changed, if only one.
+pub enum Page { Look, Keys, Macros, Sets, Api }
+pub struct Prefs { page: Page, /// The system whose theme is being changed, if only one.
     system: Option<usize>, find: String, /// The command waiting for a key press.
     waiting: Option<String>, held: Option<Key>, said: Option<String>, name: String, /// A macro or set about to go: its page and place.
     remove: Option<(Page, usize)>, rename: Option<(usize, String)> }
@@ -26,17 +26,13 @@ impl Prefs {
         if self.waiting.is_some() { self.capture(ctx, cfg, &mut out); }
         let m = Modal::new(Id::unique("preferences")).frame(theme::dialog(ctx)).show(ctx, |ui| {
             ui.set_width(660.0);
-            ui.horizontal(|ui| {
-                ui.heading("Preferences");
-                ui.add_space(14.0);
-                for (p, l) in [(Page::Look, "Appearance"), (Page::Keys, "Terminal keys"), (Page::Macros, "Macros"), (Page::Sets, "Session sets")] {
-                    if ui.selectable_label(self.page == p, l).clicked() { self.page = p; self.remove = None; self.rename = None; self.waiting = None; self.said = None; }
-                }
-            });
-            ui.add_space(6.0);
-            ui.allocate_ui_with_layout(vec2(660.0, 480.0), Layout::top_down(Align::Min), |ui| {
-                ui.set_min_size(vec2(660.0, 480.0));
-                match self.page { Page::Look => look(ui, cfg, &mut self.system, &mut out), Page::Keys => self.keys(ui, cfg, &mut out), Page::Macros => self.macros(ui, cfg, &mut out), Page::Sets => self.sets(ui, cfg, tabs, &mut out) }
+            ui.heading("Preferences");
+            ui.add_space(4.0);
+            if theme::tabs(ui, &mut self.page, &[(Page::Look, "Appearance"), (Page::Keys, "Terminal keys"), (Page::Macros, "Macros"), (Page::Sets, "Session sets"), (Page::Api, "API")]) { self.remove = None; self.rename = None; self.waiting = None; self.said = None; }
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(vec2(660.0, 450.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_min_size(vec2(660.0, 450.0));
+                match self.page { Page::Look => look(ui, cfg, &mut self.system, &mut out), Page::Keys => self.keys(ui, cfg, &mut out), Page::Macros => self.macros(ui, cfg, &mut out), Page::Sets => self.sets(ui, cfg, tabs, &mut out), Page::Api => self.api(ui, cfg, &mut out) }
             });
             ui.add_space(8.0);
             if primary(ui, "Done").clicked() { out.close = true; }
@@ -44,6 +40,35 @@ impl Prefs {
         // Esc belongs to the key being chosen.
         if m.should_close() && self.waiting.is_none() { out.close = true; }
         out
+    }
+
+    fn api(&mut self, ui: &mut Ui, cfg: &mut Config, out: &mut Outcome) {
+        let a = &mut cfg.api;
+        ui.label("Other programs on this computer can use the REST API to open terminals, read and capture their screens, and run macros.");
+        theme::dim(ui, "Anyone with the token can work in your open terminals as if they were you, so keep it as safe as a password.");
+        ui.add_space(6.0);
+        let mut new = false;
+        if ui.checkbox(&mut a.on, "Turn on the REST API").changed() { new = a.on && a.token.is_empty(); out.save = true; }
+        ui.horizontal(|ui| {
+            let l = ui.label("Port");
+            let r = ui.add(DragValue::new(&mut a.port).range(1024..=65535)).labelled_by(l.id);
+            if r.drag_stopped() || r.lost_focus() { out.save = true; }
+        });
+        if !a.token.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("Token");
+                ui.label(RichText::new(format!("{}…", a.token.chars().take(6).collect::<String>())).monospace());
+                if ui.button("Copy").clicked() { ui.ctx().copy_text(a.token.clone()); self.said = Some("Token copied".into()); }
+                new |= ui.button("New token").on_hover_text("Programs using the old one stop working").clicked();
+            });
+        }
+        if new { match crate::api::token() { Ok(t) => { a.token = t; self.said = None; } Err(e) => { a.on = false; self.said = Some(e); } } out.save = true; }
+        if let Some(s) = &self.said { theme::dim(ui, s.as_str()); }
+        if a.on {
+            ui.add_space(6.0);
+            theme::dim(ui, "To try it, list your systems:");
+            ui.add(Label::new(RichText::new(format!("curl -H \"Authorization: Bearer $TOKEN\" http://127.0.0.1:{}/v1/systems", a.port)).monospace()).wrap());
+        }
     }
 
     fn capture(&mut self, ctx: &Context, cfg: &mut Config, out: &mut Outcome) {
@@ -167,7 +192,7 @@ impl Prefs {
                     if ui.checkbox(&mut cfg.sets[i].start, "Open when Halyard starts").changed() { out.save = true; }
                 });
             });
-            let what = cfg.sets[i].tabs.iter().map(|t| { let s = if t.system.is_empty() { &t.host } else { &t.system }; format!("{s} {}", match t.tool.as_str() { "spool" => "SPOOL files", "files" => "Files", "sql" => "SQL", _ => "5250" }) }).collect::<Vec<_>>().join(", ");
+            let what = cfg.sets[i].tabs.iter().map(|t| { let s = if t.system.is_empty() { &t.host } else { &t.system }; format!("{s} {}", match t.tool.as_str() { "spool" => "SPOOL files", "files" => "Files", "source" => "Source", "sql" => "SQL", _ => "5250" }) }).collect::<Vec<_>>().join(", ");
             ui.add(Label::new(RichText::new(what).small().color(palette(ui.ctx()).dim)).wrap());
             ui.separator();
         });
@@ -176,7 +201,7 @@ impl Prefs {
 }
 fn label(command: &str) -> String { command.strip_prefix("macro:").map(|m| format!("the macro {m}")).or_else(|| keys::commands().into_iter().find(|c| c.0 == command).map(|c| c.1)).unwrap_or_else(|| command.into()) }
 
-/// The look of everything, or of one system.
+/// The theme of everything, or of one system.
 fn look(ui: &mut Ui, cfg: &mut Config, system: &mut Option<usize>, out: &mut Outcome) {
     if system.is_some_and(|i| i >= cfg.systems.len()) { *system = None; }
     if !cfg.systems.is_empty() {
@@ -198,11 +223,7 @@ fn look(ui: &mut Ui, cfg: &mut Config, system: &mut Option<usize>, out: &mut Out
         if system.is_some() { theme::dim(ui, "Shown while one of this system's tabs is open."); }
         match (set, *system) { (Some(t), Some(i)) => { cfg.systems[i].theme = t.into(); out.save = true; } (Some(t), None) => out.theme = Some(t), _ => {} }
         ui.add_space(8.0);
-        let Some(i) = *system else { return terminal_look(ui, &mut cfg.terminal.look, out) };
-        let mut own = cfg.systems[i].look.is_some();
-        // Begin with what's showing now.
-        if ui.checkbox(&mut own, "Its terminals have their own look").changed() { cfg.systems[i].look = own.then(|| cfg.terminal.look.clone()); out.save = true; }
-        if let Some(l) = &mut cfg.systems[i].look { terminal_look(ui, l, out); }
+        theme::dim(ui, "Terminal colours, cursor and text size are in each system's Settings, in the sidebar.");
     });
 }
 /// Rows of colour buttons. Returns whether one changed.
@@ -219,9 +240,25 @@ fn colors<'a>(ui: &mut Ui, list: impl Iterator<Item = (&'a str, &'a mut u32)>) -
     });
     changed
 }
-fn terminal_look(ui: &mut Ui, t: &mut Look, out: &mut Outcome) {
+/// How one system's terminals look, in its settings.
+pub fn own_look(ui: &mut Ui, s: &mut System, usual: &Look) {
+    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ui.label(RichText::new("Tab dot").family(medium()));
+        ui.horizontal(|ui| {
+            let g = palette(ui.ctx()).good;
+            let mut c = s.dot.unwrap_or((g.r() as u32) << 16 | (g.g() as u32) << 8 | g.b() as u32);
+            if colors(ui, std::iter::once(("Connected", &mut c))) { s.dot = Some(c); }
+            if s.dot.is_some() && ui.button("Use the usual green").clicked() { s.dot = None; }
+        });
+        theme::dim(ui, "On all of its tabs. The dot is grey while a tab isn't connected or signed on.");
+        ui.add_space(8.0);
+        // Begin with what's showing now.
+        terminal_look(ui, s.look.get_or_insert_with(|| usual.clone()));
+    });
+}
+fn terminal_look(ui: &mut Ui, t: &mut Look) {
     let p = palette(ui.ctx());
-    ui.label(RichText::new("Terminal colours").family(medium()));
+    ui.label(RichText::new("Colours").family(medium()));
     let before = theme::tube(&p, t);
     ui.horizontal_wrapped(|ui| for s in SCREENS {
         let on = t.colors == s || (t.colors.is_empty() && s == SCREENS[0]);
@@ -229,26 +266,24 @@ fn terminal_look(ui: &mut Ui, t: &mut Look, out: &mut Outcome) {
             // Custom begins as a copy of what's showing.
             if s == "Custom" && t.custom.is_none() { (t.custom, t.surface) = (Some(before.numbers()), Some(before.surface())); }
             t.colors = s.into();
-            out.save = true;
         }
     });
     if t.colors == "Custom" {
         let names = std::iter::once("Background").chain(DISPLAY.iter().map(|d| d.1));
-        out.save |= colors(ui, names.zip(t.custom.get_or_insert(before.numbers()).iter_mut()));
+        colors(ui, names.zip(t.custom.get_or_insert(before.numbers()).iter_mut()));
         let mut own = t.surface.unwrap_or(before.surface());
-        if colors(ui, ["Input fields", "Field lines", "Cursor"].into_iter().zip(own.iter_mut())) { t.surface = Some(own); out.save = true; }
+        if colors(ui, ["Input fields", "Field lines", "Cursor"].into_iter().zip(own.iter_mut())) { t.surface = Some(own); }
     }
     ui.add_space(8.0);
     ui.label(RichText::new("Cursor").family(medium()));
-    ui.horizontal(|ui| for (c, l) in [(Cursor::Bar, "Bar"), (Cursor::Block, "Block"), (Cursor::Underline, "Underline")] { if ui.selectable_value(&mut t.cursor, c, l).changed() { out.save = true; } });
+    ui.horizontal(|ui| for (c, l) in [(Cursor::Bar, "Bar"), (Cursor::Block, "Block"), (Cursor::Underline, "Underline")] { ui.selectable_value(&mut t.cursor, c, l); });
     ui.add_space(8.0);
     ui.label(RichText::new("Terminal text size").family(medium()));
     ui.horizontal(|ui| {
         let mut fit = t.size <= 0.0;
-        if ui.checkbox(&mut fit, "Fit the window").changed() { t.size = if fit { 0.0 } else { 16.0 }; out.save = true; }
+        if ui.checkbox(&mut fit, "Fit the window").changed() { t.size = if fit { 0.0 } else { 16.0 }; }
         if !fit {
-            let r = ui.add(Slider::new(&mut t.size, 9.0..=40.0).step_by(1.0).fixed_decimals(0).suffix(" pt")).on_hover_text("Smaller if the window is too small for it");
-            if r.changed() { out.save = true; }
+            ui.add(Slider::new(&mut t.size, 9.0..=40.0).step_by(1.0).fixed_decimals(0).suffix(" pt")).on_hover_text("Smaller if the window is too small for it");
         }
     });
     ui.add_space(8.0);

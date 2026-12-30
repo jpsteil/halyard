@@ -64,9 +64,12 @@ const PATIENCE: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq)]
 pub enum Next { Wait, Do(Step), /// The user has something to type.
     Pause, Done, Stop(String) }
-pub struct Player { pub name: String, steps: VecDeque<Step>, since: Instant, begun: bool, pub paused: bool }
+pub struct Player { /// What hidden steps type, when nobody is there to do it.
+    hidden: Option<VecDeque<String>>, pub name: String, steps: VecDeque<Step>, since: Instant, begun: bool, pub paused: bool }
 impl Player {
-    pub fn new(m: &Macro) -> Player { Player { name: m.name.clone(), steps: m.steps.clone().into(), since: Instant::now(), begun: false, paused: false } }
+    pub fn new(m: &Macro) -> Player { Player { hidden: None, name: m.name.clone(), steps: m.steps.clone().into(), since: Instant::now(), begun: false, paused: false } }
+    /// Play with nobody watching: never stop to ask, and give the first screen time to appear.
+    pub fn unattended(m: &Macro, hidden: Vec<String>) -> Player { Player { hidden: Some(hidden.into()), begun: true, ..Player::new(m) } }
     /// What to do now that the keyboard is free.
     pub fn next(&mut self, s: &Screen) -> Next {
         if self.paused { return Next::Pause; }
@@ -79,6 +82,12 @@ impl Player {
                 self.steps.push_front(Step::Screen(h));
                 Next::Wait
             }
+            Some(Step::Hidden) if self.hidden.is_some() => match self.hidden.as_mut().and_then(VecDeque::pop_front) {
+                // A password must never land where it can be read.
+                Some(_) if !hidden_here(s) => Next::Stop("Macro stopped: the cursor wasn't in a hidden field, so the hidden value wasn't typed".into()),
+                Some(v) => { self.since = Instant::now(); Next::Do(Step::Type(v)) }
+                None => Next::Stop("Macro stopped: it needs a hidden value that wasn't given".into()),
+            },
             Some(Step::Hidden) if self.steps.is_empty() => Next::Done,
             Some(Step::Hidden) => { self.paused = true; Next::Pause }
             Some(x) => { self.since = Instant::now(); Next::Do(x) }

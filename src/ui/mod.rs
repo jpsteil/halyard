@@ -1,15 +1,18 @@
 //! Application shell: systems sidebar, tabs and the system editor.
 mod grid;
 mod hosts;
+mod icons;
 pub mod keys;
 pub mod macros;
 mod prefs;
+mod remote;
 pub mod schema;
 mod search;
 mod signon;
 mod sql;
 mod terminal;
 pub mod theme;
+mod typing;
 
 use crate::config::{self, Config, SavedTab, SessionSet, System};
 use eframe::egui::*;
@@ -25,8 +28,10 @@ enum View { Terminal(Box<Terminal>), Host(Box<HostTab>), Sql(Box<SqlTab>) }
 struct Tab { id: u64, view: View }
 impl Tab {
     fn system(&self) -> &System { match &self.view { View::Terminal(t) => &t.system, View::Host(h) => &h.system, View::Sql(q) => &q.system } }
+    /// Connected, or for the tabs that reconnect by themselves, signed on.
+    fn live(&self) -> bool { match &self.view { View::Terminal(t) => t.live(), View::Host(h) => h.connected(), View::Sql(q) => q.connected() } }
     fn label(&self) -> String {
-        let (system, what, gate) = match &self.view { View::Terminal(t) => return t.system.title().into(), View::Host(h) => (&h.system, if h.kind == Kind::Spool { "SPOOL" } else { "files" }, &h.gate), View::Sql(q) => (&q.system, "SQL", &q.gate) };
+        let (system, what, gate) = match &self.view { View::Terminal(t) => return t.system.title().into(), View::Host(h) => (&h.system, match h.kind { Kind::Spool => "SPOOL", Kind::Files => "files", Kind::Source => "source" }, &h.gate), View::Sql(q) => (&q.system, "SQL", &q.gate) };
         let who = gate.user.trim().to_uppercase();
         if gate.private && !who.is_empty() { format!("{} {what} as {who}", system.title()) } else { format!("{} {what}", system.title()) }
     }
@@ -38,33 +43,48 @@ impl Tab {
 /// what should happen to them.
 enum Exit { Close(u64), SignOff(System), Quit }
 struct Leaving { exit: Exit, /// The tabs being committed or rolled back, once chosen.
-    chosen: Option<Vec<u64>> }
+    chosen: Option<Vec<u64>>, /// Files and members that weren't saved can go.
+    discard: bool }
 /// What a tab can show besides a terminal.
 #[derive(Clone, Copy)]
-enum Tool { Spool, Files, Sql }
-const TOOLS: [(Tool, &str); 3] = [(Tool::Spool, "SPOOL files"), (Tool::Files, "Files"), (Tool::Sql, "SQL")];
-struct Editor { index: Option<usize>, draft: System, port: String, remove: bool }
+enum Tool { Spool, Files, Source, Sql }
+const TOOLS: [(Tool, &str); 4] = [(Tool::Spool, "SPOOL files"), (Tool::Files, "Files"), (Tool::Source, "Source"), (Tool::Sql, "SQL")];
+struct Editor { index: Option<usize>, draft: System, port: String, remove: bool, /// Showing how its terminals look, not how to connect.
+    look: bool }
 
-pub struct App { cfg: Config, tabs: Vec<Tab>, active: usize, next: u64, open: Option<usize>, shared: Shared, editor: Option<Editor>, prefs: Option<Prefs>, message: Option<String>,
+/// Made from docs/manual.md by tools/build-manual.py.
+const MANUAL: &[u8] = include_bytes!("../../docs/manual.pdf");
+pub struct App { cfg: Config, /// How opening the manual went.
+    opening: Option<std::sync::mpsc::Receiver<Result<(), String>>>, tabs: Vec<Tab>, active: usize, next: u64, open: Option<usize>, shared: Shared, editor: Option<Editor>, prefs: Option<Prefs>, message: Option<String>,
     leaving: Option<Leaving>, /// Nothing holds up closing the window any more.
     quitting: bool,
     /// The theme on show, which may be a system's own.
     themed: String,
+    remote: remote::Remote,
     /// The message on show and when it appeared.
     shown: Option<(String, Instant)> }
 
 impl App {
-    pub fn new(ctx: &Context, demo: bool) -> App {
+    pub fn new(ctx: &Context, demo: bool) -> App { App::make(ctx, demo, true) }
+    /// Without a window: nothing opens by itself and settings are never written.
+    pub fn headless(ctx: &Context, demo: bool) -> Result<App, String> {
+        let mut app = App::make(ctx, demo, false);
+        if let Some(m) = app.message.take() { return Err(m); }
+        app.cfg.temporary = true;
+        Ok(app)
+    }
+    fn make(ctx: &Context, demo: bool, sets: bool) -> App {
         let mut message = None;
         let cfg = if demo {
             let system = crate::demo::start().map(|d| System { name: "Demo".into(), host: "127.0.0.1".into(), port: d.telnet, tls: false, user: "DEMO".into(), ports: Some(d.ports), ..Default::default() });
-            Config { systems: system.into_iter().collect(), theme: "Dark".into(), temporary: true, ..Default::default() }
+            Config { systems: system.into_iter().collect(), theme: "Dark".into(), terminal: config::TerminalSettings { macros: vec![crate::demo::example()], ..Default::default() }, temporary: true, ..Default::default() }
         } else {
             // An unreadable file is left alone rather than overwritten with defaults.
             Config::load().unwrap_or_else(|e| { message = Some(format!("Settings weren't loaded. {e}")); Config { temporary: true, ..Default::default() } })
         };
         theme::install(ctx, &cfg.theme);
-        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, quitting: false, themed: String::new(), shown: None };
+        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, opening: None, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, quitting: false, themed: String::new(), remote: Default::default(), shown: None };
+        if !sets { return app; }
         for i in 0..app.cfg.sets.len() { if app.cfg.sets[i].start { app.open_set(i, ctx); } }
         app
     }
@@ -74,7 +94,7 @@ impl App {
         for t in &set.tabs {
             let Some(s) = t.find(&self.cfg.systems).cloned() else { missing += 1; continue };
             match t.tool.as_str() {
-                "spool" => self.launch(&s, Tool::Spool, false, ctx), "files" => self.launch(&s, Tool::Files, false, ctx), "sql" => self.launch(&s, Tool::Sql, false, ctx),
+                "spool" => self.launch(&s, Tool::Spool, false, ctx), "files" => self.launch(&s, Tool::Files, false, ctx), "source" => self.launch(&s, Tool::Source, false, ctx), "sql" => self.launch(&s, Tool::Sql, false, ctx),
                 _ => self.add(View::Terminal(Box::new(Terminal::open(s, ctx)))),
             }
         }
@@ -83,7 +103,7 @@ impl App {
     }
     fn keep_set(&mut self, name: String) {
         let tabs = self.tabs.iter().map(|t| {
-            let (s, tool) = match &t.view { View::Terminal(v) => (&v.system, "5250"), View::Host(v) => (&v.system, if v.kind == Kind::Spool { "spool" } else { "files" }), View::Sql(v) => (&v.system, "sql") };
+            let (s, tool) = match &t.view { View::Terminal(v) => (&v.system, "5250"), View::Host(v) => (&v.system, match v.kind { Kind::Spool => "spool", Kind::Files => "files", Kind::Source => "source" }), View::Sql(v) => (&v.system, "sql") };
             SavedTab { system: s.name.clone(), host: s.host.clone(), port: s.port, tool: tool.into() }
         }).collect();
         match self.cfg.sets.iter_mut().find(|s| s.name == name) { Some(s) => s.tabs = tabs, None => self.cfg.sets.push(SessionSet { name, tabs, start: false }) }
@@ -115,7 +135,7 @@ impl App {
         let g = self.shared.get(s).filter(|_| !private);
         let view = match tool {
             Tool::Sql => { let mut t = SqlTab::open(s.clone(), !self.cfg.temporary, private, ctx); if let Some(g) = &g { t.offer(g); } View::Sql(Box::new(t)) }
-            _ => { let mut t = HostTab::open(s.clone(), if matches!(tool, Tool::Spool) { Kind::Spool } else { Kind::Files }, private, ctx); if let Some(g) = &g { t.offer(g); } View::Host(Box::new(t)) }
+            _ => { let mut t = HostTab::open(s.clone(), match tool { Tool::Spool => Kind::Spool, Tool::Source => Kind::Source, _ => Kind::Files }, private, ctx); if let Some(g) = &g { t.offer(g); } View::Host(Box::new(t)) }
         };
         self.add(view);
     }
@@ -126,7 +146,14 @@ impl App {
             q.holding() && match exit { Exit::Close(id) => self.tabs[i].id == *id, Exit::SignOff(s) => self.shared.uses(s, &q.system, &q.gate), Exit::Quit => true }
         }).collect()
     }
-    fn leave(&mut self, exit: Exit, ctx: &Context) { if self.held(&exit).is_empty() { self.go(exit, ctx); } else { self.leaving = Some(Leaving { exit, chosen: None }); } }
+    /// Files and members this would close with unsaved changes.
+    fn unsaved(&self, exit: &Exit) -> Vec<String> {
+        self.tabs.iter().filter_map(|t| {
+            let View::Host(h) = &t.view else { return None };
+            h.unsaved().filter(|_| match exit { Exit::Close(id) => t.id == *id, Exit::SignOff(s) => self.shared.uses(s, &h.system, &h.gate), Exit::Quit => true })
+        }).collect()
+    }
+    fn leave(&mut self, exit: Exit, ctx: &Context) { if self.held(&exit).is_empty() && self.unsaved(&exit).is_empty() { self.go(exit, ctx); } else { self.leaving = Some(Leaving { exit, chosen: None, discard: false }); } }
     fn go(&mut self, exit: Exit, ctx: &Context) {
         match exit {
             Exit::Close(id) => if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
@@ -139,6 +166,19 @@ impl App {
     }
     fn leaving(&mut self, ctx: &Context) {
         let Some(mut l) = self.leaving.take() else { return };
+        let unsaved = if l.discard { vec![] } else { self.unsaved(&l.exit) };
+        if !unsaved.is_empty() {
+            let (mut yes, mut no) = (false, false);
+            let m = Modal::new(Id::unique("unsaved")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.heading("Discard unsaved changes?");
+                ui.label(format!("{} {} been saved.", unsaved.join(", "), if unsaved.len() == 1 { "hasn't" } else { "haven't" }));
+                ui.horizontal(|ui| { no = primary(ui, "Go back").clicked(); yes = ui.add(Button::new(RichText::new("Discard").color(palette(ctx).bad))).clicked(); });
+            });
+            l.discard = yes;
+            if yes || !(no || m.should_close()) { self.leaving = Some(l); ctx.request_repaint(); }
+            return;
+        }
         let held = self.held(&l.exit);
         // Something went wrong with the changes, so stay and show what.
         if let Some(i) = l.chosen.as_ref().and_then(|c| self.tabs.iter().position(|t| c.contains(&t.id) && matches!(&t.view, View::Sql(q) if q.undone()))) { self.active = i; return; }
@@ -208,7 +248,7 @@ impl App {
     }
     fn edit(&mut self, index: Option<usize>) {
         let draft = index.map(|i| self.cfg.systems[i].clone()).unwrap_or_default();
-        self.editor = Some(Editor { index, port: draft.port.to_string(), draft, remove: false });
+        self.editor = Some(Editor { index, port: draft.port.to_string(), draft, remove: false, look: false });
     }
     fn import(&mut self) {
         let found: Vec<System> = config::import().into_iter().filter(|s| !self.cfg.systems.iter().any(|x| x.host == s.host && x.port == s.port)).collect();
@@ -277,27 +317,59 @@ impl App {
         if ui.button("Add system").clicked() { self.edit(None); }
     }
 
+    /// Show the manual in whatever this computer opens PDFs with.
+    fn manual(&mut self, ctx: &Context) {
+        let folder = if self.cfg.temporary { None } else { crate::system::settings_folder() }.unwrap_or_else(|| std::env::temp_dir().join(format!("halyard-{}", std::process::id())));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.opening = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let p = folder.join("Halyard manual.pdf");
+            let r = crate::system::write_private(&p, MANUAL).and_then(|_| crate::system::open(&p)).map_err(|e| format!("The manual couldn't be opened: {e}. It's saved as {}", p.display()));
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+    }
     fn tab_strip(&mut self, ui: &mut Ui) {
         let p = palette(ui.ctx());
         let mut close = None;
+        let (mut middles, mut drag) = (vec![], None);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for i in 0..self.tabs.len() {
                 let on = i == self.active;
-                let live = matches!(&self.tabs[i].view, View::Terminal(t) if t.live());
-                Frame::new().fill(if on { p.raised } else { Color32::TRANSPARENT }).corner_radius(6).inner_margin(Margin::symmetric(10, 2)).show(ui, |ui| {
-                    if matches!(self.tabs[i].view, View::Terminal(_)) { let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); ui.painter().circle_filled(r.center(), 3.5, if live { p.good } else { p.dim }); }
+                let live = self.tabs[i].live();
+                // Named after the tab, so a drag carries on when it moves.
+                let f = ui.scope_builder(UiBuilder::new().scope_id(Id::unique(("tab", self.tabs[i].id))), |ui| Frame::new().fill(if on { p.raised } else { Color32::TRANSPARENT }).corner_radius(6).inner_margin(Margin::symmetric(10, 2)).show(ui, |ui| {
+                    let (r, h) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.5, if live { self.cfg.dot(self.tabs[i].system()).map_or(p.good, |c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)) } else { p.dim });
+                    h.on_hover_text(match (&self.tabs[i].view, live) { (View::Terminal(_), true) => "Connected", (View::Terminal(_), false) => "Not connected", (_, true) => "Signed on", (_, false) => "Not signed on" });
+                    let t = RichText::new(self.tabs[i].label()).color(if on { p.text } else { p.dim });
+                    let r = ui.add(Button::new(t).frame(false).sense(Sense::click_and_drag()));
+                    if r.dragged() { ui.ctx().set_cursor_icon(CursorIcon::Grabbing); drag = r.interact_pointer_pos().map(|at| (i, at.x)); }
+                    if r.clicked() || r.drag_started() { self.active = i; if let View::Terminal(t) = &mut self.tabs[i].view { t.focus(); } }
                     let waiting = matches!(&self.tabs[i].view, View::Sql(q) if q.holding());
                     if waiting { let (r, h) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); let long = matches!(&self.tabs[i].view, View::Sql(q) if q.waiting_long()); ui.painter().circle_filled(r.center(), 3.5, if long { p.bad } else { p.accent }); h.on_hover_text(if long { "Uncommitted changes have kept rows locked for over 5 minutes" } else { "Uncommitted changes" }); ui.ctx().request_repaint_after(std::time::Duration::from_secs(20)); }
-                    let t = RichText::new(self.tabs[i].label()).color(if on { p.text } else { p.dim });
-                    if ui.add(Button::new(t).frame(false)).clicked() { self.active = i; if let View::Terminal(t) = &mut self.tabs[i].view { t.focus(); } }
                     if ui.add(Button::new(RichText::new("×").size(18.0).color(p.dim)).frame(false)).on_hover_text("Close tab").clicked() { close = Some(i); }
-                });
+                }));
+                middles.push(f.response.rect.center().x);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Manual").on_hover_text("Open the manual, a PDF").clicked() { self.manual(ui.ctx()); }
                 if let Some(Tab { view: View::Terminal(t), .. }) = self.tabs.get_mut(self.active) { ui.menu_button("Keys", |ui| t.menu(ui)); if t.recording() && primary(ui, "Stop recording").clicked() { t.stop_recording(); } }
             });
         });
+        // A dragged tab takes the place of each one whose middle it passes.
+        if let Some((from, x)) = drag {
+            let to = middles.iter().rposition(|m| *m < x).filter(|n| *n > from).or_else(|| middles.iter().position(|m| *m > x).filter(|n| *n < from));
+            if let Some(to) = to {
+                let on = self.tabs[self.active].id;
+                let t = self.tabs.remove(from);
+                self.tabs.insert(to, t);
+                self.active = self.tabs.iter().position(|t| t.id == on).unwrap_or(to);
+                ui.ctx().request_repaint();
+            }
+        }
         if let Some(i) = close { let id = self.tabs[i].id; self.leave(Exit::Close(id), &ui.ctx().clone()); }
     }
 
@@ -342,7 +414,7 @@ impl App {
                 if ui.button("Import existing sessions").clicked() { self.import(); }
             } else {
                 ui.heading("Nothing open");
-                theme::dim(ui, "Pick a system on the left to open a terminal, SPOOL files, files or SQL.");
+                theme::dim(ui, "Pick a system on the left to open a terminal, SPOOL files, files, source or SQL.");
             }
         });
     }
@@ -354,22 +426,29 @@ impl App {
         let port = e.port.trim().parse::<u16>().ok().filter(|n| *n > 0);
         let valid = !e.draft.host.trim().is_empty() && port.is_some() && e.draft.user.trim().chars().count() <= 10 && e.draft.device.trim().chars().count() <= 10;
         let m = Modal::new(Id::unique("editor")).frame(theme::dialog(ctx)).show(ctx, |ui| {
-            ui.set_width(420.0);
+            ui.set_width(660.0);
             ui.heading(if e.index.is_some() { "System settings" } else { "Add system" });
-            theme::field(ui, "Host", &mut e.draft.host, "Host name or IP address", false);
-            theme::field(ui, "Name", &mut e.draft.name, "Optional, shown in the sidebar", false);
-            ui.columns(2, |c| {
-                theme::field(&mut c[0], "User", &mut e.draft.user, "Optional", false);
-                theme::field(&mut c[1], "Device name", &mut e.draft.device, "Assigned by the system", false);
+            ui.add_space(4.0);
+            theme::tabs(ui, &mut e.look, &[(false, "Connection"), (true, "Terminal colours")]);
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(vec2(660.0, 450.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_min_size(vec2(660.0, 450.0));
+                if e.look { return prefs::own_look(ui, &mut e.draft, &self.cfg.terminal.look); }
+                theme::field(ui, "Host", &mut e.draft.host, "Host name or IP address", false);
+                theme::field(ui, "Name", &mut e.draft.name, "Optional, shown in the sidebar", false);
+                ui.columns(2, |c| {
+                    theme::field(&mut c[0], "User", &mut e.draft.user, "Optional", false);
+                    theme::field(&mut c[1], "Device name", &mut e.draft.device, "Assigned by the system", false);
+                });
+                theme::field(ui, "Terminal port", &mut e.port, "992", false);
+                if ui.checkbox(&mut e.draft.tls, "Encrypt with TLS").changed() {
+                    if e.draft.tls && e.port == "23" { e.port = "992".into(); } else if !e.draft.tls && e.port == "992" { e.port = "23".into(); }
+                }
+                if !e.draft.tls { ui.label(RichText::new("Without TLS, terminal passwords cross the network in the clear.").small().color(p.bad)); }
+                ui.checkbox(&mut e.draft.wide, "Allow 27 × 132 screens");
+                ui.checkbox(&mut e.draft.sign_on, "Sign on to terminals from Halyard").on_hover_text("One sign-on opens terminals along with SPOOL files, Files, Source and SQL. The system decides whether to allow it (QRMTSIGN). Most that don't will show their own sign-on screen, but one set to *REJECT refuses the terminal: turn this off for it.");
+                ui.checkbox(&mut e.draft.production, "Production system").on_hover_text("Ask before every SQL UPDATE, DELETE, MERGE, ALTER and DROP, and start SQL tabs with Auto-commit off");
             });
-            theme::field(ui, "Terminal port", &mut e.port, "992", false);
-            if ui.checkbox(&mut e.draft.tls, "Encrypt with TLS").changed() {
-                if e.draft.tls && e.port == "23" { e.port = "992".into(); } else if !e.draft.tls && e.port == "992" { e.port = "23".into(); }
-            }
-            if !e.draft.tls { ui.label(RichText::new("Without TLS, terminal passwords cross the network in the clear.").small().color(p.bad)); }
-            ui.checkbox(&mut e.draft.wide, "Allow 27 × 132 screens");
-            ui.checkbox(&mut e.draft.sign_on, "Sign on to terminals from Halyard").on_hover_text("One sign-on opens terminals along with SPOOL files, Files and SQL. The system decides whether to allow it (QRMTSIGN). Most that don't will show their own sign-on screen, but one set to *REJECT refuses the terminal: turn this off for it.");
-            ui.checkbox(&mut e.draft.production, "Production system").on_hover_text("Ask before every SQL UPDATE, DELETE, MERGE, ALTER and DROP, and start SQL tabs with Auto-commit off");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled_ui(valid, |ui| primary(ui, "Save")).inner.clicked() { save = true; }
@@ -416,11 +495,12 @@ impl eframe::App for App {
     fn persist_egui_memory(&self) -> bool { false }
     /// Runs even while the window is minimized, unlike `ui`.
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) || self.held(&Exit::Quit).is_empty() { return; }
+        self.serve(ctx);
+        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) || self.held(&Exit::Quit).is_empty() && self.unsaved(&Exit::Quit).is_empty() { return; }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
-        if self.leaving.as_ref().is_none_or(|l| l.chosen.is_none()) { self.leaving = Some(Leaving { exit: Exit::Quit, chosen: None }); }
+        if self.leaving.as_ref().is_none_or(|l| l.chosen.is_none()) { self.leaving = Some(Leaving { exit: Exit::Quit, chosen: None, discard: false }); }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) { self.draw(ui); }
 }
@@ -437,7 +517,8 @@ impl App {
         for t in &mut self.tabs { if let View::Sql(q) = &mut t.view { q.blocked = self.leaving.is_some(); } }
         Panel::bottom("status").exact_size(32.0).frame(Frame::new().fill(p.side).inner_margin(Margin::symmetric(16, 3))).show(ui, |ui| self.status_bar(ui));
         Panel::left("systems").exact_size(216.0).resizable(false).frame(Frame::new().fill(p.side).inner_margin(16)).show(ui, |ui| self.sidebar(ui));
-        if !self.tabs.is_empty() { Panel::top("tabs").exact_size(46.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(10, 6))).show(ui, |ui| self.tab_strip(ui)); }
+        if let Some(Err(e)) = self.opening.as_ref().and_then(|o| o.try_recv().ok()) { self.message = Some(e); }
+        Panel::top("tabs").exact_size(46.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(10, 6))).show(ui, |ui| self.tab_strip(ui));
         CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
             let Some(t) = self.tabs.get_mut(self.active) else { return self.welcome(ui) };
             let (pin, host) = ui.push_id(t.id, |ui| match &mut t.view { View::Terminal(v) => { let look = self.cfg.look(&v.system); (v.show(ui, &self.cfg.terminal, look), v.system.host.clone()) }, View::Host(v) => (v.show(ui), v.system.host.clone()), View::Sql(v) => (v.show(ui), v.system.host.clone()) }).inner;
@@ -464,13 +545,24 @@ mod tests {
     struct Rig { o: Offscreen, app: App }
     impl Rig {
         fn new() -> Rig { let o = Offscreen::new(vec2(1240.0, 780.0), 1.0); let app = App::new(&o.ctx, true); Rig { o, app } }
-        fn step(&mut self, events: Vec<Event>) { let app = &mut self.app; self.o.frame(events, |ui| app.draw(ui)); }
+        fn step(&mut self, events: Vec<Event>) { let app = &mut self.app; app.serve(&self.o.ctx); self.o.frame(events, |ui| app.draw(ui)); }
         /// Draw until something is true.
         fn until(&mut self, what: &str, f: impl Fn(&App) -> bool) {
             for _ in 0..500 { self.step(vec![]); if f(&self.app) { return; } std::thread::sleep(Duration::from_millis(10)); }
             panic!("never happened: {what}");
         }
         fn key(&mut self, key: Key) { for pressed in [true, false] { self.step(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]); } }
+        fn right_click(&mut self, text: &str) {
+            let pos = self.o.find(text);
+            for pressed in [true, false] { self.step(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]); }
+            self.step(vec![]);
+        }
+        fn click(&mut self, text: &str) {
+            // An icon by its name, or else some text.
+            let pos = self.o.ctx.data(|d| d.get_temp(icons::place(text))).unwrap_or_else(|| self.o.find(text));
+            for pressed in [true, false] { self.step(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]); }
+            self.step(vec![]);
+        }
         /// Keep a picture where HALYARD_SHOTS says, for looking at by hand.
         fn shot(&mut self, name: &str) {
             self.step(vec![]);
@@ -490,6 +582,7 @@ mod tests {
         let mut r = Rig::new();
         r.terminal();
         r.app.cfg.systems[0].theme = "Light".into();
+        r.app.cfg.systems[0].dot = Some(0x8040FF);
         r.app.cfg.systems[0].look = Some(Look { colors: "Custom".into(), custom: Some([0, 0x24D830, 0xFFFFFF, 0xFF5050, 0x58F0F0, 0xFFFF00, 0xFF80FF, 0x7890F0]), surface: Some([0, 0x202020, 0xFFFFFF]), cursor: Cursor::Block, ..Default::default() });
         r.step(vec![Event::Text("jim".into())]);
         r.shot("own-look");
@@ -499,6 +592,24 @@ mod tests {
         r.app.prefs = Some(p);
         r.shot("own-look-preferences");
         r.app.prefs = None;
+        r.app.edit(Some(0));
+        r.shot("system-settings");
+        r.app.editor.as_mut().unwrap().look = true;
+        r.shot("system-colours");
+        // Nothing changes until Save.
+        r.app.editor.as_mut().unwrap().draft.dot = Some(0xFF8800);
+        r.step(vec![]);
+        assert_eq!(r.app.cfg.systems[0].dot, Some(0x8040FF));
+        r.click("Save");
+        assert!(r.app.editor.is_none());
+        assert_eq!((r.app.cfg.systems[0].dot, r.app.cfg.look(&r.app.cfg.systems[0]).colors.as_str()), (Some(0xFF8800), "Custom"));
+        // One that never had its own look keeps what it showed, as its own.
+        (r.app.cfg.terminal.look.colors, r.app.cfg.systems[0].look) = ("Green".into(), None);
+        r.app.edit(Some(0));
+        r.step(vec![]);
+        r.click("Terminal colours");
+        r.click("Save");
+        assert_eq!(r.app.cfg.systems[0].look.as_ref().unwrap().colors, "Green");
         r.key(Key::Enter);
         r.app.tabs.clear();
         r.shot("no-tabs");
@@ -522,9 +633,426 @@ mod tests {
         r.until("files signs on", |a| matches!(&a.tabs[1].view, View::Host(h) if h.connected()));
         r.app.add(View::Terminal(Box::new(Terminal::open(s.clone(), &ctx))));
         r.until("a second terminal signs on", |a| text(a, 2).contains("Demo Main Menu"));
+        r.app.launch(&s, Tool::Sql, false, &ctx);
+        r.until("SQL signs on", |a| a.tabs[3].live());
+        r.app.cfg.systems[0].dot = Some(0x8040FF);
+        r.app.launch(&s, Tool::Spool, true, &ctx);
+        assert!(!r.app.tabs[4].live());
+        r.shot("tab-dots");
         // The other way round, and off again.
         let mut r = Rig::new();
         r.terminal();
         r.until("the system's own screen", |a| text(a, 0).contains("Sign On"));
+    }
+    fn edits(a: &App) -> Option<&hosts::HostTab> { match &a.tabs[0].view { View::Host(h) if h.editor.is_some() => Some(h), _ => None } }
+    impl Rig {
+        fn host(&mut self) -> &mut HostTab { match &mut self.app.tabs[0].view { View::Host(h) => h, _ => panic!("not a host tab") } }
+        /// Sign on to a tool and open something in its editor.
+        fn editing(tool: Tool, path: &str) -> Rig {
+            let mut r = Rig::tool(tool);
+            r.host().edit(path);
+            r.opened();
+            r
+        }
+        fn opened(&mut self) { self.until("opened", |a| edits(a).is_some()); for _ in 0..3 { self.step(vec![]); } }
+        fn idle(&mut self) { self.until("an answer", |a| matches!(&a.tabs[0].view, View::Host(h) if !h.waiting())); self.step(vec![]); }
+        /// Sign on to a tool.
+        fn tool(tool: Tool) -> Rig {
+            let mut r = Rig::new();
+            let (s, ctx) = (r.app.cfg.systems[0].clone(), r.o.ctx.clone());
+            r.app.launch(&s, tool, false, &ctx);
+            for _ in 0..3 { r.step(vec![]); }
+            r.step(vec![Event::Text("secret".into())]);
+            r.key(Key::Enter);
+            r.until("signed on", |a| matches!(&a.tabs[0].view, View::Host(h) if h.connected() && !h.waiting()));
+            if tool as u8 == Tool::Source as u8 { r.shot("source-list"); }
+            r
+        }
+        fn save(&mut self) {
+            for pressed in [true, false] { self.step(vec![Event::Key { key: Key::S, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND }]); }
+            self.until("finished saving", |a| edits(a).is_some_and(|h| !h.waiting()));
+        }
+    }
+    /// Not a check: tools/build-manual.py runs this to take the manual's pictures.
+    #[test]
+    #[ignore]
+    fn manual_pictures() {
+        let mut r = Rig::new();
+        r.app.cfg.systems[0].sign_on = true;
+        let (s, ctx) = (r.app.cfg.systems[0].clone(), r.o.ctx.clone());
+        r.app.add(View::Terminal(Box::new(Terminal::open(s.clone(), &ctx))));
+        for _ in 0..3 { r.step(vec![]); }
+        r.step(vec![Event::Text("secret".into())]);
+        r.key(Key::Enter);
+        r.until("the terminal signs on", |a| matches!(&a.tabs[0].view, View::Terminal(t) if t.text().contains("Demo Main Menu")));
+        r.step(vec![Event::Text("1".into())]);
+        r.key(Key::Enter);
+        r.until("the orders show", |a| matches!(&a.tabs[0].view, View::Terminal(t) if t.text().contains("Work with Orders")));
+        for t in [Tool::Spool, Tool::Files, Tool::Source, Tool::Sql] { r.app.launch(&s, t, false, &ctx); }
+        r.until("everything signs on", |a| a.tabs.iter().all(|t| t.live() && !matches!(&t.view, View::Host(h) if h.waiting())));
+        let show = |r: &mut Rig, i: usize| { r.app.active = i; for _ in 0..40 { r.step(vec![]); std::thread::sleep(Duration::from_millis(10)); } };
+        show(&mut r, 0);
+        r.shot("terminal");
+        show(&mut r, 1);
+        r.click("ORDERRPT");
+        show(&mut r, 1);
+        r.shot("spool");
+        show(&mut r, 2);
+        r.click("demo/");
+        show(&mut r, 2);
+        r.shot("files");
+        show(&mut r, 3);
+        if let View::Host(h) = &mut r.app.tabs[3].view { h.edit("DEMOLIB/QRPGLESRC/INVOICE"); }
+        show(&mut r, 3);
+        r.shot("source");
+        show(&mut r, 4);
+        r.click("Write SQL here. Separate statements with semicolons.");
+        r.step(vec![Event::Text("select * from demolib.orders".into())]);
+        r.key(Key::F5);
+        show(&mut r, 4);
+        r.shot("sql");
+    }
+    #[test]
+    fn the_manual_opens_and_is_up_to_date() {
+        use sha2::Digest;
+        let sum: String = sha2::Sha256::digest(include_bytes!("../../docs/manual.md")).iter().map(|b| format!("{b:02x}")).collect();
+        assert!(MANUAL.starts_with(b"%PDF-") && MANUAL.ends_with(format!("% manual.md {sum}\n").as_bytes()), "run tools/build-manual.py");
+        // With nothing open, and beside Keys on a terminal.
+        let mut r = Rig::new();
+        r.step(vec![]);
+        r.click("Manual");
+        let p = std::env::temp_dir().join(format!("halyard-{}", std::process::id()));
+        assert_eq!(r.app.opening.as_ref().unwrap().recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+        assert_eq!(std::fs::read(p.join("Halyard manual.pdf")).unwrap(), MANUAL);
+        std::fs::remove_dir_all(p).unwrap();
+        r.terminal();
+        r.o.find("Manual");
+        r.o.find("Keys");
+    }
+    #[test]
+    fn tabs_can_be_dragged_into_order() {
+        let mut r = Rig::new();
+        let (s, ctx) = (r.app.cfg.systems[0].clone(), r.o.ctx.clone());
+        for t in [Tool::Files, Tool::Source, Tool::Sql] { r.app.launch(&s, t, false, &ctx); }
+        for _ in 0..3 { r.step(vec![]); }
+        let names = |r: &Rig| r.app.tabs.iter().map(|t| t.label()).collect::<Vec<_>>();
+        assert_eq!(names(&r), ["Demo files", "Demo source", "Demo SQL"]);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let drag = |r: &mut Rig, name: &str, onto: &str, by: f32| {
+            let (from, to) = (r.o.find(name), r.o.find(onto) + vec2(by, 0.0));
+            r.step(vec![Event::PointerMoved(from), button(from, true)]);
+            for n in 1..=12 { r.step(vec![Event::PointerMoved(from.lerp(to, n as f32 / 12.0))]); }
+            r.shot("tab-drag");
+            r.step(vec![button(to, false)]);
+            r.step(vec![]);
+        };
+        drag(&mut r, "Demo files", "Demo SQL", 30.0);
+        assert_eq!((names(&r), r.app.active), (["Demo source", "Demo SQL", "Demo files"].map(String::from).to_vec(), 2));
+        drag(&mut r, "Demo SQL", "Demo source", -30.0);
+        assert_eq!((names(&r), r.app.active), (["Demo SQL", "Demo source", "Demo files"].map(String::from).to_vec(), 0));
+        // A click still only picks one.
+        r.click("Demo files");
+        assert_eq!((names(&r)[0].as_str(), r.app.active), ("Demo SQL", 2));
+    }
+    #[test]
+    fn the_sql_editor_shares_them() {
+        let mut r = Rig::new();
+        let (s, ctx) = (r.app.cfg.systems[0].clone(), r.o.ctx.clone());
+        r.app.launch(&s, Tool::Sql, false, &ctx);
+        for _ in 0..3 { r.step(vec![]); }
+        r.step(vec![Event::Text("secret".into())]);
+        r.key(Key::Enter);
+        r.until("SQL signs on", |a| a.tabs[0].live());
+        for _ in 0..3 { r.step(vec![]); }
+        r.step(vec![Event::Text("select * from orders".into())]);
+        for key in [Key::Slash, Key::D] { r.step(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]); r.step(vec![]); }
+        r.click("Find");
+        r.shot("sql-icons");
+        let View::Sql(q) = &r.app.tabs[0].view else { panic!() };
+        assert_eq!(q.text(), "-- select * from orders\n-- select * from orders");
+    }
+    #[test]
+    fn the_editor_has_the_usual_shortcuts() {
+        let mut r = Rig::editing(Tool::Source, "DEMOLIB/QRPGLESRC/INVOICE");
+        fn text(r: &mut Rig) -> String { r.host().editor.as_mut().unwrap().text().clone() }
+        let press = |r: &mut Rig, modifiers, key| { for pressed in [true, false] { r.step(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]); } r.step(vec![]); };
+        const CTRL: Modifiers = Modifiers::COMMAND;
+        let was = text(&mut r);
+        // Lines, then back to the start.
+        press(&mut r, CTRL, Key::D);
+        assert_eq!(text(&mut r), format!("**free\n{was}"));
+        press(&mut r, CTRL | Modifiers::SHIFT, Key::K);
+        assert_eq!(text(&mut r), was);
+        press(&mut r, CTRL, Key::Z);
+        press(&mut r, CTRL, Key::Z);
+        assert_eq!(text(&mut r), was);
+        press(&mut r, CTRL, Key::Slash);
+        assert!(text(&mut r).starts_with("// **free\n"));
+        press(&mut r, CTRL, Key::Z);
+        assert_eq!(text(&mut r), was);
+        // Go to a line, and indent it.
+        press(&mut r, CTRL, Key::G);
+        r.step(vec![Event::Text("5".into())]);
+        press(&mut r, Modifiers::NONE, Key::Enter);
+        r.step(vec![]);
+        assert_eq!(r.host().editor.as_ref().unwrap().place(), (5, 1));
+        press(&mut r, Modifiers::NONE, Key::Tab);
+        assert!(text(&mut r).contains("\n    dcl-s total"));
+        press(&mut r, Modifiers::NONE, Key::Enter);
+        assert!(text(&mut r).contains("\n    \n    dcl-s total"));
+        press(&mut r, CTRL, Key::Z);
+        press(&mut r, CTRL, Key::Z);
+        assert_eq!(text(&mut r), was);
+        // Find goes round, and Enter in it never types into the text.
+        press(&mut r, CTRL, Key::H);
+        r.step(vec![Event::Text("ORDERS".into())]);
+        press(&mut r, Modifiers::NONE, Key::Enter);
+        press(&mut r, Modifiers::NONE, Key::Enter);
+        press(&mut r, Modifiers::NONE, Key::F3);
+        press(&mut r, Modifiers::SHIFT, Key::F3);
+        r.shot("editor-find");
+        assert_eq!(text(&mut r), was);
+        r.o.find("3 of 5");
+        assert_eq!(r.host().editor.as_ref().unwrap().place().0, 8);
+        r.click("Replace with");
+        r.step(vec![Event::Text("invoices".into())]);
+        r.click("Replace all");
+        assert_eq!(text(&mut r), was.replace("orders", "invoices"));
+        r.click("Keyboard shortcuts");
+        r.shot("editor-shortcuts");
+        press(&mut r, Modifiers::NONE, Key::Escape);
+        // Closing asks first.
+        press(&mut r, CTRL, Key::W);
+        assert!(r.host().editor.as_ref().unwrap().asks());
+    }
+    #[test]
+    fn new_files_and_members_open_in_the_editor() {
+        let mut r = Rig::tool(Tool::Files);
+        r.click("New file");
+        r.step(vec![Event::Text("fresh.py".into())]);
+        r.shot("new-file");
+        r.click("Create");
+        r.opened();
+        assert_eq!(r.host().unsaved(), None);
+        let python = "# Grüße\nimport os\n\ndef total(rows):\n    \"\"\"Add them up.\"\"\"\n    return sum(r['amount'] for r in rows) + 10\n";
+        r.step(vec![Event::Text(python.into())]);
+        r.save();
+        assert!(r.host().unsaved().is_none() && r.host().editor.as_ref().unwrap().wrong().is_none());
+        r.click("Close");
+        r.idle();
+        // It's in the list now, and making it again leaves it alone.
+        r.o.find("fresh.py");
+        r.click("New file");
+        r.step(vec![Event::Text("fresh.py".into())]);
+        r.click("Create");
+        r.idle();
+        r.shot("new-file-exists");
+        assert!(edits(&r.app).is_none());
+        let there = format!("{}/fresh.py", r.host().place());
+        r.host().edit(&there);
+        r.opened();
+        assert_eq!(r.host().editor.as_mut().unwrap().text(), python);
+        r.shot("python");
+
+        let mut r = Rig::tool(Tool::Source);
+        r.click("DEMOLIB");
+        r.idle();
+        r.click("New source file");
+        r.step(vec![Event::Text("haltest".into())]);
+        r.shot("new-source-file");
+        r.click("Create");
+        r.idle();
+        assert_eq!(r.host().place(), "DEMOLIB/HALTEST");
+        r.click("New member");
+        r.step(vec![Event::Text("hello".into())]);
+        r.key(Key::Tab);
+        r.step(vec![Event::Text("rpgle".into())]);
+        r.shot("new-member");
+        r.click("Create");
+        r.opened();
+        r.step(vec![Event::Text("**free\n// Greets\ndcl-s name char(20) inz('Halyard');\ndsply ('Hello from ' + %trim(name));\n*inlr = *on;".into())]);
+        r.save();
+        assert_eq!(r.host().editor.as_ref().unwrap().wrong(), None);
+        r.shot("new-member-saved");
+        r.click("Close");
+        r.idle();
+        r.click("New member");
+        r.step(vec![Event::Text("hello".into())]);
+        r.step(vec![]);
+        r.o.find("HELLO is already here");
+    }
+    #[test]
+    fn source_has_a_right_click_menu() {
+        let mut r = Rig::tool(Tool::Source);
+        r.click("DEMOLIB");
+        r.idle();
+        r.click("QRPGLESRC");
+        r.idle();
+        let to = std::env::temp_dir().join(format!("halyard-{}-invoice.rpgle", std::process::id()));
+        r.host().save_source("INVOICE", to.clone());
+        r.idle();
+        let saved = std::fs::read_to_string(&to).unwrap();
+        std::fs::remove_file(&to).unwrap();
+        assert!(saved.starts_with("**free\nctl-opt") && saved.ends_with("*inlr = *on;\n"), "{saved}");
+        r.click("Up");
+        r.idle();
+        // A file and member of its own, as the tests share the demo system.
+        r.click("New source file");
+        r.step(vec![Event::Text("menus".into())]);
+        r.click("Create");
+        r.idle();
+        r.click("New member");
+        r.step(vec![Event::Text("first".into())]);
+        r.click("Create");
+        r.opened();
+        r.click("Close");
+        r.idle();
+        r.right_click("FIRST");
+        r.shot("source-menu");
+        r.click("Change text or type…");
+        let all = |r: &mut Rig, s: &str| { r.step(vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]); r.step(vec![Event::Text(s.into())]); };
+        all(&mut r, "Jim's (first) one");
+        r.key(Key::Tab);
+        all(&mut r, "clle");
+        r.shot("source-text");
+        r.key(Key::Enter);
+        r.idle();
+        r.o.find("Changed FIRST");
+        r.o.find("Jim's (first) one");
+        r.o.find("CLLE");
+        r.right_click("FIRST");
+        r.click("Rename…");
+        if let Some(n) = r.host().renaming_to() { *n = "second".into(); }
+        r.step(vec![]);
+        r.shot("source-rename");
+        r.click("Rename");
+        r.idle();
+        r.o.find("Renamed FIRST to SECOND");
+        // A file with members stays.
+        r.click("Up");
+        r.idle();
+        r.right_click("MENUS");
+        r.shot("source-file-menu");
+        r.click("Change text…");
+        all(&mut r, "Added later");
+        r.shot("source-file-text");
+        r.click("Change");
+        r.idle();
+        r.o.find("Added later");
+        r.right_click("MENUS");
+        r.click("Delete…");
+        r.click("Delete source file");
+        r.idle();
+        r.o.find("MENUS wasn't deleted: it still has 1 member");
+        r.right_click("MENUS");
+        r.click("Open");
+        r.idle();
+        r.right_click("SECOND");
+        r.click("Delete…");
+        r.shot("source-delete");
+        r.click("Delete member");
+        r.idle();
+        r.o.find("Deleted SECOND");
+        r.click("Up");
+        r.idle();
+        r.right_click("MENUS");
+        r.click("Delete…");
+        r.click("Delete source file");
+        r.idle();
+        r.o.find("Deleted MENUS");
+        assert!(!r.host().lists("MENUS"));
+    }
+    #[test]
+    fn files_are_edited_in_place() {
+        let mut r = Rig::editing(Tool::Files, "/home/demo/notes.txt");
+        r.step(vec![Event::Text("Hello ".into())]);
+        assert!(r.host().unsaved().is_some());
+        r.shot("edit-file");
+        // Closing the tab asks first.
+        let ctx = r.o.ctx.clone();
+        let id = r.app.tabs[0].id;
+        r.app.leave(Exit::Close(id), &ctx);
+        r.step(vec![]);
+        assert!(r.app.leaving.is_some() && r.app.tabs.len() == 1);
+        r.app.leaving = None;
+        r.save();
+        assert!(r.host().unsaved().is_none() && r.host().editor.as_ref().unwrap().wrong().is_none());
+        // Saved for good, and nothing that can't be opened gets through.
+        r.host().editor = None;
+        r.host().edit("/home/demo/notes.txt");
+        r.until("opened again", |a| edits(a).is_some());
+        assert!(r.host().editor.as_mut().unwrap().text().starts_with("Hello Demo notes\n"));
+    }
+    #[test]
+    fn members_are_edited_in_place() {
+        let mut r = Rig::editing(Tool::Source, "DEMOLIB/QRPGLESRC/ORDERS");
+        let was = r.host().editor.as_mut().unwrap().text().clone();
+        r.step(vec![Event::Text("// it's new".into())]);
+        r.key(Key::Enter);
+        r.shot("edit-member");
+        r.save();
+        assert_eq!((r.host().unsaved(), r.host().editor.as_ref().unwrap().wrong()), (None, None));
+        r.host().edit("demolib/qrpglesrc/orders");
+        r.until("opened again", |a| edits(a).is_some_and(|h| !h.waiting()));
+        assert_eq!(*r.host().editor.as_mut().unwrap().text(), format!("// it's new\n{was}"));
+        // Too long a line is refused, and nothing is lost.
+        r.host().editor.as_mut().unwrap().text().push_str(&"x".repeat(90));
+        r.save();
+        assert!(r.host().editor.as_ref().unwrap().wrong().unwrap().contains("characters long") && r.host().unsaved().is_some());
+    }
+    #[test]
+    fn members_in_use_or_changed_are_safe() {
+        let mut r = Rig::editing(Tool::Source, "DEMOLIB/QRPGLESRC/LOCKED");
+        r.step(vec![Event::Text("x".into())]);
+        r.save();
+        assert!(r.host().editor.as_ref().unwrap().wrong().unwrap().starts_with("Nothing was saved, and the member is as it was."));
+        let (mut a, mut b) = (Rig::editing(Tool::Source, "DEMOLIB/QRPGLESRC/TEAMWORK"), Rig::editing(Tool::Source, "DEMOLIB/QRPGLESRC/TEAMWORK"));
+        for (r, t) in [(&mut a, "A"), (&mut b, "B")] { r.step(vec![Event::Text(t.into())]); r.save(); }
+        assert!(a.host().unsaved().is_none() && b.host().unsaved().is_some() && b.host().editor.as_ref().unwrap().asks());
+        b.shot("edit-conflict");
+    }
+    #[test]
+    fn the_api_runs_macros_and_takes_pictures() {
+        use std::io::{Read, Write};
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut r = Rig::new();
+        r.app.cfg.api = config::Api { on: true, port, token: "0123456789abcdef".into() };
+        // Ask, and keep the app going until it answers.
+        let ask = |r: &mut Rig, method: &str, path: &str, body: &str| -> (u16, Vec<u8>) {
+            let text = format!("{method} /v1/{path} HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer 0123456789abcdef\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            r.step(vec![]);
+            let h = std::thread::spawn(move || { let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(); s.write_all(text.as_bytes()).unwrap(); let mut o = vec![]; s.read_to_end(&mut o).unwrap(); o });
+            let until = Instant::now() + Duration::from_secs(20);
+            while !h.is_finished() && Instant::now() < until { r.step(vec![]); std::thread::sleep(Duration::from_millis(5)); }
+            let o = h.join().unwrap();
+            let at = o.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            (std::str::from_utf8(&o[9..12]).unwrap().parse().unwrap(), o[at..].to_vec())
+        };
+        let json = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).unwrap();
+        // The user's own tab stays in front.
+        r.terminal();
+        assert_eq!(json(&ask(&mut r, "GET", "systems", "").1)[0]["name"], "Demo");
+        let (code, b) = ask(&mut r, "POST", "sessions", r#"{"system":"demo"}"#);
+        let id = json(&b)["id"].as_u64().unwrap();
+        assert_eq!((code, r.app.active, r.app.tabs.len()), (201, 0, 2));
+        let run = format!("sessions/{id}/macro");
+        let (code, b) = ask(&mut r, "POST", &run, r#"{"name":"Show orders","hidden":["secret"]}"#);
+        assert_eq!((code, json(&b)["heading"].as_str().unwrap()), (200, "Work with Orders"));
+        let (code, b) = ask(&mut r, "POST", &run, r#"{"steps":[{"key":"f3"},{"screen":"DEMOMENU Demo Main Menu"}]}"#);
+        assert!(code == 200 && !String::from_utf8_lossy(&b).contains("secret"));
+        let (code, b) = ask(&mut r, "GET", &format!("sessions/{id}/screenshot"), "");
+        assert!(code == 200 && b.starts_with(b"\x89PNG"));
+        if let Some(d) = std::env::var_os("HALYARD_SHOTS") { std::fs::write(std::path::Path::new(&d).join("api.png"), &b).unwrap(); }
+        // Hidden values never go in a field that shows them, and mistakes are explained.
+        let (code, b) = ask(&mut r, "POST", &run, r#"{"steps":["hidden"],"hidden":["secret"]}"#);
+        assert!(code == 409 && json(&b)["error"].as_str().unwrap().contains("wasn't in a hidden field") && !String::from_utf8_lossy(&b).contains("secret"));
+        for (m, p, b, want) in [("POST", run.as_str(), r#"{"steps":[{"key":"f99"}]}"#, 400), ("POST", &run, r#"{"name":"None"}"#, 404), ("POST", "sessions", r#"{"system":"None"}"#, 404), ("GET", "sessions/999", "", 404), ("PUT", "sessions", "", 405), ("GET", "nothing", "", 404)] { assert_eq!(ask(&mut r, m, p, b).0, want, "{m} {p}"); }
+        assert_eq!(ask(&mut r, "DELETE", &format!("sessions/{id}"), "").0, 200);
+        assert_eq!((r.app.tabs.len(), json(&ask(&mut r, "GET", "sessions", "").1).as_array().unwrap().len()), (1, 1));
+        r.app.prefs = Some(Prefs::new(Page::Api));
+        r.shot("api-preferences");
+        r.app.cfg.api.on = false;
+        r.step(vec![]);
+        assert!(r.app.serving().is_err());
     }
 }

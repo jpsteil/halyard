@@ -33,6 +33,8 @@ pub struct Terminal {
     swallow: bool,
     want_focus: bool,
     recorder: Option<Recorder>, player: Option<Player>,
+    /// How the last macro ended, for whoever is waiting for it.
+    pub outcome: Option<Result<(), String>>,
     /// A finished recording: its name so far, and whether the box has had focus.
     naming: Option<(Macro, bool)>,
     /// A macro to keep, for the app to save.
@@ -63,7 +65,7 @@ fn key_legend(rows: &[String]) -> Vec<(u8, String)> {
 impl Terminal {
     pub fn open(system: System, ctx: &Context) -> Terminal {
         let entry = Entry { gate: Gate::new(&system, false), checking: None, error: None, untrusted: None, weaker: None, offered: None };
-        let mut t = Terminal { tls: system.tls, session: Session::idle(), entry, system, queue: VecDeque::new(), notice: None, select: None, ctrl_alone: None, swallow: false, want_focus: true, recorder: None, player: None, naming: None, recorded: None, settings: Default::default(), look: Default::default() };
+        let mut t = Terminal { tls: system.tls, session: Session::idle(), entry, system, queue: VecDeque::new(), notice: None, select: None, ctrl_alone: None, swallow: false, want_focus: true, recorder: None, player: None, outcome: None, naming: None, recorded: None, settings: Default::default(), look: Default::default() };
         if !t.system.sign_on { t.connect(None, ctx); }
         t
     }
@@ -171,7 +173,38 @@ impl Terminal {
         match r {
             Ok(true) => { self.session.press(Aid::Enter); }
             Ok(false) => {}
-            Err(e) => { self.queue.clear(); self.note(e.message()); if self.player.take().is_some() { self.note(&format!("Macro stopped: {}", e.message())); } }
+            Err(e) => { self.queue.clear(); self.note(e.message()); if self.player.is_some() { self.finish(Err(format!("Macro stopped: {}", e.message()))); } }
+        }
+    }
+    fn finish(&mut self, r: Result<(), String>) {
+        let name = self.player.take().map(|p| p.name).unwrap_or_default();
+        match &r { Ok(()) => self.note(&format!("Played {name}")), Err(why) => { let why = why.clone(); self.note(&why) } }
+        self.outcome = Some(r);
+    }
+    /// Play a macro with nobody watching. Its end is left in `outcome`.
+    pub fn start(&mut self, m: &Macro, hidden: Vec<String>) -> Result<(), String> {
+        if self.recorder.is_some() || self.player.is_some() || !self.queue.is_empty() { return Err("This terminal is busy with another macro".into()); }
+        if !self.live() { return Err("The terminal isn't connected".into()); }
+        (self.player, self.outcome, self.notice) = (Some(Player::unattended(m, hidden)), None, None);
+        Ok(())
+    }
+    pub fn halt(&mut self) { self.queue.clear(); if self.player.is_some() { self.finish(Err("Macro stopped".into())); } self.outcome = None; }
+    pub fn playing(&self) -> bool { self.player.is_some() }
+    /// Keep a macro going, even while another tab is on show.
+    pub fn tick(&mut self, ctx: &Context) { if self.player.is_some() && self.live() { self.run_queue(ctx); } }
+    pub fn status(&self) -> Status { self.session.lock().status.clone() }
+    pub fn device(&self) -> String { self.session.lock().device.clone() }
+    pub fn screen(&self) -> Screen { self.session.lock().display.screen.clone() }
+    /// Whether the system has shown a screen and is waiting for input.
+    pub fn ready(&self) -> bool { let g = self.session.lock(); let s = &g.display.screen; g.status == Status::Connected && !s.locked && (0..s.rows).any(|r| !s.row_text(r).trim().is_empty()) }
+    /// Why this terminal can't go on without someone doing something, if it can't.
+    pub fn trouble(&self) -> Option<String> {
+        match self.status() {
+            Status::Closed(why) => Some(format!("The terminal is disconnected. {why}")),
+            Status::Untrusted { reason, .. } => Some(format!("This system's certificate isn't trusted yet. Open a terminal in Halyard's window to check it. {reason}")),
+            Status::Idle if self.entry.untrusted.is_some() || self.entry.weaker.is_some() => Some("Halyard needs you to check this system's security. Open a terminal in its window.".into()),
+            Status::Idle => self.entry.error.clone(),
+            _ => None,
         }
     }
     pub fn play(&mut self, name: &str) {
@@ -191,8 +224,8 @@ impl Terminal {
         match next {
             Next::Pause => false,
             Next::Wait => { ctx.request_repaint_after(Duration::from_millis(100)); false }
-            Next::Done => { let n = p.name.clone(); self.player = None; self.note(&format!("Played {n}")); false }
-            Next::Stop(why) => { self.player = None; self.note(&why); false }
+            Next::Done => { self.finish(Ok(())); false }
+            Next::Stop(why) => { self.finish(Err(why)); false }
             Next::Do(s) => {
                 match s {
                     Step::Type(t) => self.queue.extend(t.chars().map(Act::Char)),
@@ -210,7 +243,7 @@ impl Terminal {
             let g = self.session.lock();
             let (locked, error) = (g.display.screen.locked, g.display.screen.error.is_some());
             drop(g);
-            if error { self.queue.clear(); if self.player.take().is_some() { self.note("Macro stopped: the system reported an error"); } }
+            if error { self.queue.clear(); if self.player.is_some() { self.finish(Err("Macro stopped: the system reported an error".into())); } }
             if locked { return; }
             let Some(a) = self.queue.pop_front() else { if self.advance(ctx) { continue; } return };
             self.apply(a);
@@ -221,7 +254,7 @@ impl Terminal {
     fn command(&mut self, d: Do, ctx: &Context) {
         if let Some(p) = &mut self.player {
             match d {
-                Do::Reset | Do::Attention => { self.player = None; self.queue.clear(); self.note("Macro stopped"); if d == Do::Reset { self.session.lock().display.reset(); } return; }
+                Do::Reset | Do::Attention => { self.queue.clear(); self.finish(Err("Macro stopped".into())); if d == Do::Reset { self.session.lock().display.reset(); } return; }
                 // Enter says the hidden value is in; the macro goes on from there.
                 Do::Act(Act::Send(Aid::Enter)) if p.paused => { p.paused = false; return; }
                 Do::Act(Act::Send(_)) | Do::Macro(_) | Do::SystemRequest => return,

@@ -19,6 +19,36 @@ pub fn alert(text: &str) {
     unsafe { MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide("Halyard").as_ptr(), MB_OK | MB_ICONERROR) };
 }
 
+/// Whether only X11 windows get this desktop's own title bar. Not on enlarged
+/// screens, where X11 windows can be blurred.
+#[cfg(target_os = "linux")]
+pub fn title_bar_needs_x11() -> bool {
+    use wayland_client::{Connection, Dispatch, QueueHandle, protocol::{wl_output::{self, WlOutput}, wl_registry::{self, WlRegistry}}};
+    #[derive(Default)]
+    struct Seen { draws: bool, enlarged: bool }
+    impl Dispatch<WlRegistry, ()> for Seen {
+        fn event(s: &mut Seen, r: &WlRegistry, e: wl_registry::Event, _: &(), _: &Connection, q: &QueueHandle<Seen>) {
+            if let wl_registry::Event::Global { name, interface, version } = e {
+                s.draws |= interface == "zxdg_decoration_manager_v1";
+                if interface == "wl_output" { r.bind::<WlOutput, _, _>(name, version.min(2), q, ()); }
+            }
+        }
+    }
+    impl Dispatch<WlOutput, ()> for Seen {
+        fn event(s: &mut Seen, _: &WlOutput, e: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Seen>) { if let wl_output::Event::Scale { factor } = e { s.enlarged |= factor > 1; } }
+    }
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) { return false; }
+    let look = || -> Option<Seen> {
+        let c = Connection::connect_to_env().ok()?;
+        let (mut q, mut s) = (c.new_event_queue(), Seen::default());
+        c.display().get_registry(&q.handle(), ());
+        // The first answer lists the screens, the second describes them.
+        for _ in 0..2 { q.roundtrip(&mut s).ok()?; }
+        Some(s)
+    };
+    look().is_some_and(|s| !s.draws && !s.enlarged)
+}
+
 /// Keep passwords out of the files a crash can leave behind.
 #[cfg(not(windows))]
 pub fn no_crash_dumps() {
@@ -27,6 +57,17 @@ pub fn no_crash_dumps() {
     // Safe: the call only reads `l`.
     unsafe { libc::setrlimit(libc::RLIMIT_CORE, &l) };
 }
+/// Write to the command window Halyard was started from. Windows doesn't give
+/// apps with windows of their own one.
+#[cfg(windows)]
+pub fn use_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // Safe: this takes no pointers, and failing only means there's no such window.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+#[cfg(not(windows))]
+pub fn use_console() {}
+
 /// Reports leave out the heap. An administrator can still ask Windows for full dumps.
 #[cfg(windows)]
 pub fn no_crash_dumps() {
@@ -121,6 +162,26 @@ pub fn write_private(p: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     f.write_all(data)?;
     drop(f);
     std::fs::rename(tmp, p)
+}
+
+/// Open a file with the program this computer uses for its kind.
+#[cfg(test)]
+pub fn open(_: &std::path::Path) -> std::io::Result<()> { Ok(()) }
+#[cfg(not(any(windows, test)))]
+pub fn open(p: &std::path::Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let s = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(p).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    if s.success() { Ok(()) } else { Err(std::io::Error::other("no program here opens PDF files")) }
+}
+#[cfg(all(windows, not(test)))]
+pub fn open(p: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let p: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    // Safe: the path is null-terminated and outlives the call; the rest may be null.
+    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    // Up to 32 is an error.
+    if r as usize > 32 { Ok(()) } else { Err(std::io::Error::other("no program here opens PDF files")) }
 }
 
 /// Where settings, saved queries and the query log live.

@@ -1,20 +1,25 @@
 # Halyard
 
-A native client for IBM i: 5250 terminal, SPOOL files, IFS browser and SQL, written in Rust.
+A native client for IBM i: 5250 terminal, SPOOL files, IFS browser, source editor and SQL, written in Rust.
 
     cargo run --release            # normal use
     cargo run --release -- --demo  # built-in fictional host, nothing leaves this computer
 
+The user manual is `docs/manual.pdf`, which the Manual button at the top right opens. To change it, edit `docs/manual.md` and run `tools/build-manual.py`, which needs LibreOffice; `--pictures` takes its pictures again.
+
 ## What it does
-- **Terminal**: TN5250E over TCP or TLS, 24x80 and 27x132, code page 037, type-ahead, block copy and paste, clickable function keys. Keys, colours and text size can be changed, and macros recorded.
+- **Terminal**: TN5250E over TCP or TLS, 24x80 and 27x132, code page 037, type-ahead, block copy and paste, clickable function keys. Keys, text size, the cursor's shape and every colour can be changed for each system, and macros recorded.
 - **SPOOL files**: list, search, group, preview \*SCS output, save as text or PDF, print, hold, release, delete. Change the output queue, copies, form type or order, and answer printer messages.
-- **Files**: browse the IFS, preview as UTF-8 or EBCDIC, download to `~/Downloads`, upload (or drop files on the window), make folders, rename and delete.
+- **Files**: browse the IFS, preview as UTF-8 or EBCDIC, download to `~/Downloads`, upload (or drop files on the window), make folders, rename and delete. Create text files, and edit those up to 2 MB in place. The editor colours common languages by file type, RPG, CL, DDS, COBOL and SQL among them, here and in Source.
+- **Source**: browse libraries, source files and members, create source files and members, and edit a member.
 - **SQL**: run the statement at the cursor, the selection or a whole script, with paging, total counts and cancel. Sort, resize, search and copy results, view one row as a record, and save as Excel, CSV, JSON or PDF. Fields, Statistics (times, indexes) and Log tabs, plus saved queries. Sorting, searching and saving cover the rows loaded; tick Show all to load up to 100,000.
 
   Browse schemas, tables and columns, fill in `:name` or `?` when a query runs, and edit cells of a simple one-table query.
-- **Everywhere**: nine themes, and session sets that open a group of tabs together, from the sidebar or when Halyard starts. The window reopens where you left it, at the same size.
+- **Everywhere**: nine themes, which Preferences can set for one system, a coloured dot on each tab that is connected, tabs you can drag into any order, and session sets that open a group of tabs together, from the sidebar or when Halyard starts. The window reopens where you left it, at the same size.
 
 Uploads send files byte for byte. The system is told the text is UTF-8 (CCSID 1208) if it is, and Windows-1252 otherwise. Only empty folders can be deleted. SPOOL changes and message replies run CL commands (CHGSPLFA, SNDRPY) through the database server, so they need its port as well. Replies to messages leave the message on its queue. The list of messages covers QSYSOPR and queues named like the printers concerned.
+
+Editing a file keeps its encoding and line endings. Editing a member keeps the dates and sequence numbers of lines you didn't change, unless new lines don't fit between the numbers, when all of them are numbered again. Before saving, Halyard checks that nobody else has changed the file or member since you opened it, and reads it back afterwards. A new version of a member is built in QTEMP, then copied over the old one with CPYF, which fails without changing anything if someone has the member open. Members in double-byte code pages, or with fields besides the usual three, can't be edited. New files are UTF-8, and nothing already there is replaced by one. New source files and members are made with CRTSRCPF and ADDPFM. Right-click one to change its text or type (CHGSRCPF, CHGPFM), rename it (RNMOBJ, RNMM), delete it (DLTF, RMVM) or download a member as UTF-8 text. Only source files without members can be deleted. Halyard doesn't compile members.
 
 Editing a cell finds its row by the values it was read with. Halyard first checks that exactly one row matches, so a row that has changed since, or that has an identical twin, is refused.
 
@@ -36,8 +41,19 @@ These are the usual ones. Preferences, Terminal keys changes them, and can tell 
 | Ctrl+Delete / Ctrl+D | Erase to end of field / Dup |
 | Page Up / Page Down | Roll Down / Roll Up |
 
-### Macros
-In a 5250 tab, choose Keys, Record macro. A macro checks that each screen is the one it was recorded on, by its title, and stops if it isn't. Hidden input, such as a password, is never recorded: the macro waits while you type it and press Enter. Esc or Reset stops a macro.
+File and source editor (the line shortcuts, from Tab on, work in the SQL editor too):
+
+| Key | Action |
+| --- | --- |
+| Ctrl+S / Ctrl+W | Save / close |
+| Ctrl+F, F3 / Shift+F3 | Find, next / previous match |
+| Ctrl+H | Replace |
+| Ctrl+G | Go to a line |
+| Tab / Shift+Tab | Indent / unindent |
+| Ctrl+/ | Comment or uncomment |
+| Ctrl+D / Ctrl+Shift+K | Duplicate / delete the line |
+| Alt+Up / Alt+Down | Move the line |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
 
 SQL tab:
 
@@ -46,15 +62,43 @@ SQL tab:
 | F5, Ctrl+Enter | Run the selection or the statement at the cursor |
 | Ctrl+F5 | Run every statement |
 | Esc | Cancel |
-| Ctrl+F | Find in the editor |
+| Ctrl+F, F3 / Shift+F3 | Find in the editor, next / previous match |
 | Ctrl+C, Ctrl+A | Copy or select rows, when the results have focus |
 | Left / Right / Home / End | Move between records in the record view |
+
+### Macros
+In a 5250 tab, choose Keys, Record macro. A macro checks that each screen is the one it was recorded on, by its title, and stops if it isn't. Hidden input, such as a password, is never recorded: the macro waits while you type it and press Enter. Esc or Reset stops a macro.
+
+### REST API
+Preferences, API lets other programs on this computer open terminals, read and capture their screens, and run macros. It is off until you turn it on, only listens on 127.0.0.1 (port 8652 unless changed), and needs the token shown there with every request. Whoever has the token can work in your open terminals, so keep it like a password.
+
+| Request | What it does |
+| --- | --- |
+| `GET /v1/systems`, `GET /v1/macros` | List what's saved |
+| `GET /v1/sessions` | List open terminals |
+| `POST /v1/sessions` with `{"system": "NAME"}` | Open a terminal; answers once it shows a screen |
+| `GET /v1/sessions/ID/screen` | The screen as text |
+| `GET /v1/sessions/ID/screenshot` | The screen as a PNG picture |
+| `POST /v1/sessions/ID/macro` | Run a macro; answers with the last screen |
+| `DELETE /v1/sessions/ID` | Close a terminal |
+
+A macro is either saved, `{"name": "Show orders"}`, or sent as steps: `{"steps": [{"screen": "Sign On"}, {"type": "USER"}, {"key": "tab"}, "hidden", {"key": "enter"}]}`. A `screen` step waits for that title. Each `"hidden"` step takes the next value from a list sent beside it, `"hidden": ["…"]`, and only types it where the screen hides it. Key names are those `GET /v1/macros` shows, such as `enter`, `f3`, `page-down` and `field-exit`.
+
+    curl -H "Authorization: Bearer $TOKEN" -d '{"system": "PROD"}' http://127.0.0.1:8652/v1/sessions
+    curl -H "Authorization: Bearer $TOKEN" -o orders.png http://127.0.0.1:8652/v1/sessions/1/screenshot
+
+### Without a window
+`halyard --headless` serves the same API with no window or display. It uses the saved settings without changing them; `HALYARD_TOKEN` and `--port` replace the token and port. To play one macro and stop:
+
+    halyard --headless --system PROD --macro "Show orders" --hidden --screenshot orders.png < password.txt
+
+`--hidden` reads what the macro's hidden steps type, one value to a line. The exit code is 0 only if the macro finished.
 
 ## Ports
 Terminal 992 (TLS) or 23. Host servers 9471 (SQL), 9473, 9474, 9476 (TLS) or 8471 (SQL), 8473, 8474, 8476.
 
 ## Security
-Sign on once per system: SPOOL files, Files and SQL share it until you sign off or close Halyard, and a refused password is never retried. Terminals still ask, on the system's own sign-on screen. Passwords are held in memory only: once a system has said how it wants them scrambled, Halyard keeps just that scrambled form, and wipes it when the last tab using it is done. Someone who stole that form could still sign on with it. If a system later asks for a weaker password level, Halyard asks you before sending any form of your password. Macros hold the other text you typed while recording. Settings, with macros, live in `~/.config/halyard/config.json` (`%APPDATA%\Halyard` on Windows), the window's place in `window.ron`, saved queries in `queries.json` and the last 500 statements per system in `sql-log.json` beside it. The log holds the full SQL text, including any values typed in it. On Linux these files are readable only by you; on Windows they rely on your user profile being private. Self-signed certificates are refused until you accept their fingerprint.
+Sign on once per system: SPOOL files, Files, Source and SQL share it until you sign off or close Halyard, and a refused password is never retried. Terminals still ask, on the system's own sign-on screen, unless you choose Sign on to terminals from Halyard in the system's settings. The system decides whether to allow that (QRMTSIGN); one set to \*REJECT refuses the terminal, so leave it off there. A password typed on the system's own screen is never picked up. Passwords are held in memory only: once a system has said how it wants them scrambled, Halyard keeps just that scrambled form, and wipes it when the last tab using it is done. Someone who stole that form could still sign on with it. If a system later asks for a weaker password level, Halyard asks you before sending any form of your password. Macros hold the other text you typed while recording. Settings, with macros and the API's token, live in `~/.config/halyard/config.json` (`%APPDATA%\Halyard` on Windows), the window's place in `window.ron`, saved queries in `queries.json` and the last 500 statements per system in `sql-log.json` beside it. The log holds the full SQL text, including any values typed in it. On Linux these files are readable only by you; on Windows they rely on your user profile being private. Self-signed certificates are refused until you accept their fingerprint.
 
 ## Not implemented
 Data transfer to IBM i tables, printer sessions, Visual Explain, double-byte languages, code pages other than 037, enhanced 5250 windows, field resequencing, AFP preview, uploading or deleting whole folder trees.
@@ -89,7 +133,7 @@ The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's ve
 
 ## Releases
 
-GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.4`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.5`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
 
 ## License
 MIT, see `LICENSE`. The Fira fonts are under the SIL Open Font License, see `assets/README.md`.

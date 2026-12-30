@@ -140,8 +140,17 @@ impl Files {
     /// Write a file in binary. Without `replace`, an existing file is an error
     /// and stays as it was. A new file that fails part way is removed again.
     /// `ccsid` tells the system how the text is encoded.
-    pub fn write(&mut self, path: &str, replace: bool, ccsid: u16, mut from: impl std::io::Read, mut progress: impl FnMut(u64)) -> Result<u64> {
+    pub fn write(&mut self, path: &str, replace: bool, ccsid: u16, from: impl std::io::Read, progress: impl FnMut(u64)) -> Result<u64> {
         let handle = self.open(path, 2, if replace { 2 } else { 4 }, ccsid)?;
+        self.fill(handle, path, replace, from, progress)
+    }
+    /// Replace the contents of a file that must already be there. It keeps
+    /// its encoding label, owner and authorities.
+    pub fn rewrite(&mut self, path: &str, from: impl std::io::Read) -> Result<u64> {
+        let handle = self.open(path, 2, 16, 0)?;
+        self.fill(handle, path, true, from, |_| {})
+    }
+    fn fill(&mut self, handle: u32, path: &str, replace: bool, mut from: impl std::io::Read, mut progress: impl FnMut(u64)) -> Result<u64> {
         let r = self.write_blocks(handle, &mut from, &mut progress);
         let r = match (r, self.close(handle)) { (Ok(n), c) => c.map(|_| n), (e, _) => e };
         match r {

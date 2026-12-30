@@ -1,9 +1,13 @@
-//! Spooled file and IFS tabs. Network work runs on one worker thread per tab.
+//! Spooled file, IFS and source member tabs. Network work runs on one worker thread per tab.
+mod editor;
+mod source;
+use editor::{Doc, Editor, Target};
+use super::icons::{self, Icon};
 use super::search::{Row, Search, Tally};
 use super::signon::{Gate, Grant};
 use super::terminal::{trust, weaker};
 use super::theme::{self, col, palette, primary, row, Col};
-use crate::host::{command::{self, Change, Message}, database::{Database, Failure}, files::{Entry, Files}, spool::{Action, Spool, Spooled}, Login};
+use crate::host::{command::{self, Change, Message}, database::{Database, Failure}, files::{Entry, Files}, source::{self as members, Item}, spool::{Action, Spool, Spooled}, Login};
 use crate::net::Error;
 use crate::{config::System, ebcdic, pdf, printing, system};
 use eframe::egui::*;
@@ -14,12 +18,16 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind { Spool, Files }
+pub enum Kind { Spool, Files, Source }
 
-enum Ask { Connect(Login, Arc<Grant>), Spool(u64, String), Pages(Spooled), Act(Spooled, Action), Change(Spooled, Change), Messages(Vec<String>), Answer(Message, String, Vec<String>), Dir(String), Peek(String, Option<u64>), Download(String, Option<u64>, PathBuf), Upload(Vec<Sending>), MakeFolder(String), Rename(String, String), Remove(String, bool) }
+enum Ask { Connect(Login, Arc<Grant>), Spool(u64, String), Pages(Spooled), Act(Spooled, Action), Change(Spooled, Change), Messages(Vec<String>), Answer(Message, String, Vec<String>), Dir(String), Peek(String, Option<u64>), Download(String, Option<u64>, PathBuf), Upload(Vec<Sending>), MakeFolder(String), /// Make something empty and open it.
+    MakeFile(String), MakeSource(String, String, u16, String), MakeMember(members::Member, String, String), Rename(String, String), Remove(String, bool), Sources(String), /// These work on a name in a library or source file.
+    RenameSource(String, String, String), RemoveSource(String, String), /// A place, a name in it, its type if that changes, and its text.
+    Describe(String, String, Option<String>, String), SaveSource(members::Member, PathBuf), Edit(Target), /// Save this text, even over a newer version if true.
+    Store(Box<Doc>, String, bool) }
 /// One file to send: where it is here, where it goes, and whether it may replace one there.
 struct Sending { from: PathBuf, to: String, replace: bool }
-enum Got { Connected(String), Batch(u64, Vec<Spooled>), Listed(u64), Acted(Spooled, Action), Altered(Spooled, Change), Messages(Vec<Message>, Option<String>), Pages(Vec<String>, bool), Printers(Result<printing::Printers, String>), Printed(Result<String, String>), Dir(String, Vec<Entry>), Peek(Vec<u8>, bool), Note(String), Picked(Vec<PathBuf>), Progress(String), /// The folder on screen changed: what was done, what
+enum Got { Sources(String, Vec<Item>), Opened(Box<Doc>, String), Stored(Box<Doc>), Conflict, Connected(String), Batch(u64, Vec<Spooled>), Listed(u64), Acted(Spooled, Action), Altered(Spooled, Change), Messages(Vec<Message>, Option<String>), Pages(Vec<String>, bool), Printers(Result<printing::Printers, String>), Printed(Result<String, String>), Dir(String, Vec<Entry>), Peek(Vec<u8>, bool), Note(String), Picked(Vec<PathBuf>), Progress(String), /// The folder on screen changed: what was done, what
     /// went wrong, and a path that is now another one.
     Changed(String, Option<String>, Option<(String, String)>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String), Failed(String) }
 
@@ -41,6 +49,10 @@ pub struct HostTab {
     dir: String, path_edit: String, entries: Vec<Entry>, file: Option<Entry>, peek: Option<(Vec<u8>, bool)>, as_ebcdic: bool,
     task: Option<Task>, picking: bool, sending: bool,
     change: Option<ChangeDialog>, inbox: Option<Inbox>,
+    /// Libraries, source files or members, and the text to look for in them.
+    items: Vec<Item>, filter: String,
+    /// Shown instead of the list while something is open in it.
+    pub editor: Option<Editor>,
 }
 
 struct ChangeDialog { file: Spooled, queue: String, form: String, copies: String, next: bool, focused: bool, wrong: Option<String> }
@@ -48,7 +60,7 @@ struct ChangeDialog { file: Spooled, queue: String, form: String, copies: String
 struct Inbox { queues: Vec<String>, words: Vec<String>, list: Option<Vec<Message>>, at: usize, reply: String, wrong: Option<String>, focus: bool }
 
 /// A question about files that is waiting for an answer.
-enum Task { NewFolder { name: String, focused: bool }, Rename { from: String, name: String, focused: bool }, Remove { path: String, folder: bool, link: bool }, Replace { files: Vec<PathBuf>, there: Vec<String> } }
+enum Task { NewFolder { name: String, focused: bool }, NewFile { name: String, focused: bool }, NewSource { name: String, focused: bool, width: u16, about: String }, Describe { name: String, focused: bool, was: String, kind: String, about: String }, NewMember { name: String, focused: bool, kind: String, about: String }, Rename { from: String, name: String, focused: bool }, Remove { path: String, folder: bool, link: bool }, Replace { files: Vec<PathBuf>, there: Vec<String> } }
 /// Why this can't be the name of a file or folder.
 fn bad_name(n: &str) -> Option<&'static str> {
     if n.contains(['/', '\0']) { Some("A name can't contain /") } else if matches!(n, "." | "..") { Some("That name is reserved") } else if n.chars().count() > 255 { Some("That name is too long") } else { None }
@@ -156,7 +168,7 @@ impl Worker {
                 (self.login, self.spool, self.files, self.db) = (None, None, None, None);
                 let info = g.sign_on(&l)?;
                 self.login = Some((l, g, info.password_level));
-                match self.kind { Kind::Spool => { self.spool()?; } Kind::Files => { self.files()?; } }
+                match self.kind { Kind::Spool => { self.spool()?; } Kind::Files => { self.files()?; } Kind::Source => { self.with_db(|_| Ok(()))?; } }
                 Got::Connected(info.version)
             }
             Ask::Spool(n, u) => {
@@ -176,6 +188,9 @@ impl Worker {
                 let left = self.with_db(|d| command::messages(d, &q)).map_err(|e| Error::Host(format!("The reply was sent, but the list couldn't be read again. {e}")))?;
                 Got::Messages(left, Some(format!("Answered {} with {}", if m.id.is_empty() { "the message" } else { &m.id }, text.trim())))
             }
+            Ask::Sources(p) => { let (p, v) = self.with_db(|d| members::list(d, &p).map_err(Failure::Link))?; Got::Sources(p, v) }
+            Ask::Edit(t) => self.fetch(t)?,
+            Ask::Store(d, text, force) => self.store(*d, &text, force)?,
             Ask::Dir(d) => { let v = self.files()?.list(&d)?; Got::Dir(d, v) }
             Ask::Peek(p, size) => {
                 let mut v = vec![];
@@ -185,8 +200,21 @@ impl Worker {
                 Got::Peek(v, cut)
             }
             Ask::MakeFolder(p) => { self.files()?.make_folder(&p)?; Got::Changed(format!("Created {}", leaf(&p)), None, None) }
+            // Text typed here is written as UTF-8, so the system is told so.
+            Ask::MakeFile(p) => { self.files()?.write(&p, false, 1208, &[][..], |_| {})?; self.fetch(Target::File(p, None))? }
+            Ask::MakeSource(l, f, width, about) => { members::create_file(&mut self.alone()?, &l, &f, width, &about)?; let (p, v) = self.with_db(|d| members::list(d, &format!("{l}/{f}")).map_err(Failure::Link))?; Got::Sources(p, v) }
+            Ask::MakeMember(m, kind, about) => { members::create_member(&mut self.alone()?, &m, &kind, &about)?; self.fetch(Target::Member(m))? }
             Ask::Rename(a, b) => { self.files()?.rename(&a, &b)?; Got::Changed(format!("Renamed {} to {}", leaf(&a), leaf(&b)), None, Some((a, b))) }
             Ask::Remove(p, folder) => { let f = self.files()?; if folder { f.delete_folder(&p)? } else { f.delete_file(&p)? } Got::Changed(format!("Deleted {}", leaf(&p)), None, Some((p.clone(), parent(&p)))) }
+            Ask::RenameSource(place, a, b) => { members::rename(&mut self.alone()?, &place, &a, &b)?; Got::Changed(format!("Renamed {a} to {b}"), None, None) }
+            Ask::Describe(place, n, kind, about) => { members::describe(&mut self.alone()?, &place, &n, kind.as_deref(), &about)?; Got::Changed(format!("Changed {n}"), None, None) }
+            Ask::RemoveSource(place, n) => { members::remove(&mut self.alone()?, &place, &n)?; Got::Changed(format!("Deleted {n}"), None, None) }
+            Ask::SaveSource(m, to) => {
+                let text = members::Source::load(&mut self.alone()?, &m)?.text() + "\n";
+                let (path, mut f) = create_new(to)?;
+                if let Err(e) = std::io::Write::write_all(&mut f, text.as_bytes()) { let _ = std::fs::remove_file(&path); return Err(e.into()); }
+                Got::Note(format!("Saved to {}", path.display()))
+            }
             Ask::Upload(list) => {
                 let (total, mut done, mut failed) = (list.len(), 0, None);
                 for s in list {
@@ -294,12 +322,16 @@ impl HostTab {
                 ctx.request_repaint();
             }
         });
+        let start = if kind == Kind::Files { "/home" } else { "" };
         HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error: None, note: None, untrusted: None, weaker: None, search: Search::default(),
-            stop, listing: 0, version: String::new(), loading: false, partial: false, sort: match kind { Kind::Spool => (CREATED, true), Kind::Files => (0, false) }, tally: Tally::default(), stale: true,
+            stop, listing: 0, version: String::new(), loading: false, partial: false, sort: match kind { Kind::Spool => (CREATED, true), _ => (0, false) }, tally: Tally::default(), stale: true,
             owner: "*CURRENT".into(), spool: vec![], chosen: None, pages: vec![], page: 0, cut: false, confirm: false,
-            dir: "/home".into(), path_edit: "/home".into(), entries: vec![], file: None, peek: None, as_ebcdic: false, task: None, picking: false, sending: false, change: None, inbox: None }
+            dir: start.into(), path_edit: start.into(), items: vec![], filter: String::new(), editor: None, entries: vec![], file: None, peek: None, as_ebcdic: false, task: None, picking: false, sending: false, change: None, inbox: None }
     }
     #[cfg(test)]
+    pub fn place(&self) -> &str { &self.dir }
+    #[cfg(test)]
+    pub fn waiting(&self) -> bool { self.busy }
     pub fn connected(&self) -> bool { self.connected }
     /// Adopt edited settings; a signed-on tab keeps the connection it has.
     pub fn update(&mut self, s: &System) {
@@ -330,7 +362,7 @@ impl HostTab {
         (self.loading, self.partial, self.stale) = (true, false, true);
         Ask::Spool(self.listing, self.owner.trim().into())
     }
-    fn refresh(&mut self) { let a = match self.kind { Kind::Spool => self.load_spool(), Kind::Files => Ask::Dir(self.dir.clone()) }; self.send(a); }
+    fn refresh(&mut self) { let a = match self.kind { Kind::Spool => self.load_spool(), Kind::Files => Ask::Dir(self.dir.clone()), Kind::Source => Ask::Sources(self.dir.clone()) }; self.send(a); }
 
     pub fn poll(&mut self) {
         while let Ok(g) = self.got.try_recv() {
@@ -381,7 +413,7 @@ impl HostTab {
                     if let Some((_, to)) = moved.filter(|m| m.0 == self.dir) { self.dir = to; }
                     // List the folder again, keeping what this has to say.
                     self.busy = true;
-                    let _ = self.ask.send(Ask::Dir(self.dir.clone()));
+                    let _ = self.ask.send(if self.kind == Kind::Source { Ask::Sources(self.dir.clone()) } else { Ask::Dir(self.dir.clone()) });
                     self.note = Some(said).filter(|s| !s.is_empty());
                     self.error = failed;
                 }
@@ -405,6 +437,10 @@ impl HostTab {
                     }
                     self.note = said;
                 }
+                Got::Sources(d, v) => { self.path_edit = d.clone(); self.dir = d; self.items = v; self.sort_items(); }
+                Got::Opened(d, text) => self.editor = Some(Editor::new(*d, text)),
+                Got::Stored(d) => if let Some(e) = &mut self.editor { e.stored(*d); self.note = Some(format!("Saved {}", e.title())); },
+                Got::Conflict => if let Some(e) = &mut self.editor { e.conflict(); },
                 Got::Batch(..) | Got::Printers(_) | Got::Printed(_) | Got::Picked(_) | Got::Progress(_) => {}
                 Got::Pages(p, cut) => { self.pages = p; self.cut = cut; self.page = 0; }
                 Got::Dir(d, mut v) => {
@@ -418,10 +454,11 @@ impl HostTab {
                 Got::Note(n) => self.note = Some(n),
                 Got::Untrusted(f, r) => self.untrusted = Some((f, r)),
                 Got::Weaker(was, now) => self.weaker = Some((was, now)),
-                Got::SignOnFailed(e) => { self.connected = false; self.sending = false; self.partial |= std::mem::take(&mut self.loading); self.error = Some(e); }
+                Got::SignOnFailed(e) => { self.connected = false; self.sending = false; self.partial |= std::mem::take(&mut self.loading); if let Some(d) = &mut self.editor { d.failed(e.clone()); } self.error = Some(e); }
                 Got::Failed(e) => {
                     self.sending = false;
                     if std::mem::take(&mut self.loading) { self.partial = true; }
+                    if let Some(d) = &mut self.editor { d.failed(e); continue; }
                     // An open dialog covers the usual place for errors.
                     if let Some(d) = &mut self.change { (d.wrong, d.focused) = (Some(e), false); } else if let Some(b) = &mut self.inbox { (b.wrong, b.focus) = (Some(e), true); } else { self.error = Some(e); }
                 }
@@ -443,13 +480,20 @@ impl HostTab {
             return None;
         }
         if !self.connected { self.login_form(ui); return None; }
-        match self.kind { Kind::Spool => self.spool_view(ui), Kind::Files => self.files_view(ui) }
+        if self.editor.is_some() { self.editor_view(ui); return None; }
+        match self.kind { Kind::Spool => self.spool_view(ui), Kind::Files => self.files_view(ui), Kind::Source => self.source_view(ui) }
         None
     }
 
     fn login_form(&mut self, ui: &mut Ui) {
-        let why = match self.kind { Kind::Spool => "To see your SPOOL files", Kind::Files => "To browse the file system" };
+        let why = match self.kind { Kind::Spool => "To see your SPOOL files", Kind::Files => "To browse the file system", Kind::Source => "To edit source members" };
         if self.gate.form(ui, &self.system, self.busy, self.error.as_deref(), why) { self.sign_on(); }
+    }
+    /// Open a member straight away.
+    #[cfg(test)]
+    pub fn edit(&mut self, path: &str) {
+        let t = match self.kind { Kind::Source => { let v: Vec<&str> = path.split('/').collect(); Target::Member(members::Member { library: v[0].into(), file: v[1].into(), member: v[2].into(), kind: String::new() }) } _ => Target::File(path.into(), None) };
+        self.send(Ask::Edit(t));
     }
     fn messages(&mut self, ui: &mut Ui) {
         if let Some(e) = &self.error { ui.add(Label::new(RichText::new(e).color(palette(ui.ctx()).bad)).wrap()); }
@@ -465,14 +509,16 @@ impl HostTab {
         let p = palette(ui.ctx());
         if self.busy { theme::status_busy(ui); }
         if !self.connected { theme::status(ui, if self.busy { "Signing on" } else { "Not signed on" }, p.dim); return; }
-        match self.kind {
+        if let Some(e) = &self.editor { let (l, c) = e.place(); theme::status(ui, &format!("Line {l}, column {c}"), p.text); }
+        else { match self.kind {
+            Kind::Source => { theme::status(ui, &if self.busy && self.items.is_empty() { "Loading".into() } else { self.source_summary() }, p.text); }
             Kind::Spool => {
                 self.retally();
                 theme::status(ui, &summary(self.tally.shown, self.spool.len(), self.tally.pages, self.loading, self.partial), p.text);
                 for (label, n) in &self.tally.by_status { theme::status(ui, &format!("{label} {}", commas(*n as u64)), p.dim); }
             }
             Kind::Files => { theme::status(ui, &folder_summary(&self.entries, self.busy), p.text); }
-        }
+        } }
         if let Some(n) = &self.note { theme::status(ui, n, p.good).on_hover_text(n); }
     }
     /// Connection facts, laid out from the right edge.
@@ -499,9 +545,9 @@ impl HostTab {
                         self.refresh();
                     }
                 }
-                if self.loading { if ui.button("Stop").on_hover_text("Keep the files loaded so far").clicked() { self.stop_loading(); } }
-                else if ui.add_enabled(!self.busy, Button::new("Refresh")).clicked() { self.refresh(); }
-                if ui.add_enabled(!self.busy, Button::new("Messages")).on_hover_text("Answer messages from printers and the system operator's queue").clicked() {
+                if self.loading { if icons::hinted(ui, true, Icon::Stop, "Stop", "Keep the files loaded so far").clicked() { self.stop_loading(); } }
+                else if icons::button(ui, !self.busy, Icon::Refresh, "Refresh").clicked() { self.refresh(); }
+                if icons::hinted(ui, !self.busy, Icon::Messages, "Messages", "Answer messages from printers and the system operator's queue").clicked() {
                     let mut q: Vec<String> = self.spool.iter().filter(|s| s.status == "*MESSAGE").map(|s| s.queue.clone()).collect();
                     q.sort();
                     q.dedup();
@@ -649,28 +695,28 @@ impl HostTab {
         ui.horizontal(|ui| {
             ui.heading(&f.name);
             theme::dim(ui, format!("{}/{}/{}  #{}", f.job_number, f.user, f.job, f.number));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| if ui.button("Close").clicked() { self.chosen = None; });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| if icons::button(ui, true, Icon::Close, "Close").clicked() { self.chosen = None; });
         });
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 let ready = !self.pages.is_empty();
                 if ui.add_enabled(ready, Button::new("Save as PDF")).clicked() { self.save(&f, "pdf", &pdf::render(&title(&f), &self.pages, pdf::Paper::default())); }
                 if ui.add_enabled(ready, Button::new("Save as text")).clicked() { self.save(&f, "txt", self.pages.join("\n\u{c}\n").as_bytes()); }
-                if ui.add_enabled(ready && !self.printing, Button::new("Print")).clicked() { self.open_print(ui.ctx()); }
-                if f.status == "*HELD" { if ui.button("Release").clicked() { self.send(Ask::Act(f.clone(), Action::Release)); } }
-                else if ui.button("Hold").clicked() { self.send(Ask::Act(f.clone(), Action::Hold)); }
-                if ui.button("Change").on_hover_text("Output queue, copies, form type and order").clicked() {
+                if icons::button(ui, ready && !self.printing, Icon::Print, "Print").clicked() { self.open_print(ui.ctx()); }
+                if f.status == "*HELD" { if icons::button(ui, true, Icon::Release, "Release").clicked() { self.send(Ask::Act(f.clone(), Action::Release)); } }
+                else if icons::button(ui, true, Icon::Hold, "Hold").clicked() { self.send(Ask::Act(f.clone(), Action::Hold)); }
+                if icons::hinted(ui, true, Icon::Change, "Change", "Output queue, copies, form type and order").clicked() {
                     self.change = Some(ChangeDialog { queue: String::new(), form: String::new(), copies: String::new(), next: false, focused: false, wrong: None, file: f.clone() });
                 }
-                if ui.button("Delete").clicked() { self.confirm = true; }
+                if icons::button(ui, true, Icon::Delete, "Delete").clicked() { self.confirm = true; }
                 if f.status == "*MESSAGE" && primary(ui, "Answer message").clicked() { self.open_inbox(vec![f.queue.clone()], vec![f.queue.clone(), f.name.clone()]); }
             });
         });
         if self.pages.len() > 1 {
             ui.horizontal(|ui| {
-                if ui.add_enabled(self.page > 0, Button::new("Previous")).clicked() { self.page -= 1; }
+                if icons::button(ui, self.page > 0, Icon::Previous, "Previous").clicked() { self.page -= 1; }
                 theme::dim(ui, format!("Page {} of {}", self.page + 1, self.pages.len()));
-                if ui.add_enabled(self.page + 1 < self.pages.len(), Button::new("Next")).clicked() { self.page += 1; }
+                if icons::button(ui, self.page + 1 < self.pages.len(), Icon::Next, "Next").clicked() { self.page += 1; }
             });
         }
         if self.cut { ui.colored_label(palette(ui.ctx()).bad, "This file is too big to load whole. Only its first pages are shown, and saving or printing covers only those."); }
@@ -754,22 +800,29 @@ impl HostTab {
         } } else if !close && !m.should_close() { self.print = Some(d); }
     }
 
+    #[cfg(test)]
+    pub fn renaming_to(&mut self) -> Option<&mut String> { match &mut self.task { Some(Task::Rename { name, .. }) => Some(name), _ => None } }
+    #[cfg(test)]
+    pub fn save_source(&mut self, name: &str, to: PathBuf) { if let Some((l, f)) = self.dir.split_once('/') { let m = members::Member { library: l.into(), file: f.into(), member: name.into(), kind: String::new() }; self.send(Ask::SaveSource(m, to)); } }
+    #[cfg(test)]
+    pub fn lists(&self, name: &str) -> bool { self.items.iter().any(|i| i.name == name) }
     fn files_view(&mut self, ui: &mut Ui) {
         let p = palette(ui.ctx());
         if self.file.is_some() { Panel::right(ui.scope_id().with("file")).default_size(ui.available_width() * 0.46).frame(Frame::new().fill(p.side).inner_margin(16)).show(ui, |ui| self.file_preview(ui)); }
         let mut go = None;
         CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(16)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(!self.busy && self.dir != "/", Button::new("Up")).clicked() { go = Some(parent(&self.dir)); }
+                if icons::button(ui, !self.busy && self.dir != "/", Icon::Up, "Up").clicked() { go = Some(parent(&self.dir)); }
                 let r = ui.add(TextEdit::singleline(&mut self.path_edit).hint_text("/path").desired_width(300.0).margin(vec2(10.0, 7.0)));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { go = Some(if self.path_edit.starts_with('/') { self.path_edit.trim().into() } else { format!("/{}", self.path_edit.trim()) }); }
-                if ui.add_enabled(!self.busy, Button::new("Refresh")).clicked() { go = Some(self.dir.clone()); }
+                if icons::button(ui, !self.busy, Icon::Refresh, "Refresh").clicked() { go = Some(self.dir.clone()); }
                 ui.add_space(8.0);
-                if self.sending { if ui.button("Stop").on_hover_text("Stop uploading. Files already sent stay.").clicked() { self.stop.stop(); } }
-                else if ui.add_enabled(!self.busy && !self.picking, Button::new("Upload")).on_hover_text("Choose files to send to this folder, or drop them here").clicked() { self.pick(ui.ctx()); }
-                if ui.add_enabled(!self.busy, Button::new("New folder")).clicked() { self.task = Some(Task::NewFolder { name: String::new(), focused: false }); }
+                if self.sending { if icons::hinted(ui, true, Icon::Stop, "Stop uploading", "Files already sent stay.").clicked() { self.stop.stop(); } }
+                else if icons::hinted(ui, !self.busy && !self.picking, Icon::Upload, "Upload", "Choose files to send to this folder, or drop them here").clicked() { self.pick(ui.ctx()); }
+                if icons::button(ui, !self.busy, Icon::NewFolder, "New folder").clicked() { self.task = Some(Task::NewFolder { name: String::new(), focused: false }); }
+                if icons::button(ui, !self.busy, Icon::NewFile, "New file").clicked() { self.task = Some(Task::NewFile { name: String::new(), focused: false }); }
                 if self.dir != "/" {
-                    let r = ui.add_enabled(!self.busy, Button::new("This folder"));
+                    let r = icons::button(ui, !self.busy, Icon::Folder, "This folder");
                     Popup::menu(&r).show(|ui| {
                         ui.set_min_width(170.0);
                         if ui.button("Rename…").clicked() { self.task = Some(renaming(&self.dir)); }
@@ -800,6 +853,7 @@ impl HostTab {
                     let path = join(&self.dir, &e.name);
                     ui.add_enabled_ui(!self.busy, |ui| {
                         if e.directory && ui.button("Open").clicked() { go = Some(path.clone()); }
+                        if !e.directory && ui.button("Edit").clicked() { self.send(Ask::Edit(Target::File(path.clone(), listed(e)))); }
                         if !e.directory && ui.button("Download").clicked() { self.send(Ask::Download(path.clone(), listed(e), downloads(&e.name))); }
                         if ui.button("Rename…").clicked() { self.task = Some(renaming(&path)); }
                         if ui.button("Delete…").clicked() { self.task = Some(Task::Remove { path: path.clone(), folder: e.directory && !e.link, link: e.link }); }
@@ -854,18 +908,52 @@ impl HostTab {
         let (mut go, mut close) = (false, false);
         let m = Modal::new(Id::unique("file-task")).frame(theme::dialog(ctx)).show(ctx, |ui| {
             ui.set_width(400.0);
-            let mut named = |ui: &mut Ui, name: &mut String, focused: &mut bool, old: &str, verb: &str| {
+            let mut named = |ui: &mut Ui, name: &mut String, focused: &mut bool, old: &str, verb: &str, check: &dyn Fn(&str) -> Option<String>, more: &mut dyn FnMut(&mut Ui)| {
                 let r = theme::field(ui, "Name", name, "", false);
                 if !std::mem::replace(focused, true) { r.request_focus(); }
-                let why = bad_name(name.trim());
-                if let Some(w) = why { ui.colored_label(bad, w); }
+                more(ui);
+                let why = Some(name.trim()).filter(|n| !n.is_empty()).and_then(check);
+                if let Some(w) = &why { ui.colored_label(bad, w); }
                 let ready = why.is_none() && !name.trim().is_empty() && name.trim() != old;
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(4.0);
                 ui.horizontal(|ui| { go = (ui.add_enabled_ui(ready, |ui| primary(ui, verb)).inner.clicked() || enter) && ready; close = ui.button("Cancel").clicked(); });
             };
+            let file = |n: &str| bad_name(n).map(String::from);
+            let source = |n: &str, what: &str| members::bad_name(n, what).or_else(|| self.items.iter().any(|i| i.name.eq_ignore_ascii_case(n)).then(|| format!("{} is already here", n.to_uppercase())));
             match &mut t {
-                Task::NewFolder { name, focused } => { ui.heading("New folder"); theme::dim(ui, format!("In {}", self.dir)); named(ui, name, focused, "", "Create"); }
-                Task::Rename { from, name, focused } => { ui.heading(format!("Rename {}", leaf(from))); let old = leaf(from).to_string(); named(ui, name, focused, &old, "Rename"); }
+                Task::NewFolder { name, focused } => { ui.heading("New folder"); theme::dim(ui, format!("In {}", self.dir)); named(ui, name, focused, "", "Create", &file, &mut |_| {}); }
+                Task::NewFile { name, focused } => { ui.heading("New file"); theme::dim(ui, format!("In {}, as UTF-8 text", self.dir)); named(ui, name, focused, "", "Create", &file, &mut |_| {}); }
+                Task::NewSource { name, focused, width, about } => {
+                    ui.heading("New source file");
+                    theme::dim(ui, format!("In {}", self.dir));
+                    named(ui, name, focused, "", "Create", &|n| source(n, "source file name"), &mut |ui| { ui.horizontal(|ui| { let l = ui.label("Longest line"); ui.add(DragValue::new(width).range(80..=240).suffix(" characters")).labelled_by(l.id); }); theme::field(ui, "Text", about, "Optional, up to 50 characters", false); });
+                }
+                Task::NewMember { name, focused, kind, about } => {
+                    ui.heading("New member");
+                    theme::dim(ui, format!("In {}", self.dir));
+                    named(ui, name, focused, "", "Create", &|n| source(n, "member name"), &mut |ui| { theme::field(ui, "Type", kind, "Such as RPGLE or CLLE", false); theme::field(ui, "Text", about, "Optional, up to 50 characters", false); });
+                }
+                Task::Describe { name, focused, was, kind, about } => {
+                    ui.heading(format!("Change {name}"));
+                    theme::dim(ui, format!("In {}", self.dir));
+                    let r = theme::field(ui, "Text", about, "Up to 50 characters", false);
+                    if !std::mem::replace(focused, true) { r.request_focus(); }
+                    let mut enter = r.lost_focus();
+                    if self.dir.contains('/') { enter |= theme::field(ui, "Type", kind, "Such as RPGLE or CLLE", false).lost_focus(); }
+                    let long = about.trim().chars().count() > 50;
+                    let why = if long { Some("The text can have up to 50 characters".into()) } else if kind.trim().is_empty() || kind == was { None } else { members::bad_name(kind, "source type") };
+                    if let Some(w) = &why { ui.colored_label(bad, w); }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| { go = (ui.add_enabled_ui(why.is_none(), |ui| primary(ui, "Change")).inner.clicked() || enter && ui.input(|i| i.key_pressed(Key::Enter))) && why.is_none(); close = ui.button("Cancel").clicked(); });
+                }
+                Task::Rename { from, name, focused } => { ui.heading(format!("Rename {}", leaf(from))); let old = leaf(from).to_string(); let what = if self.dir.contains('/') { "member name" } else { "source file name" }; named(ui, name, focused, &old, "Rename", &|n| if self.kind != Kind::Source { file(n) } else if n == old { None } else { source(n, what) }, &mut |_| {}); }
+                Task::Remove { path, folder, .. } if self.kind == Kind::Source => {
+                    ui.heading(format!("Delete {}?", leaf(path)));
+                    theme::dim(ui, if *folder { "This removes the source file from the system, if it has no members. It can't be undone." } else { "This removes the member and its source from the system. It can't be undone." });
+                    ui.add(Label::new(RichText::new(path.as_str()).monospace()).wrap());
+                    ui.horizontal(|ui| { go = ui.add(Button::new(RichText::new(if *folder { "Delete source file" } else { "Delete member" }).color(bad))).clicked(); close = ui.button("Keep it").clicked(); });
+                }
                 Task::Remove { path, folder, link } => {
                     ui.heading(format!("Delete {}?", leaf(path)));
                     theme::dim(ui, if *link { "This removes the link, not what it points to. It can't be undone." } else if *folder { "This removes the folder from the system, if it's empty. It can't be undone." } else { "This removes the file from the system. It can't be undone." });
@@ -885,6 +973,12 @@ impl HostTab {
         if !go { if !close && !m.should_close() { self.task = Some(t); } return; }
         match t {
             Task::NewFolder { name, .. } => self.send(Ask::MakeFolder(join(&self.dir, name.trim()))),
+            Task::NewFile { name, .. } => self.send(Ask::MakeFile(join(&self.dir, name.trim()))),
+            Task::NewSource { name, width, about, .. } => self.send(Ask::MakeSource(self.dir.clone(), name.trim().to_uppercase(), width, about)),
+            Task::Describe { name, was, kind, about, .. } => self.send(Ask::Describe(self.dir.clone(), name, (kind != was).then_some(kind), about)),
+            Task::NewMember { name, kind, about, .. } => if let Some((l, f)) = self.dir.split_once('/') { let m = members::Member { library: l.into(), file: f.into(), member: name.trim().to_uppercase(), kind: kind.clone() }; self.send(Ask::MakeMember(m, kind, about)); },
+            Task::Rename { from, name, .. } if self.kind == Kind::Source => self.send(Ask::RenameSource(self.dir.clone(), leaf(&from).into(), name.trim().to_uppercase())),
+            Task::Remove { path, .. } if self.kind == Kind::Source => self.send(Ask::RemoveSource(self.dir.clone(), leaf(&path).into())),
             Task::Rename { from, name, .. } => { let to = join(&parent(&from), name.trim()); self.send(Ask::Rename(from, to)); }
             Task::Remove { path, folder, .. } => self.send(Ask::Remove(path, folder)),
             Task::Replace { files, there } => self.upload(files, &there),
@@ -895,12 +989,13 @@ impl HostTab {
         ui.horizontal(|ui| {
             ui.heading(&e.name);
             theme::dim(ui, size(e.size));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| if ui.button("Close").clicked() { self.file = None; });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| if icons::button(ui, true, Icon::Close, "Close").clicked() { self.file = None; });
         });
         ui.horizontal(|ui| {
-            if ui.add_enabled(!self.busy, Button::new("Download")).clicked() { self.send(Ask::Download(join(&self.dir, &e.name), listed(&e), downloads(&e.name))); }
-            if ui.add_enabled(!self.busy, Button::new("Rename")).clicked() { self.task = Some(renaming(&join(&self.dir, &e.name))); }
-            if ui.add_enabled(!self.busy, Button::new("Delete")).clicked() { self.task = Some(Task::Remove { path: join(&self.dir, &e.name), folder: false, link: e.link }); }
+            if icons::button(ui, !self.busy, Icon::Edit, "Edit").clicked() { self.send(Ask::Edit(Target::File(join(&self.dir, &e.name), listed(&e)))); }
+            if icons::button(ui, !self.busy, Icon::Download, "Download").clicked() { self.send(Ask::Download(join(&self.dir, &e.name), listed(&e), downloads(&e.name))); }
+            if icons::button(ui, !self.busy, Icon::Rename, "Rename").clicked() { self.task = Some(renaming(&join(&self.dir, &e.name))); }
+            if icons::button(ui, !self.busy, Icon::Delete, "Delete").clicked() { self.task = Some(Task::Remove { path: join(&self.dir, &e.name), folder: false, link: e.link }); }
             ui.checkbox(&mut self.as_ebcdic, "Read as EBCDIC");
         });
         if let Some((b, cut)) = &self.peek {
