@@ -75,7 +75,9 @@ impl SavedTab {
 pub struct Config { pub systems: Vec<System>, /// One of `theme::THEMES`.
     pub theme: String, /// What version 0.1.0 used, still written for it.
     pub light: bool, pub terminal: TerminalSettings, pub sets: Vec<SessionSet>, pub api: Api, /// Never look for a newer version.
-    pub skip_updates: bool, #[serde(skip)] pub temporary: bool }
+    pub skip_updates: bool, /// Open tabs, folders, files and members with two clicks, not one.
+    pub double_click: bool, /// Close 5250 sessions that are in use without asking.
+    pub close_unasked: bool, #[serde(skip)] pub temporary: bool }
 
 /// The REST API, for other programs on this computer.
 #[derive(Clone, Serialize, Deserialize)]

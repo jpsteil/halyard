@@ -8,14 +8,15 @@ A native client for IBM i: 5250 terminal, SPOOL files, IFS browser, source edito
 The user manual is `docs/manual.pdf`, which the Manual button at the top right opens. To change it, edit `docs/manual.md` and run `tools/build-manual.py`, which needs LibreOffice; `--pictures` takes its pictures again.
 
 ## What it does
-- **Terminal**: TN5250E over TCP or TLS, 24x80 and 27x132, code page 037, type-ahead, block copy and paste, clickable function keys. Keys, text size, the cursor's shape and every colour can be changed for each system, and macros recorded.
-- **SPOOL files**: list, search, group, preview \*SCS output, save as text or PDF, print, hold, release, delete. Change the output queue, copies, form type or order, and answer printer messages.
+- **Terminal**: TN5250E over TCP or TLS, 24x80 and 27x132, code page 037, type-ahead, block copy and paste, clickable function keys. Keys, text size, the cursor's shape and every colour can be changed for each system, and macros recorded. Closing a session that looks signed on asks first; Preferences turns that off.
+- **SPOOL files**: list, search, group, preview \*SCS output and find text in it, save as text or PDF, print, hold, release, delete. Change the output queue, copies, form type or order, and answer printer messages.
 - **Files**: browse the IFS, preview as UTF-8 or EBCDIC, download to `~/Downloads`, upload (or drop files on the window), make folders, rename and delete. Create text files, and edit those up to 2 MB in place. The editor colours common languages by file type, RPG, CL, DDS, COBOL and SQL among them, here and in Source.
-- **Source**: browse libraries, source files and members, create source files and members, and edit a member.
+- **Source**: browse libraries, source files and members, create source files and members, and edit a member. Library sets, kept in `library-sets.json`, list the libraries you name instead of the library list, which they never change.
+- **Recent**: in Source and Files, a button lists the last 20 members, source files, IFS files and folders opened on that system. They are kept in `recent.json` in the settings folder.
 - **SQL**: run the statement at the cursor, the selection or a whole script, with paging, total counts and cancel. Sort, resize, search and copy results, view one row as a record, and save as Excel, CSV, JSON or PDF. Fields, Statistics (times, indexes) and Log tabs, plus saved queries. Sorting, searching and saving cover the rows loaded; tick Show all to load up to 100,000.
 
   Browse schemas, tables and columns, fill in `:name` or `?` when a query runs, and edit cells of a simple one-table query.
-- **Everywhere**: nine themes, which Preferences can set for one system, a coloured dot on each tab that is connected, tabs you can drag into any order, and session sets that open a group of tabs together, from the sidebar or when Halyard starts. The window reopens where you left it, at the same size.
+- **Everywhere**: nine themes, which Preferences can set for one system, a coloured dot on each tab that is connected, tabs you can drag into any order and that take the name of the member or file open in them, an option to open tabs, files and members with a double click, and session sets that open a group of tabs together, from the sidebar or when Halyard starts. The window reopens where you left it, at the same size.
 - **New versions**: at the start, and daily while open, Halyard asks GitHub for the list of releases and offers a newer one with a button. It downloads the installer for this computer, checks it against the SHA-256 GitHub gives, and leaves installing to you. Preferences, Updates turns this off. `--demo` and `--headless` never ask.
 
 Uploads send files byte for byte. The system is told the text is UTF-8 (CCSID 1208) if it is, and Windows-1252 otherwise. Only empty folders can be deleted. SPOOL changes and message replies run CL commands (CHGSPLFA, SNDRPY) through the database server, so they need its port as well. Replies to messages leave the message on its queue. The list of messages covers QSYSOPR and queues named like the printers concerned.
@@ -134,7 +135,7 @@ The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's ve
 
 ## Releases
 
-GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.6`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.7`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
 
 Halyard's own update check finds a release once it's published, pre-releases included. It goes by the tag and the installers' names, so keep both in the form they have now. `cargo test --lib asks_github -- --ignored` tries the check for real.
 

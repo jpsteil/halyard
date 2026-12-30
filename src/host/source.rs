@@ -18,6 +18,14 @@ fn select(d: &mut Database, sql: &str, most: usize) -> Result<(Vec<Column>, Vec<
     match d.run(sql, Kind::Query, 0, most).map_err(plain)?.into_iter().next() { Some(Outcome::Rows(r)) => Ok((r.columns, r.rows, r.complete)), _ => Err(Error::Protocol("a query without rows".into())) }
 }
 
+/// Libraries by name, in that order. One that can't be found is listed too, and says so.
+pub fn libraries(d: &mut Database, names: &[String]) -> Result<Vec<Item>> {
+    if names.is_empty() { return Ok(vec![]); }
+    let names = names.iter().map(|n| valid(n, "library")).collect::<Result<Vec<_>>>()?;
+    let sql = format!("SELECT SYSTEM_SCHEMA_NAME, SCHEMA_TEXT FROM QSYS2.SYSSCHEMAS WHERE SYSTEM_SCHEMA_NAME IN ({})", names.iter().map(|n| quoted(n)).collect::<Vec<_>>().join(", "));
+    let there: std::collections::HashMap<String, String> = select(d, &sql, 40_000)?.1.iter().filter_map(|r| Some((r.first()?.show().trim().to_string(), r.get(1)?))).map(|(n, t)| (n, if matches!(t, Value::Null) { String::new() } else { t.show().trim().to_string() })).collect();
+    Ok(names.into_iter().map(|n| Item { text: there.get(&n).cloned().unwrap_or_else(|| "Not found, or you aren't authorized to it".into()), name: n, ..Default::default() }).collect())
+}
 /// What's in a place: the library list, a `LIBRARY`'s source files, or the
 /// members of a `LIBRARY/FILE`. Also returns the place as the system spells it.
 pub fn list(d: &mut Database, place: &str) -> Result<(String, Vec<Item>)> {

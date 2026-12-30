@@ -54,6 +54,49 @@ impl Log {
     }
 }
 
+/// Something in the recent list: its path, with a member after its source file, and its source type if it has one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spot { pub place: String, #[serde(skip_serializing_if = "String::is_empty")] pub kind: String }
+/// What was opened lately on one system, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Places { pub members: Vec<Spot>, pub sources: Vec<Spot>, pub files: Vec<Spot>, pub folders: Vec<Spot> }
+impl Places {
+    pub fn add(list: &mut Vec<Spot>, place: &str, kind: &str) {
+        list.retain(|s| s.place != place);
+        list.insert(0, Spot { place: place.into(), kind: kind.into() });
+        list.truncate(20);
+    }
+}
+/// Libraries kept together under a name, for one system, and the set used last.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sets { pub sets: BTreeMap<String, Vec<String>>, pub chosen: Option<String> }
+/// Something remembered for each system in a file. Without one it lasts as long as the tab.
+#[derive(Clone, Default)]
+pub struct Kept<T> { file: Option<PathBuf>, system: String, pub now: T }
+pub type Recent = Kept<Places>;
+impl<T: Clone + Default + Serialize + serde::de::DeserializeOwned> Kept<T> {
+    pub fn open(file: Option<PathBuf>, system: &str) -> Result<Kept<T>, String> { let mut r = Kept { file, system: system.to_lowercase(), now: T::default() }; r.reload()?; Ok(r) }
+    pub fn reload(&mut self) -> Result<(), String> {
+        if let Some(f) = &self.file { self.now = read::<BTreeMap<String, T>>(f)?.remove(&self.system).unwrap_or_default(); }
+        Ok(())
+    }
+    pub fn change(&mut self, f: impl FnOnce(&mut T)) -> Result<(), String> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = &self.file else { f(&mut self.now); return Ok(()) };
+        let mut all: BTreeMap<String, T> = read(p)?;
+        let v = all.entry(self.system.clone()).or_default();
+        f(v);
+        let now = v.clone();
+        write(p, &all)?;
+        self.now = now;
+        Ok(())
+    }
+}
+
 /// Named queries, shared by every system.
 #[derive(Clone, Default)]
 pub struct Saved { file: Option<PathBuf>, pub queries: BTreeMap<String, String> }
@@ -68,6 +111,34 @@ impl Saved {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_places_are_shared_and_per_system() {
+        let d = std::env::temp_dir().join(format!("halyard-recent-{}", std::process::id()));
+        let f = Some(d.join("recent.json"));
+        let (mut a, mut b, mut c) = (Recent::open(f.clone(), "HostA").unwrap(), Recent::open(f.clone(), "hosta").unwrap(), Recent::open(f.clone(), "other").unwrap());
+        for i in 0..25 { a.change(|p| Places::add(&mut p.files, &format!("/f{i}"), "")).unwrap(); }
+        b.change(|p| { Places::add(&mut p.files, "/f10", ""); Places::add(&mut p.members, "L/F/M", "RPGLE"); }).unwrap();
+        a.reload().unwrap();
+        // Newest first, once each, and no more than 20.
+        let files: Vec<_> = a.now.files.iter().map(|s| s.place.as_str()).collect();
+        assert_eq!((files.len(), &files[..3], files[19]), (20, &["/f10", "/f24", "/f23"][..], "/f5"));
+        assert_eq!(a.now.members, [Spot { place: "L/F/M".into(), kind: "RPGLE".into() }]);
+        c.reload().unwrap();
+        assert_eq!(c.now, Places::default());
+        std::fs::write(d.join("recent.json"), "{oops").unwrap();
+        assert!(c.change(|p| p.files.clear()).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn library_sets_are_kept_per_system() {
+        let d = std::env::temp_dir().join(format!("halyard-sets-{}", std::process::id()));
+        let f = Some(d.join("library-sets.json"));
+        let open = |s: &str| Kept::<Sets>::open(f.clone(), s).unwrap();
+        open("HostA").change(|s| { s.sets.insert("Payroll".into(), vec!["PAYLIB".into()]); s.chosen = Some("Payroll".into()); }).unwrap();
+        assert_eq!((open("hosta").now.sets["Payroll"].as_slice(), open("hosta").now.chosen.as_deref()), (&["PAYLIB".to_string()][..], Some("Payroll")));
+        assert_eq!(open("other").now, Sets::default());
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[test]
     fn log_is_shared_trimmed_and_per_system() {
         let d = std::env::temp_dir().join(format!("halyard-log-{}", std::process::id()));

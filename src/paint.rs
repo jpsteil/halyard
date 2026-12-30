@@ -71,7 +71,7 @@ fn sample(t: &Picture, u: f32, v: f32) -> [f32; 4] {
 }
 
 /// An interface that isn't on any display.
-pub struct Offscreen { pub ctx: Context, canvas: Canvas, size: Vec2, scale: f32, begun: std::time::Instant, last: Option<(Vec<epaint::ClippedShape>, f32)> }
+pub struct Offscreen { pub ctx: Context, canvas: Canvas, pub(crate) size: Vec2, scale: f32, begun: std::time::Instant, last: Option<(Vec<epaint::ClippedShape>, f32)> }
 impl Offscreen {
     pub fn new(size: Vec2, scale: f32) -> Offscreen {
         let ctx = Context::default();

@@ -224,6 +224,13 @@ fn look(ui: &mut Ui, cfg: &mut Config, system: &mut Option<usize>, out: &mut Out
         if system.is_some() { theme::dim(ui, "Shown while one of this system's tabs is open."); }
         match (set, *system) { (Some(t), Some(i)) => { cfg.systems[i].theme = t.into(); out.save = true; } (Some(t), None) => out.theme = Some(t), _ => {} }
         ui.add_space(8.0);
+        if system.is_none() {
+            ui.label(RichText::new("Opening and closing").family(medium()));
+            if ui.checkbox(&mut cfg.double_click, "Double-click to open").on_hover_text("For tabs and session sets in the sidebar, SPOOL files, folders, files, libraries, source files and members. One click then only marks a row.").changed() { out.save = true; }
+            let mut ask = !cfg.close_unasked;
+            if ui.checkbox(&mut ask, "Ask before closing a 5250 session that's signed on").on_hover_text("One showing a sign-on screen closes at once").changed() { cfg.close_unasked = !ask; out.save = true; }
+            ui.add_space(8.0);
+        }
         theme::dim(ui, "Terminal colours, cursor and text size are in each system's Settings, in the sidebar.");
     });
 }
@@ -242,25 +249,26 @@ fn colors<'a>(ui: &mut Ui, list: impl Iterator<Item = (&'a str, &'a mut u32)>) -
     changed
 }
 /// How one system's terminals look, in its settings.
-pub fn own_look(ui: &mut Ui, s: &mut System, usual: &Look) {
+/// `theme` is the one its tabs show, which may not be the one on screen now.
+pub fn own_look(ui: &mut Ui, s: &mut System, usual: &Look, theme: &str) {
+    let p = theme::worn(ui.ctx(), theme);
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         ui.label(RichText::new("Tab dot").family(medium()));
         ui.horizontal(|ui| {
-            let g = palette(ui.ctx()).good;
+            let g = p.good;
             let mut c = s.dot.unwrap_or((g.r() as u32) << 16 | (g.g() as u32) << 8 | g.b() as u32);
             if colors(ui, std::iter::once(("Connected", &mut c))) { s.dot = Some(c); }
             if s.dot.is_some() && ui.button("Use the usual green").clicked() { s.dot = None; }
         });
         theme::dim(ui, "On all of its tabs. The dot is grey while a tab isn't connected or signed on.");
         ui.add_space(8.0);
-        // Begin with what's showing now.
-        terminal_look(ui, s.look.get_or_insert_with(|| usual.clone()));
+        // Begin with what's showing now. Colours of its own that aren't showing are no part of that.
+        terminal_look(ui, &p, s.look.get_or_insert_with(|| if usual.colors == "Custom" { usual.clone() } else { Look { custom: None, surface: None, ..usual.clone() } }));
     });
 }
-fn terminal_look(ui: &mut Ui, t: &mut Look) {
-    let p = palette(ui.ctx());
+fn terminal_look(ui: &mut Ui, p: &theme::Palette, t: &mut Look) {
     ui.label(RichText::new("Colours").family(medium()));
-    let before = theme::tube(&p, t);
+    let before = theme::tube(p, t);
     ui.horizontal_wrapped(|ui| for s in SCREENS {
         let on = t.colors == s || (t.colors.is_empty() && s == SCREENS[0]);
         if ui.selectable_label(on, s).clicked() && !on {
@@ -274,6 +282,7 @@ fn terminal_look(ui: &mut Ui, t: &mut Look) {
         colors(ui, names.zip(t.custom.get_or_insert(before.numbers()).iter_mut()));
         let mut own = t.surface.unwrap_or(before.surface());
         if colors(ui, ["Input fields", "Field lines", "Cursor"].into_iter().zip(own.iter_mut())) { t.surface = Some(own); }
+        if ui.button("Start again from the theme").on_hover_text("Replaces these colours with the theme's").clicked() { let v = theme::tube(p, &Look::default()); (t.custom, t.surface) = (Some(v.numbers()), Some(v.surface())); }
     }
     ui.add_space(8.0);
     ui.label(RichText::new("Cursor").family(medium()));
@@ -289,7 +298,7 @@ fn terminal_look(ui: &mut Ui, t: &mut Look) {
     });
     ui.add_space(8.0);
     // A sample, drawn as the terminal would.
-    let tube = theme::tube(&p, t);
+    let tube = theme::tube(p, t);
     let size = if t.size > 0.0 { t.size.min(20.0) } else { 14.0 };
     Frame::new().fill(tube.bg).stroke(Stroke::new(1.0, p.line)).corner_radius(6).inner_margin(12).show(ui, |ui| {
         ui.set_width(ui.available_width());

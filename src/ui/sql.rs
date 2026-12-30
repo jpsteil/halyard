@@ -325,7 +325,7 @@ fn line(s: &str, max: usize) -> String {
 }
 
 /// Case-insensitive matches as byte ranges.
-fn matches(s: &str, q: &str) -> Vec<Range<usize>> {
+pub(super) fn matches(s: &str, q: &str) -> Vec<Range<usize>> {
     if q.is_empty() { return vec![]; }
     let want: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
     let hay: Vec<(usize, usize, char)> = s.char_indices().flat_map(|(i, c)| c.to_lowercase().map(move |l| (i, i + c.len_utf8(), l))).collect();

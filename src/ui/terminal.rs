@@ -129,6 +129,14 @@ impl Terminal {
     }
     pub fn focus(&mut self) { self.want_focus = true; }
     pub fn live(&self) -> bool { matches!(self.session.lock().status, Status::Connected) }
+    /// Whether someone seems to be signed on. The system doesn't say, but a
+    /// sign-on screen asks for a password and others hardly ever do.
+    pub fn in_use(&self) -> bool {
+        if !self.live() { return false; }
+        let g = self.session.lock();
+        let s = &g.display.screen;
+        !macros::hidden_anywhere(s) && (0..s.rows).any(|r| !s.row_text(r).trim().is_empty())
+    }
     /// What the screen says. Hidden input is left out.
     pub fn text(&self) -> String { let g = self.session.lock(); let s = &g.display.screen; (0..s.rows).map(|r| s.row_text(r).trim_end().to_string()).collect::<Vec<_>>().join("\n") }
     fn note(&mut self, s: &str) { self.notice = Some((s.into(), Instant::now())); }

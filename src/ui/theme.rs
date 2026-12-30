@@ -34,6 +34,8 @@ pub fn named(theme: &str) -> Palette {
     Palette { dark: true, bg, side, raised: mix(side, line, 0.35), line, text, dim, accent, on_accent: mix(bg, Color32::BLACK, 0.55),
         good: c(0x93DBA8), bad: c(0xF9A49C), screen: mix(bg, Color32::BLACK, 0.32), input: mix(bg, Color32::BLACK, 0.16) }
 }
+/// The same, but "System" is whichever the desktop asks for.
+pub fn worn(ctx: &Context, theme: &str) -> Palette { if theme == "System" && ctx.system_theme().unwrap_or(ctx.options(|o| o.fallback_theme)) == Theme::Light { LIGHT } else { named(theme) } }
 fn dark_now() -> Id { Id::unique("dark-palette") }
 pub fn palette(ctx: &Context) -> Palette { if ctx.theme() == Theme::Light { LIGHT } else { ctx.data(|d| d.get_temp(dark_now())).unwrap_or(DARK) } }
 /// Switch every window to a theme.
@@ -197,6 +199,12 @@ pub fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: b
 pub struct Col<'a> { pub text: &'a str, pub width: f32, pub color: Option<Color32>, pub right: bool }
 pub fn col(text: &str, width: f32) -> Col<'_> { Col { text, width, color: None, right: false } }
 
+fn twice() -> Id { Id::unique("open-with-two-clicks") }
+/// Whether opening things takes a double click.
+pub fn double(ctx: &Context) -> bool { ctx.data(|d| d.get_temp(twice())).unwrap_or(false) }
+pub fn set_double(ctx: &Context, on: bool) { ctx.data_mut(|d| d.insert_temp(twice(), on)); }
+/// Whether this was asked to open. The keyboard has no double click, so Enter always does it.
+pub fn opens(r: &Response) -> bool { if double(&r.ctx) { r.double_clicked() || r.clicked() && !r.clicked_by(PointerButton::Primary) } else { r.clicked() } }
 pub const ROW: f32 = 32.0;
 /// One table row. Widths are fractions of the available width.
 pub fn row(ui: &mut Ui, cols: &[Col], selected: bool, header: bool) -> Response {

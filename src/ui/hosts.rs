@@ -1,5 +1,8 @@
 //! Spooled file, IFS and source member tabs. Network work runs on one worker thread per tab.
 mod editor;
+mod find;
+mod recent;
+mod sets;
 mod source;
 use editor::{Doc, Editor, Target};
 use super::icons::{self, Icon};
@@ -21,7 +24,8 @@ use std::sync::{Arc, Mutex};
 pub enum Kind { Spool, Files, Source }
 
 enum Ask { Connect(Login, Arc<Grant>), Spool(u64, String), Pages(Spooled), Act(Spooled, Action), Change(Spooled, Change), Messages(Vec<String>), Answer(Message, String, Vec<String>), Dir(String), Peek(String, Option<u64>), Download(String, Option<u64>, PathBuf), Upload(Vec<Sending>), MakeFolder(String), /// Make something empty and open it.
-    MakeFile(String), MakeSource(String, String, u16, String), MakeMember(members::Member, String, String), Rename(String, String), Remove(String, bool), Sources(String), /// These work on a name in a library or source file.
+    MakeFile(String), MakeSource(String, String, u16, String), MakeMember(members::Member, String, String), Rename(String, String), Remove(String, bool), Sources(String), /// List these libraries.
+    Set(Vec<String>), /// These work on a name in a library or source file.
     RenameSource(String, String, String), RemoveSource(String, String), /// A place, a name in it, its type if that changes, and its text.
     Describe(String, String, Option<String>, String), SaveSource(members::Member, PathBuf), Edit(Target), /// Save this text, even over a newer version if true.
     Store(Box<Doc>, String, bool) }
@@ -53,6 +57,13 @@ pub struct HostTab {
     items: Vec<Item>, filter: String,
     /// Shown instead of the list while something is open in it.
     pub editor: Option<Editor>,
+    recent: crate::history::Recent, /// A folder just added to it, dropped again if it only led to the next one.
+    passing: Option<String>, /// A file to show once its folder is listed.
+    wanted: Option<String>, /// The row clicked once, when opening takes two.
+    marked: Option<String>,
+    find: find::Find,
+    sets: crate::history::Kept<crate::history::Sets>, /// The one being worked with, if not the library list.
+    set: Option<String>, set_dialog: Option<sets::SetDialog>,
 }
 
 struct ChangeDialog { file: Spooled, queue: String, form: String, copies: String, next: bool, focused: bool, wrong: Option<String> }
@@ -72,6 +83,8 @@ fn encoding(start: &[u8]) -> u16 {
 }
 
 struct PrintDialog { printers: Option<Result<printing::Printers, String>>, printer: Option<String>, copies: u32, filter: String, focused: bool }
+/// Whether a click marked a row without opening it.
+fn marks(r: &Response) -> bool { theme::double(&r.ctx) && (r.clicked() || r.secondary_clicked()) }
 fn last_printer() -> Id { Id::unique("last-printer") }
 fn title(f: &Spooled) -> String { format!("{} {}/{}/{} #{}", f.name, f.job_number, f.user, f.job, f.number) }
 
@@ -189,6 +202,7 @@ impl Worker {
                 Got::Messages(left, Some(format!("Answered {} with {}", if m.id.is_empty() { "the message" } else { &m.id }, text.trim())))
             }
             Ask::Sources(p) => { let (p, v) = self.with_db(|d| members::list(d, &p).map_err(Failure::Link))?; Got::Sources(p, v) }
+            Ask::Set(v) => Got::Sources(String::new(), self.with_db(|d| members::libraries(d, &v).map_err(Failure::Link))?),
             Ask::Edit(t) => self.fetch(t)?,
             Ask::Store(d, text, force) => self.store(*d, &text, force)?,
             Ask::Dir(d) => { let v = self.files()?.list(&d)?; Got::Dir(d, v) }
@@ -296,7 +310,7 @@ fn day(t: i64) -> String {
 }
 
 impl HostTab {
-    pub fn open(system: System, kind: Kind, private: bool, ctx: &Context) -> HostTab {
+    pub fn open(system: System, kind: Kind, keep: bool, private: bool, ctx: &Context) -> HostTab {
         let (ask, rx) = channel::<Ask>();
         let (tx, got) = channel();
         let local = tx.clone();
@@ -322,12 +336,21 @@ impl HostTab {
                 ctx.request_repaint();
             }
         });
+        let mut error = None;
+        let file = |n: &str| if keep && kind != Kind::Spool { crate::config::folder().map(|d| d.join(n)) } else { None };
+        let recent = crate::history::Recent::open(file("recent.json"), &system.host).unwrap_or_else(|e| { error = Some(format!("The recent list can't be read. {e}")); Default::default() });
+        let sets = if kind == Kind::Source { crate::history::Kept::<crate::history::Sets>::open(file("library-sets.json"), &system.host).unwrap_or_else(|e| { error = Some(format!("The library sets can't be read. {e}")); Default::default() }) } else { Default::default() };
+        let set = sets.now.chosen.clone().filter(|s| sets.now.sets.contains_key(s));
         let start = if kind == Kind::Files { "/home" } else { "" };
-        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error: None, note: None, untrusted: None, weaker: None, search: Search::default(),
+        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error, recent, passing: None, wanted: None, marked: None, find: Default::default(), sets, set, set_dialog: None, note: None, untrusted: None, weaker: None, search: Search::default(),
             stop, listing: 0, version: String::new(), loading: false, partial: false, sort: match kind { Kind::Spool => (CREATED, true), _ => (0, false) }, tally: Tally::default(), stale: true,
             owner: "*CURRENT".into(), spool: vec![], chosen: None, pages: vec![], page: 0, cut: false, confirm: false,
             dir: start.into(), path_edit: start.into(), items: vec![], filter: String::new(), editor: None, entries: vec![], file: None, peek: None, as_ebcdic: false, task: None, picking: false, sending: false, change: None, inbox: None }
     }
+    #[cfg(test)]
+    pub fn marked(&self) -> Option<&str> { self.marked.as_deref() }
+    #[cfg(test)]
+    pub fn reading(&self) -> bool { self.chosen.is_some() && !self.pages.is_empty() }
     #[cfg(test)]
     pub fn place(&self) -> &str { &self.dir }
     #[cfg(test)]
@@ -362,7 +385,7 @@ impl HostTab {
         (self.loading, self.partial, self.stale) = (true, false, true);
         Ask::Spool(self.listing, self.owner.trim().into())
     }
-    fn refresh(&mut self) { let a = match self.kind { Kind::Spool => self.load_spool(), Kind::Files => Ask::Dir(self.dir.clone()), Kind::Source => Ask::Sources(self.dir.clone()) }; self.send(a); }
+    fn refresh(&mut self) { let a = match self.kind { Kind::Spool => self.load_spool(), Kind::Files => Ask::Dir(self.dir.clone()), Kind::Source => self.sources(self.dir.clone()) }; self.send(a); }
 
     pub fn poll(&mut self) {
         while let Ok(g) = self.got.try_recv() {
@@ -413,7 +436,7 @@ impl HostTab {
                     if let Some((_, to)) = moved.filter(|m| m.0 == self.dir) { self.dir = to; }
                     // List the folder again, keeping what this has to say.
                     self.busy = true;
-                    let _ = self.ask.send(if self.kind == Kind::Source { Ask::Sources(self.dir.clone()) } else { Ask::Dir(self.dir.clone()) });
+                    let _ = self.ask.send(if self.kind == Kind::Source { self.sources(self.dir.clone()) } else { Ask::Dir(self.dir.clone()) });
                     self.note = Some(said).filter(|s| !s.is_empty());
                     self.error = failed;
                 }
@@ -437,26 +460,32 @@ impl HostTab {
                     }
                     self.note = said;
                 }
-                Got::Sources(d, v) => { self.path_edit = d.clone(); self.dir = d; self.items = v; self.sort_items(); }
-                Got::Opened(d, text) => self.editor = Some(Editor::new(*d, text)),
+                Got::Sources(d, v) => { self.arrived(&d); self.marked = None; self.path_edit = d.clone(); self.dir = d; self.items = v; self.sort_items(); }
+                Got::Opened(d, text) => { self.opened(&d); self.editor = Some(Editor::new(*d, text)); }
                 Got::Stored(d) => if let Some(e) = &mut self.editor { e.stored(*d); self.note = Some(format!("Saved {}", e.title())); },
                 Got::Conflict => if let Some(e) = &mut self.editor { e.conflict(); },
                 Got::Batch(..) | Got::Printers(_) | Got::Printed(_) | Got::Picked(_) | Got::Progress(_) => {}
-                Got::Pages(p, cut) => { self.pages = p; self.cut = cut; self.page = 0; }
+                Got::Pages(p, cut) => { self.pages = p; self.cut = cut; self.page = 0; self.look(); }
                 Got::Dir(d, mut v) => {
+                    self.arrived(&d);
+                    self.marked = None;
                     sort_entries(&mut v, self.sort);
-                    self.path_edit = d.clone(); self.dir = d; self.entries = v; self.file = None; self.peek = None; }
+                    self.path_edit = d.clone(); self.dir = d; self.entries = v; self.file = None; self.peek = None;
+                    self.find_wanted();
+                }
                 Got::Peek(b, cut) => {
                     // Mostly-EBCDIC bytes are invalid UTF-8, so guess and let the user flip it.
                     self.as_ebcdic = std::str::from_utf8(&b).is_err_and(|e| e.error_len().is_some()) && b.iter().filter(|b| **b == 0x40).count() * 20 > b.len();
                     self.peek = Some((b, cut));
+                    if let Some(f) = &self.file { let p = join(&self.dir, &f.name); self.saw_file(p); }
                 }
                 Got::Note(n) => self.note = Some(n),
                 Got::Untrusted(f, r) => self.untrusted = Some((f, r)),
                 Got::Weaker(was, now) => self.weaker = Some((was, now)),
-                Got::SignOnFailed(e) => { self.connected = false; self.sending = false; self.partial |= std::mem::take(&mut self.loading); if let Some(d) = &mut self.editor { d.failed(e.clone()); } self.error = Some(e); }
+                Got::SignOnFailed(e) => { self.connected = false; self.wanted = None; self.sending = false; self.partial |= std::mem::take(&mut self.loading); if let Some(d) = &mut self.editor { d.failed(e.clone()); } self.error = Some(e); }
                 Got::Failed(e) => {
                     self.sending = false;
+                    self.wanted = None;
                     if std::mem::take(&mut self.loading) { self.partial = true; }
                     if let Some(d) = &mut self.editor { d.failed(e); continue; }
                     // An open dialog covers the usual place for errors.
@@ -597,9 +626,11 @@ impl HostTab {
                     }
                 };
                 let tint = match s.status.as_str() { "*READY" | "*PRINTING" | "*WRITING" => p.good, "*HELD" => p.accent, "*MESSAGE" => p.bad, _ => p.dim };
-                let sel = self.chosen.as_ref().is_some_and(|c| c.same(s));
+                let id = title(s);
+                let sel = match &self.marked { Some(m) => *m == id, None => self.chosen.as_ref().is_some_and(|c| c.same(s)) };
                 let r = draw(ui, cells([&s.name, &format!("{}/{}", s.user, s.job), &status_label(&s.status), &s.pages.to_string(), &format!("{}/{}", s.library, s.queue), &format!("{} {}", s.date, s.time.get(..5).unwrap_or(""))], Some(tint)), sel, false);
-                if r.clicked() { open = Some(s.clone()); }
+                if marks(&r) { self.marked = Some(id); }
+                if theme::opens(&r) { open = Some(s.clone()); }
             });
             self.tally.rows = rows;
             if let Some(l) = fold { self.search.fold(&l); self.stale = true; ui.ctx().request_repaint(); }
@@ -719,9 +750,10 @@ impl HostTab {
                 if icons::button(ui, self.page + 1 < self.pages.len(), Icon::Next, "Next").clicked() { self.page += 1; }
             });
         }
-        if self.cut { ui.colored_label(palette(ui.ctx()).bad, "This file is too big to load whole. Only its first pages are shown, and saving or printing covers only those."); }
+        if self.cut { ui.colored_label(palette(ui.ctx()).bad, "This file is too big to load whole. Only its first pages are shown, and finding, saving or printing covers only those."); }
+        if !self.pages.is_empty() { self.find_bar(ui); }
         self.print_dialog(ui.ctx(), &f);
-        if let Some(t) = self.pages.get(self.page) { code(ui, t); }
+        self.spool_page(ui);
         if self.confirm {
             let m = Modal::new(Id::unique("delete-spool")).frame(theme::dialog(ui.ctx())).show(ui.ctx(), |ui| {
                 ui.set_width(380.0);
@@ -816,6 +848,7 @@ impl HostTab {
                 let r = ui.add(TextEdit::singleline(&mut self.path_edit).hint_text("/path").desired_width(300.0).margin(vec2(10.0, 7.0)));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { go = Some(if self.path_edit.starts_with('/') { self.path_edit.trim().into() } else { format!("/{}", self.path_edit.trim()) }); }
                 if icons::button(ui, !self.busy, Icon::Refresh, "Refresh").clicked() { go = Some(self.dir.clone()); }
+                self.recent_button(ui);
                 ui.add_space(8.0);
                 if self.sending { if icons::hinted(ui, true, Icon::Stop, "Stop uploading", "Files already sent stay.").clicked() { self.stop.stop(); } }
                 else if icons::hinted(ui, !self.busy && !self.picking, Icon::Upload, "Upload", "Choose files to send to this folder, or drop them here").clicked() { self.pick(ui.ctx()); }
@@ -843,10 +876,11 @@ impl HostTab {
                 let name = if e.directory { format!("{}/", e.name) } else if e.link { format!("{} (link)", e.name) } else { e.name.clone() };
                 let bytes = if e.directory { String::new() } else { size(e.size) };
                 let when = day(e.modified);
-                let r = row(ui, &[Col { color: e.directory.then_some(p.accent), ..col(&name, 0.58) }, Col { right: true, color: Some(p.dim), ..col(&bytes, 0.18) }, Col { right: true, color: Some(p.dim), ..col(&when, 0.24) }], self.file.as_ref() == Some(e), false);
-                if r.clicked() && !self.busy {
+                let r = row(ui, &[Col { color: e.directory.then_some(p.accent), ..col(&name, 0.58) }, Col { right: true, color: Some(p.dim), ..col(&bytes, 0.18) }, Col { right: true, color: Some(p.dim), ..col(&when, 0.24) }], match &self.marked { Some(m) => *m == e.name, None => self.file.as_ref() == Some(e) }, false);
+                if marks(&r) { self.marked = Some(e.name.clone()); }
+                if theme::opens(&r) && !self.busy {
                     let path = join(&self.dir, &e.name);
-                    if e.directory { go = Some(path); } else { self.file = Some(e.clone()); self.peek = None; self.send(Ask::Peek(path, listed(e))); }
+                    if e.directory { go = Some(path); } else { self.preview(e.clone()); }
                 }
                 r.context_menu(|ui| {
                     ui.set_min_width(170.0);
@@ -1001,7 +1035,7 @@ impl HostTab {
         if let Some((b, cut)) = &self.peek {
             if *cut { theme::dim(ui, "Showing the first 256 KB"); }
             let text = if self.as_ebcdic { ebcdic::decode(b).replace(['\u{85}', '\r'], "\n") } else { String::from_utf8_lossy(b).into_owned() };
-            code(ui, &text);
+            code(ui, &text, &[], false);
         }
     }
 }
@@ -1010,8 +1044,10 @@ fn leaf(p: &str) -> &str { p.rsplit('/').next().unwrap_or(p) }
 fn join(d: &str, n: &str) -> String { format!("{}/{n}", d.trim_end_matches('/')) }
 fn parent(d: &str) -> String { match d.trim_end_matches('/').rsplit_once('/') { Some((p, _)) if !p.is_empty() => p.into(), _ => "/".into() } }
 
-/// Read-only text, drawing only the visible lines.
-fn code(ui: &mut Ui, text: &str) {
+/// Text to mark in one line, more strongly if it's the match gone to.
+struct Mark { line: usize, at: std::ops::Range<usize>, now: bool }
+/// Read-only text, drawing only the visible lines. Marks are in order; `jump` scrolls to the current one.
+fn code(ui: &mut Ui, text: &str, marks: &[Mark], jump: bool) {
     let p = palette(ui.ctx());
     Frame::new().fill(p.screen).corner_radius(6).stroke(Stroke::new(1.0, p.line)).inner_margin(14).show(ui, |ui| {
         let lines: Vec<&str> = text.lines().collect();
@@ -1021,8 +1057,24 @@ fn code(ui: &mut Ui, text: &str) {
         let probe = ui.fonts_mut(|f| f.glyph_width(&FontId::monospace(100.0), '0')) / 100.0;
         let font = FontId::monospace(((ui.available_width() - 14.0) / widest / probe).clamp(9.0, 13.0));
         let h = ui.fonts_mut(|f| f.row_height(&font));
-        ScrollArea::both().auto_shrink(false).show_rows(ui, h, lines.len(), |ui, r| for l in &lines[r] {
-            ui.add(Label::new(RichText::new(if l.is_empty() { " " } else { l }).font(font.clone())).extend());
+        let mut area = ScrollArea::both().auto_shrink(false);
+        if let Some(m) = marks.iter().find(|m| m.now && jump) {
+            let (room, wide) = (ui.available_size(), probe * font.size);
+            let x = lines[m.line][..m.at.start].chars().count() as f32 * wide;
+            let past = |at: f32, all: f32, room: f32| (at - room / 2.0).clamp(0.0, (all - room).max(0.0));
+            area = area.scroll_offset(vec2(past(x, widest * wide, room.x), past(m.line as f32 * (h + 2.0), lines.len() as f32 * (h + 2.0), room.y)));
+        }
+        area.show_rows(ui, h, lines.len(), |ui, r| for (n, l) in lines[r.clone()].iter().enumerate().map(|(i, l)| (i + r.start, l)) {
+            let plain = TextFormat::simple(font.clone(), p.text);
+            let mut job = text::LayoutJob::default();
+            let mut from = 0;
+            for m in marks[marks.partition_point(|m| m.line < n)..].iter().take_while(|m| m.line == n) {
+                job.append(&l[from..m.at.start], 0.0, plain.clone());
+                job.append(&l[m.at.clone()], 0.0, TextFormat { background: p.accent.gamma_multiply(if m.now { 0.6 } else { 0.25 }), ..plain.clone() });
+                from = m.at.end;
+            }
+            job.append(if l.is_empty() { " " } else { &l[from..] }, 0.0, plain);
+            ui.add(Label::new(job).extend());
         });
     });
 }

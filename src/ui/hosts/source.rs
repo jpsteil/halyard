@@ -4,19 +4,22 @@ use crate::host::source::Member;
 
 impl HostTab {
     pub(super) fn source_summary(&self) -> String {
-        let what = match self.dir.matches('/').count() { _ if self.dir.is_empty() => return format!("{} in your library list", if self.items.len() == 1 { "1 library".into() } else { format!("{} libraries", self.items.len()) }), 0 => "source file", _ => "member" };
+        let what = match self.dir.matches('/').count() { _ if self.dir.is_empty() => return format!("{} in {}", if self.items.len() == 1 { "1 library".into() } else { format!("{} libraries", self.items.len()) }, self.set.as_deref().unwrap_or("your library list")), 0 => "source file", _ => "member" };
         count(self.items.len() as u64, what)
     }
     pub(super) fn source_view(&mut self, ui: &mut Ui) {
         let p = palette(ui.ctx());
         self.file_dialog(ui.ctx());
+        self.set_dialog(ui.ctx());
         let mut go = None;
         CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(16)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                self.set_picker(ui);
                 if icons::button(ui, !self.busy && !self.dir.is_empty(), Icon::Up, "Up").clicked() { go = Some(self.dir.rsplit_once('/').map_or("", |d| d.0).to_string()); }
                 let r = ui.add(TextEdit::singleline(&mut self.path_edit).hint_text("Library or LIBRARY/FILE").desired_width(260.0).margin(vec2(10.0, 7.0)));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { go = Some(self.path_edit.trim().to_string()); }
                 if icons::button(ui, !self.busy, Icon::Refresh, "Refresh").clicked() { go = Some(self.dir.clone()); }
+                self.recent_button(ui);
                 // Members begin with the type the others have.
                 if self.dir.contains('/') { if icons::button(ui, !self.busy, Icon::NewFile, "New member").clicked() { self.task = Some(Task::NewMember { name: String::new(), focused: false, kind: self.items.first().map(|i| i.kind.clone()).unwrap_or_default(), about: String::new() }); } }
                 else if !self.dir.is_empty() && icons::button(ui, !self.busy, Icon::NewFolder, "New source file").clicked() { self.task = Some(Task::NewSource { name: String::new(), focused: false, width: 100, about: String::new() }); }
@@ -34,8 +37,10 @@ impl HostTab {
             ui.spacing_mut().item_spacing.y = 0.0;
             ScrollArea::vertical().auto_shrink(false).show_rows(ui, theme::ROW, shown.len(), |ui, range| for i in &shown[range] {
                 let lines = commas(i.lines);
-                let r = if members { row(ui, &[col(&i.name, 0.18), Col { color: Some(p.dim), ..col(&i.kind, 0.12) }, col(&i.text, 0.4), Col { right: true, color: Some(p.dim), ..col(&lines, 0.1) }, Col { right: true, color: Some(p.dim), ..col(&i.changed, 0.2) }], false, false) }
-                    else { row(ui, &[Col { color: Some(p.accent), ..col(&i.name, 0.3) }, col(&i.text, 0.7)], false, false) };
+                let on = self.marked.as_ref() == Some(&i.name);
+                let r = if members { row(ui, &[col(&i.name, 0.18), Col { color: Some(p.dim), ..col(&i.kind, 0.12) }, col(&i.text, 0.4), Col { right: true, color: Some(p.dim), ..col(&lines, 0.1) }, Col { right: true, color: Some(p.dim), ..col(&i.changed, 0.2) }], on, false) }
+                    else { row(ui, &[Col { color: Some(p.accent), ..col(&i.name, 0.3) }, col(&i.text, 0.7)], on, false) };
+                if marks(&r) { self.marked = Some(i.name.clone()); }
                 let place = if self.dir.is_empty() { i.name.clone() } else { format!("{}/{}", self.dir, i.name) };
                 let member = self.dir.split_once('/').map(|(l, f)| Member { library: l.into(), file: f.into(), member: i.name.clone(), kind: i.kind.clone() });
                 r.context_menu(|ui| {
@@ -47,7 +52,7 @@ impl HostTab {
                             if ui.button("Download").clicked() { self.send(Ask::SaveSource(m.clone(), downloads(&format!("{}.{kind}", i.name)))); }
                         } else if ui.button("Open").clicked() { go = Some(place.clone()); }
                         // Libraries themselves are left alone.
-                        if !self.dir.is_empty() {
+                        if self.dir.is_empty() { self.set_menu(ui, &i.name); } else {
                             if ui.button(if members { "Change text or type…" } else { "Change text…" }).clicked() { self.task = Some(Task::Describe { name: i.name.clone(), focused: false, was: i.kind.clone(), kind: i.kind.clone(), about: i.text.clone() }); }
                             if ui.button("Rename…").clicked() { self.task = Some(renaming(&place)); }
                             if ui.button("Delete…").clicked() { self.task = Some(Task::Remove { path: place.clone(), folder: !members, link: false }); }
@@ -55,11 +60,12 @@ impl HostTab {
                     });
                     if ui.button("Copy name").clicked() { ui.ctx().copy_text(place.clone()); }
                 });
-                if !r.on_hover_text(if members { "Edit" } else { "Open" }).clicked() || self.busy { continue; }
+                let hint = match (theme::double(ui.ctx()), members) { (true, true) => "Double-click to edit", (true, false) => "Double-click to open", (false, true) => "Edit", _ => "Open" };
+                if !theme::opens(&r.on_hover_text(hint)) || self.busy { continue; }
                 match member { Some(m) => self.send(Ask::Edit(Target::Member(m))), None => go = Some(place) }
             });
         });
-        if let Some(d) = go.filter(|_| !self.busy) { if d != self.dir { self.filter.clear(); } self.send(Ask::Sources(d)); }
+        if let Some(d) = go.filter(|_| !self.busy) { if d != self.dir { self.filter.clear(); } self.send(self.sources(d)); }
     }
     pub(super) fn sort_items(&mut self) {
         let (at, down) = self.sort;

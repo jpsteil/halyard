@@ -18,7 +18,7 @@ Terminals show the system's own sign-on screen. To skip it, open the system's **
 Many systems use a certificate they made themselves. The first time you connect, Halyard shows its fingerprint. Compare it with your administrator's before you trust it. Halyard then remembers it, and tells you if it ever changes.
 
 ### Tabs
-The dot on a tab is coloured while it is connected or signed on, and grey when it isn't. Drag a tab by its name to move it. The **Manual** button at the top right opens this manual.
+The dot on a tab is coloured while it is connected or signed on, and grey when it isn't. Drag a tab by its name to move it. While a member or file is open in the editor, its tab is named after it; point at the name to see where it is. The **Manual** button at the top right opens this manual.
 
 ## 5250 terminal
 
@@ -27,6 +27,9 @@ The dot on a tab is coloured while it is connected or signed on, and grey when i
 Type as you would on any 5250. The function keys the screen offers are also buttons along the bottom. Drag over the screen to select a block of text, then copy it.
 
 The bar at the bottom shows whether the system is ready, the device name, the screen size and the cursor's place.
+
+### Closing a session
+Closing a 5250 tab, or Halyard itself, asks first if you look signed on. The system doesn't tell Halyard whether you are, so it goes by the screen: one with a password field, as a sign-on screen has, closes at once. **Preferences, Appearance** turns the question off.
 
 ### Keys
 These are the usual ones. **Preferences, Terminal keys** changes them, and can tell the left Ctrl key from the right.
@@ -50,11 +53,15 @@ A macro checks that each screen is the one it was recorded on, by its title, and
 ### Colours, cursor and text size
 Each system has its own. Open its **Settings** in the sidebar and choose **Terminal colours**. The colour of its tab dot is there too.
 
+**Custom** begins with the colours of the theme the system uses, or of the set you had chosen, so you can change just one or two. **Start again from the theme** puts the theme's colours back.
+
 ## SPOOL files
 
 ![SPOOL files](spool.png)
 
 Lists your SPOOL files, or another user's. Click one to read it. From there you can save it as text or PDF, print it, or hold, release and delete it. You can also change its output queue, copies, form type or order.
+
+**Find in this file** (Ctrl+F) looks through every page of the file that's open, in capitals or not. Enter or F3 goes to the next match, Shift+F3 to the one before. The words stay when you open another file, so you can check several in turn.
 
 The **Messages** button shows printer messages waiting for an answer, from QSYSOPR and from queues named like the printers concerned. A message you answer stays on its queue.
 
@@ -66,6 +73,8 @@ Changes and replies run CL commands (CHGSPLFA, SNDRPY) through the database serv
 
 Browses the IFS. Click a folder to open it or a file to preview it, as UTF-8 or EBCDIC. Right-click for everything else: edit, download, rename, delete and copy the path. Downloads go to your Downloads folder.
 
+The **Recent** button, a clock, lists the last 20 files you previewed or edited and the last 20 folders. Choosing a file shows it in its folder.
+
 To upload, use the upload button or drop files on the window. They are sent byte for byte. Halyard asks before replacing a file. Only empty folders can be deleted.
 
 New files are UTF-8. Files up to 2 MB can be edited, and keep their encoding and line endings. See The editor, below.
@@ -75,6 +84,10 @@ New files are UTF-8. Files up to 2 MB can be edited, and keep their encoding and
 ![A member in the editor](source.png)
 
 Starts with your library list. Type a library, or LIBRARY/FILE, in the box to go straight there. Click a source file to see its members, and a member to edit it.
+
+The list at the top left chooses which libraries you start with: your library list, or a library set of your own, such as the libraries of one project. **New set…** makes one. So does right-clicking a library and choosing **Add to set**. **Edit this set…** renames, changes or deletes the set you're using. Each system has its own sets, and Source opens with the one you used last there. They only decide what's listed: your library list on the system never changes.
+
+The **Recent** button, a clock, lists the last 20 members and the last 20 source files you opened on this system. Choosing a member opens it in the editor.
 
 The buttons at the top make a new source file or member. Right-click one that's already there to:
 
@@ -141,7 +154,7 @@ Before a DROP or TRUNCATE, an UPDATE or DELETE without WHERE, and before QCMDEXC
 Mark a system as **Production system** in its Settings to have it ask before every UPDATE, DELETE, MERGE and ALTER too. SQL tabs there start with Auto-commit off.
 
 ## Preferences and session sets
-**Preferences, Appearance** has nine themes, for every system or just one.
+**Preferences, Appearance** has nine themes, for every system or just one. If you open things by accident, turn on **Double-click to open** there. It covers tabs and session sets in the sidebar, SPOOL files, folders, files, libraries, source files and members. One click then only marks the row. Buttons and menus still take one click.
 
 A session set remembers a group of tabs and their order. Open the tabs you want, then choose **New set** in the sidebar. A set can open when Halyard starts.
 
@@ -217,7 +230,7 @@ Your network must let these through to the system.
 ## Security and your settings
 Passwords are held in memory only, in scrambled form, and wiped when the last tab using them is done. A password typed on the system's own screen is never picked up. If a system later asks for a weaker password level, Halyard asks you before sending anything.
 
-Settings are kept in `~/.config/halyard`, or `%APPDATA%\Halyard` on Windows. The macros there hold the other text you typed while recording. The last 500 SQL statements for each system are there too, with any values typed in them.
+Settings are kept in `~/.config/halyard`, or `%APPDATA%\Halyard` on Windows. The macros there hold the other text you typed while recording. The last 500 SQL statements for each system are there too, with any values typed in them. So are the names in the Recent lists, until you choose **Clear** there, and your library sets.
 
 ## On a Mac
 In the editors and SQL, use Cmd where this manual says Ctrl, and Shift+Cmd+Enter to run every statement. Terminal keys keep Ctrl.

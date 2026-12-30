@@ -32,7 +32,16 @@ impl Tab {
     fn system(&self) -> &System { match &self.view { View::Terminal(t) => &t.system, View::Host(h) => &h.system, View::Sql(q) => &q.system } }
     /// Connected, or for the tabs that reconnect by themselves, signed on.
     fn live(&self) -> bool { match &self.view { View::Terminal(t) => t.live(), View::Host(h) => h.connected(), View::Sql(q) => q.connected() } }
+    /// What's open in it, in full.
+    fn full(&self) -> Option<String> { match &self.view { View::Host(h) => h.editor.as_ref().map(|e| e.full()), _ => None } }
     fn label(&self) -> String {
+        if let View::Host(h) = &self.view && let Some(e) = &h.editor {
+            // A long file name would push the other tabs away.
+            let n = e.short();
+            let n = if n.chars().count() > 30 { n.chars().take(29).collect::<String>() + "…" } else { n };
+            let who = h.gate.user.trim().to_uppercase();
+            return if h.gate.private && !who.is_empty() { format!("{n} - {} as {who}", h.system.title()) } else { format!("{n} - {}", h.system.title()) };
+        }
         let (system, what, gate) = match &self.view { View::Terminal(t) => return t.system.title().into(), View::Host(h) => (&h.system, match h.kind { Kind::Spool => "SPOOL", Kind::Files => "files", Kind::Source => "source" }, &h.gate), View::Sql(q) => (&q.system, "SQL", &q.gate) };
         let who = gate.user.trim().to_uppercase();
         if gate.private && !who.is_empty() { format!("{} {what} as {who}", system.title()) } else { format!("{} {what}", system.title()) }
@@ -44,7 +53,8 @@ impl Tab {
 /// Something that would undo uncommitted changes, held back until the user says
 /// what should happen to them.
 enum Exit { Close(u64), SignOff(System), Quit }
-struct Leaving { exit: Exit, /// The tabs being committed or rolled back, once chosen.
+struct Leaving { exit: Exit, /// Terminals in use that this closes, until the user agrees.
+    sessions: Vec<String>, /// The tabs being committed or rolled back, once chosen.
     chosen: Option<Vec<u64>>, /// Files and members that weren't saved can go.
     discard: bool }
 /// What a tab can show besides a terminal.
@@ -137,7 +147,7 @@ impl App {
         let g = self.shared.get(s).filter(|_| !private);
         let view = match tool {
             Tool::Sql => { let mut t = SqlTab::open(s.clone(), !self.cfg.temporary, private, ctx); if let Some(g) = &g { t.offer(g); } View::Sql(Box::new(t)) }
-            _ => { let mut t = HostTab::open(s.clone(), match tool { Tool::Spool => Kind::Spool, Tool::Source => Kind::Source, _ => Kind::Files }, private, ctx); if let Some(g) = &g { t.offer(g); } View::Host(Box::new(t)) }
+            _ => { let mut t = HostTab::open(s.clone(), match tool { Tool::Spool => Kind::Spool, Tool::Source => Kind::Source, _ => Kind::Files }, !self.cfg.temporary, private, ctx); if let Some(g) = &g { t.offer(g); } View::Host(Box::new(t)) }
         };
         self.add(view);
     }
@@ -155,7 +165,12 @@ impl App {
             h.unsaved().filter(|_| match exit { Exit::Close(id) => t.id == *id, Exit::SignOff(s) => self.shared.uses(s, &h.system, &h.gate), Exit::Quit => true })
         }).collect()
     }
-    fn leave(&mut self, exit: Exit, ctx: &Context) { if self.held(&exit).is_empty() && self.unsaved(&exit).is_empty() { self.go(exit, ctx); } else { self.leaving = Some(Leaving { exit, chosen: None, discard: false }); } }
+    /// Terminals someone is signed on to that this would close.
+    fn sessions(&self, exit: &Exit) -> Vec<String> {
+        if self.cfg.close_unasked { return vec![]; }
+        self.tabs.iter().filter(|t| matches!(&t.view, View::Terminal(v) if v.in_use()) && match exit { Exit::Close(id) => t.id == *id, Exit::SignOff(_) => false, Exit::Quit => true }).map(Tab::label).collect()
+    }
+    fn leave(&mut self, exit: Exit, ctx: &Context) { let sessions = self.sessions(&exit); if sessions.is_empty() && self.held(&exit).is_empty() && self.unsaved(&exit).is_empty() { self.go(exit, ctx); } else { self.leaving = Some(Leaving { exit, sessions, chosen: None, discard: false }); } }
     fn go(&mut self, exit: Exit, ctx: &Context) {
         match exit {
             Exit::Close(id) => if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
@@ -178,6 +193,19 @@ impl App {
                 ui.horizontal(|ui| { no = primary(ui, "Go back").clicked(); yes = ui.add(Button::new(RichText::new("Discard").color(palette(ctx).bad))).clicked(); });
             });
             l.discard = yes;
+            if yes || !(no || m.should_close()) { self.leaving = Some(l); ctx.request_repaint(); }
+            return;
+        }
+        // Asked before SQL changes are settled, while going back still leaves everything as it was.
+        if !l.sessions.is_empty() {
+            let (mut yes, mut no) = (false, false);
+            let m = Modal::new(Id::unique("sessions")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.heading(if matches!(l.exit, Exit::Quit) { "Close Halyard?" } else { "Close this session?" });
+                ui.label(if l.sessions.len() == 1 { format!("The 5250 session {} looks signed on. Anything unfinished there may be lost.", l.sessions[0]) } else { format!("These 5250 sessions look signed on: {}. Anything unfinished there may be lost.", l.sessions.join(", ")) });
+                ui.horizontal(|ui| { no = primary(ui, "Go back").clicked(); yes = ui.add(Button::new(RichText::new("Close anyway").color(palette(ctx).bad))).clicked(); });
+            });
+            if yes { l.sessions.clear(); }
             if yes || !(no || m.should_close()) { self.leaving = Some(l); ctx.request_repaint(); }
             return;
         }
@@ -216,7 +244,7 @@ impl App {
         for t in &mut self.tabs {
             if !t.gate().is_some_and(|(system, gate)| self.shared.uses(s, system, gate)) { continue; }
             match &mut t.view {
-                View::Host(h) => **h = HostTab::open(s.clone(), h.kind, false, ctx),
+                View::Host(h) => **h = HostTab::open(s.clone(), h.kind, !self.cfg.temporary, false, ctx),
                 View::Sql(q) => **q = q.signed_off(s.clone(), !self.cfg.temporary),
                 View::Terminal(_) => {}
             }
@@ -279,12 +307,17 @@ impl App {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (i, s) in self.cfg.sets.iter().enumerate() {
-                if theme::row(ui, &[theme::col(&s.name, 1.0)], false, false).on_hover_text(format!("Open {}", hosts::count(s.tabs.len() as u64, "tab"))).clicked() { open = Some(i); }
+                let r = theme::row(ui, &[theme::col(&s.name, 1.0)], false, false).on_hover_text(format!("Open {}", hosts::count(s.tabs.len() as u64, "tab"))); if self.opens(&r) { open = Some(i); }
             }
             let last = if self.cfg.sets.is_empty() { "New set" } else { "Manage" };
             if theme::row(ui, &[Col { color: Some(p.dim), ..theme::col(last, 1.0) }], false, false).on_hover_text("Save the open tabs as a set, or change your sets").clicked() { self.prefs = Some(Prefs::new(Page::Sets)); }
         });
         if let Some(i) = open { let ctx = ui.ctx().clone(); self.open_set(i, &ctx); }
+    }
+    /// Whether something in the sidebar was asked to open.
+    fn opens(&self, r: &Response) -> bool {
+        if self.cfg.double_click { r.clone().on_hover_text("Double-click to open"); }
+        theme::opens(r)
     }
     fn systems(&mut self, ui: &mut Ui) {
         let p = palette(ui.ctx());
@@ -298,8 +331,9 @@ impl App {
             ui.indent(("system", i), |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let ctx = ui.ctx().clone();
-                if theme::row(ui, &[theme::col("5250", 1.0)], false, false).clicked() { self.add(View::Terminal(Box::new(Terminal::open(s.clone(), &ctx)))); }
-                for (tool, name) in TOOLS { if theme::row(ui, &[theme::col(name, 1.0)], false, false).clicked() { self.launch(&s, tool, false, &ctx); } }
+                let r = theme::row(ui, &[theme::col("5250", 1.0)], false, false);
+                if self.opens(&r) { self.add(View::Terminal(Box::new(Terminal::open(s.clone(), &ctx)))); }
+                for (tool, name) in TOOLS { let r = theme::row(ui, &[theme::col(name, 1.0)], false, false); if self.opens(&r) { self.launch(&s, tool, false, &ctx); } }
                 if let Some(g) = self.shared.get(&s) {
                     let who = format!("Signed on: {}", g.user.to_uppercase());
                     let r = theme::row(ui, &[Col { color: Some(p.dim), ..theme::col(&who, 1.0) }], false, false).on_hover_text("Sign off or use another user");
@@ -347,7 +381,8 @@ impl App {
                     ui.painter().circle_filled(r.center(), 3.5, if live { self.cfg.dot(self.tabs[i].system()).map_or(p.good, |c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)) } else { p.dim });
                     h.on_hover_text(match (&self.tabs[i].view, live) { (View::Terminal(_), true) => "Connected", (View::Terminal(_), false) => "Not connected", (_, true) => "Signed on", (_, false) => "Not signed on" });
                     let t = RichText::new(self.tabs[i].label()).color(if on { p.text } else { p.dim });
-                    let r = ui.add(Button::new(t).frame(false).sense(Sense::click_and_drag()));
+                    let mut r = ui.add(Button::new(t).frame(false).sense(Sense::click_and_drag()));
+                    if let Some(f) = self.tabs[i].full() { r = r.on_hover_text(f); }
                     if r.dragged() { ui.ctx().set_cursor_icon(CursorIcon::Grabbing); drag = r.interact_pointer_pos().map(|at| (i, at.x)); }
                     if r.clicked() || r.drag_started() { self.active = i; if let View::Terminal(t) = &mut self.tabs[i].view { t.focus(); } }
                     let waiting = matches!(&self.tabs[i].view, View::Sql(q) if q.holding());
@@ -436,7 +471,7 @@ impl App {
             ui.add_space(8.0);
             ui.allocate_ui_with_layout(vec2(660.0, 450.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_min_size(vec2(660.0, 450.0));
-                if e.look { return prefs::own_look(ui, &mut e.draft, &self.cfg.terminal.look); }
+                if e.look { let t = if e.draft.theme.is_empty() { self.cfg.theme.clone() } else { e.draft.theme.clone() }; return prefs::own_look(ui, &mut e.draft, &self.cfg.terminal.look, &t); }
                 theme::field(ui, "Host", &mut e.draft.host, "Host name or IP address", false);
                 theme::field(ui, "Name", &mut e.draft.name, "Optional, shown in the sidebar", false);
                 ui.columns(2, |c| {
@@ -499,11 +534,11 @@ impl eframe::App for App {
     /// Runs even while the window is minimized, unlike `ui`.
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.serve(ctx);
-        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) || self.held(&Exit::Quit).is_empty() && self.unsaved(&Exit::Quit).is_empty() { return; }
+        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) || self.sessions(&Exit::Quit).is_empty() && self.held(&Exit::Quit).is_empty() && self.unsaved(&Exit::Quit).is_empty() { return; }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
-        if self.leaving.as_ref().is_none_or(|l| l.chosen.is_none()) { self.leaving = Some(Leaving { exit: Exit::Quit, chosen: None, discard: false }); }
+        if self.leaving.as_ref().is_none_or(|l| l.chosen.is_none()) { self.leaving = Some(Leaving { exit: Exit::Quit, sessions: self.sessions(&Exit::Quit), chosen: None, discard: false }); }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) { self.draw(ui); }
 }
@@ -512,6 +547,7 @@ impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.wear(&ctx);
+        theme::set_double(&ctx, self.cfg.double_click);
         let p = palette(&ctx);
         // Take in background results first, so the bar and the view agree.
         for t in &mut self.tabs { match &mut t.view { View::Host(h) => h.poll(), View::Sql(q) => q.poll(), View::Terminal(v) => { v.poll(&ctx); if let Some(g) = self.shared.get(&v.system) { v.offer(&g, &ctx); } } } }
@@ -728,7 +764,9 @@ mod tests {
         r.step(vec![]);
         r.click("Manual");
         let p = std::env::temp_dir().join(format!("halyard-{}", std::process::id()));
-        assert_eq!(r.app.opening.as_ref().unwrap().recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+        // The window may have taken the answer already, and then only a failure leaves a message.
+        let said = r.app.opening.as_ref().unwrap().recv_timeout(Duration::from_secs(5));
+        assert!(matches!(said, Ok(Ok(())) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) && r.app.message.is_none() && r.app.shown.is_none(), "{said:?}");
         assert_eq!(std::fs::read(p.join("Halyard manual.pdf")).unwrap(), MANUAL);
         std::fs::remove_dir_all(p).unwrap();
         r.terminal();
@@ -763,6 +801,270 @@ mod tests {
         r.step(vec![]);
         r.click("Look for new versions");
         assert!(r.app.cfg.skip_updates && r.app.updates.found.is_none());
+    }
+    #[test]
+    fn closing_a_session_in_use_asks() {
+        let mut r = Rig::new();
+        let ctx = r.o.ctx.clone();
+        let close = |r: &mut Rig, i: usize| { let id = r.app.tabs[i].id; r.app.leave(Exit::Close(id), &ctx); for _ in 0..6 { r.step(vec![]); } };
+        let sign_on = |r: &mut Rig| {
+            r.until("the sign-on screen", |a| matches!(&a.tabs[a.active].view, View::Terminal(t) if t.text().contains("Password")));
+            r.step(vec![Event::Text("jim".into())]);
+            r.key(Key::Tab);
+            r.step(vec![Event::Text("secret".into())]);
+            r.key(Key::Enter);
+            r.until("the menu", |a| matches!(&a.tabs[a.active].view, View::Terminal(t) if t.text().contains("Demo Main Menu")));
+        };
+        // Nobody has signed on here yet.
+        r.terminal();
+        r.until("the sign-on screen", |a| matches!(&a.tabs[0].view, View::Terminal(t) if t.text().contains("Password")));
+        close(&mut r, 0);
+        assert!(r.app.tabs.is_empty() && r.app.leaving.is_none());
+        for _ in 0..2 { r.terminal(); sign_on(&mut r); }
+        close(&mut r, 0);
+        r.shot("close-session");
+        r.click("Go back");
+        assert!(r.app.tabs.len() == 2 && r.app.leaving.is_none());
+        // Closing Halyard asks once for them all.
+        r.app.leave(Exit::Quit, &ctx);
+        for _ in 0..6 { r.step(vec![]); }
+        r.shot("close-halyard");
+        assert_eq!(r.app.leaving.as_ref().unwrap().sessions.len(), 2);
+        r.click("Close anyway");
+        assert!(r.app.quitting);
+        r.app.quitting = false;
+        close(&mut r, 0);
+        r.click("Close anyway");
+        assert_eq!(r.app.tabs.len(), 1);
+        r.app.cfg.close_unasked = true;
+        close(&mut r, 0);
+        assert!(r.app.tabs.is_empty());
+    }
+    #[test]
+    fn custom_colours_begin_with_the_systems_theme() {
+        let plum = theme::tube(&theme::named("Plum"), &Look::default());
+        let plum = (Some(plum.numbers()), Some(plum.surface()));
+        // Its theme, whether it's the usual one or its own and not on show. Colours left over from before don't count.
+        for (usual, own, old) in [("Plum", "", None), ("Dark", "Plum", None), ("Dark", "Plum", Some([1; 8]))] {
+            let mut r = Rig::new();
+            r.app.cfg.theme = usual.into();
+            r.app.cfg.systems[0].theme = own.into();
+            r.app.cfg.terminal.look.custom = old;
+            r.app.edit(Some(0));
+            for _ in 0..6 { r.step(vec![]); }
+            r.click("Terminal colours");
+            r.click("Custom");
+            r.shot(&format!("custom-{usual}"));
+            let look = |r: &Rig| { let l = r.app.editor.as_ref().unwrap().draft.look.clone().unwrap(); (l.custom, l.surface) };
+            assert_eq!(look(&r), plum, "{usual} {own}");
+            r.app.editor.as_mut().unwrap().draft.look.as_mut().unwrap().custom = Some([2; 8]);
+            r.step(vec![]);
+            r.click("Start again from the theme");
+            assert_eq!(look(&r), plum);
+        }
+    }
+    #[test]
+    fn opening_can_wait_for_a_double_click() {
+        let mut r = Rig::new();
+        r.step(vec![]);
+        r.click("SQL");
+        assert_eq!(r.app.tabs.len(), 1);
+        r.app.prefs = Some(Prefs::new(Page::Look));
+        for _ in 0..6 { r.step(vec![]); }
+        r.shot("sidebar-preference");
+        r.click("Double-click to open");
+        assert!(r.app.cfg.double_click);
+        r.app.prefs = None;
+        // Long enough after the last click not to make a double one with it.
+        let wait = |r: &mut Rig| { std::thread::sleep(Duration::from_millis(700)); r.step(vec![]); };
+        for (i, name) in ["5250", "SQL"].into_iter().enumerate() {
+            wait(&mut r);
+            r.click(name);
+            assert_eq!(r.app.tabs.len(), 1 + i, "{name}");
+            r.click(name);
+            assert_eq!(r.app.tabs.len(), 2 + i, "{name}");
+        }
+        // The lists too: one click only marks a row.
+        let two = |r: &mut Rig, name: &str| {
+            wait(r);
+            r.click(name);
+            assert!(!r.host().waiting() && r.host().marked().is_some(), "{name}");
+            r.click(name);
+            r.idle();
+        };
+        let mut r = Rig::tool(Tool::Files);
+        r.app.cfg.double_click = true;
+        two(&mut r, "demo/");
+        assert_eq!(r.host().place(), "/home/demo");
+        assert_eq!(r.host().marked(), None);
+        wait(&mut r);
+        r.click("notes.txt");
+        r.shot("marked-file");
+        two(&mut r, "notes.txt");
+        assert_eq!(r.host().showing(), Some("notes.txt"));
+        let mut r = Rig::tool(Tool::Source);
+        r.app.cfg.double_click = true;
+        two(&mut r, "DEMOLIB");
+        two(&mut r, "QRPGLESRC");
+        assert_eq!(r.host().place(), "DEMOLIB/QRPGLESRC");
+        two(&mut r, "INVOICE");
+        assert_eq!(r.app.tabs[0].label(), "INVOICE - Demo");
+        let mut r = Rig::tool(Tool::Spool);
+        r.app.cfg.double_click = true;
+        two(&mut r, "ORDERRPT");
+        r.shot("spool-opened-with-two");
+        assert!(r.host().reading());
+    }
+    #[test]
+    fn library_sets_choose_what_source_lists() {
+        let settle = |r: &mut Rig| for _ in 0..6 { r.step(vec![]); };
+        let mut r = Rig::tool(Tool::Source);
+        assert_eq!(r.host().working_with(), (None, vec!["DEMOLIB", "QGPL"]));
+        // One made from a library in the list.
+        r.right_click("QGPL");
+        r.click("Add to set");
+        settle(&mut r);
+        r.click("New set…");
+        settle(&mut r);
+        r.step(vec![Event::Text("Testing".into())]);
+        r.click("QGPL");
+        r.key(Key::End);
+        r.step(vec![Event::Text(" demotest, gone".into())]);
+        r.shot("library-set-dialog");
+        r.click("Save");
+        r.idle();
+        assert_eq!(r.host().working_with(), (Some("Testing"), vec!["DEMOTEST", "GONE", "QGPL"]));
+        r.o.find("Not found, or you aren't authorized to it");
+        r.shot("library-set");
+        r.right_click("GONE");
+        r.click("Remove from this set");
+        assert_eq!(r.host().working_with().1, ["DEMOTEST", "QGPL"]);
+        // Up from a library comes back to the set.
+        r.click("DEMOTEST");
+        r.idle();
+        assert_eq!(r.host().place(), "DEMOTEST");
+        r.click("Up");
+        r.idle();
+        assert_eq!(r.host().working_with(), (Some("Testing"), vec!["DEMOTEST", "QGPL"]));
+        r.click("Testing");
+        settle(&mut r);
+        r.shot("library-set-picker");
+        r.click("Library list");
+        r.idle();
+        assert_eq!(r.host().working_with(), (None, vec!["DEMOLIB", "QGPL"]));
+        r.right_click("DEMOLIB");
+        r.click("Add to set");
+        settle(&mut r);
+        r.click("Testing");
+        r.click("Library list");
+        settle(&mut r);
+        r.click("Testing");
+        r.idle();
+        assert_eq!(r.host().working_with().1, ["DEMOLIB", "DEMOTEST", "QGPL"]);
+        r.click("Testing");
+        settle(&mut r);
+        r.click("Edit this set…");
+        settle(&mut r);
+        r.click("Delete set");
+        r.idle();
+        assert_eq!(r.host().working_with(), (None, vec!["DEMOLIB", "QGPL"]));
+    }
+    #[test]
+    fn find_goes_through_every_page_of_a_spool_file() {
+        let mut r = Rig::tool(Tool::Spool);
+        r.click("ORDERRPT");
+        r.idle();
+        r.step(vec![Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+        r.step(vec![Event::Text("demo company".into())]);
+        r.step(vec![]);
+        r.shot("spool-find");
+        assert_eq!(r.host().found(), (3, Some(0), 0));
+        r.key(Key::Enter);
+        assert_eq!(r.host().found(), (3, Some(1), 1));
+        r.key(Key::F3);
+        r.key(Key::F3);
+        assert_eq!(r.host().found(), (3, Some(0), 0));
+        r.click("Previous match");
+        assert_eq!(r.host().found(), (3, Some(2), 2));
+        // Another file is searched for the same words, from its first page.
+        r.click("INVLIST");
+        r.idle();
+        assert_eq!(r.host().found(), (2, None, 0));
+        r.o.find("2 matches");
+        // The last line of a page is scrolled to.
+        r.click("demo company");
+        r.step(vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+        r.step(vec![Event::Text("A-00217".into())]);
+        r.step(vec![]);
+        assert_eq!(r.host().found(), (1, Some(0), 1));
+        r.shot("spool-find-last-line");
+        // In a short window it's below the edge until scrolled to; only lines in view are drawn.
+        r.o.size.y = 420.0;
+        let line = format!(" {}", format!("A-{:05}   Sample part {:<14}  {:>9}  {:>9}.00", 217, 217, 217 * 7 % 97, 217 * 13 % 890));
+        r.click("Previous");
+        r.key(Key::F3);
+        r.step(vec![]);
+        r.shot("spool-find-scrolled");
+        r.o.find(&line);
+        r.click("A-00217");
+        r.step(vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+        r.step(vec![Event::Text("x".into())]);
+        r.step(vec![]);
+        r.o.find("Not found");
+    }
+    #[test]
+    fn recent_members_and_files_open_again() {
+        let mut r = Rig::editing(Tool::Source, "DEMOLIB/QRPGLESRC/INVOICE");
+        assert_eq!((r.app.tabs[0].label().as_str(), r.app.tabs[0].full().as_deref()), ("INVOICE - Demo", Some("DEMOLIB/QRPGLESRC(INVOICE)")));
+        r.shot("tab-title");
+        r.click("Close");
+        r.idle();
+        assert_eq!(r.app.tabs[0].label(), "Demo source");
+        r.click("Recent");
+        r.shot("recent-members");
+        r.click("INVOICEDEMOLIB/QRPGLESRC");
+        r.opened();
+        r.click("Close");
+        r.idle();
+        r.click("Recent");
+        r.click("QRPGLESRCDEMOLIB");
+        r.idle();
+        assert_eq!(r.host().place(), "DEMOLIB/QRPGLESRC");
+
+        let mut r = Rig::tool(Tool::Files);
+        r.click("demo/");
+        r.idle();
+        r.click("exports/");
+        r.idle();
+        // Only passed through on the way to exports.
+        assert_eq!(r.host().recents(), (vec![], vec!["/home/demo/exports".to_string()]));
+        r.click("Up");
+        r.idle();
+        r.click("notes.txt");
+        r.idle();
+        r.click("Up");
+        r.idle();
+        assert_eq!(r.host().recents(), (vec!["/home/demo/notes.txt".into()], vec!["/home/demo".into(), "/home/demo/exports".into()]));
+        r.click("Recent");
+        r.shot("recent-files");
+        r.click("notes.txt/home/demo");
+        r.until("the file shows", |a| matches!(&a.tabs[0].view, View::Host(h) if h.showing() == Some("notes.txt") && !h.waiting()));
+        assert_eq!(r.host().place(), "/home/demo");
+        r.click("Recent");
+        r.click("exports/home/demo");
+        r.idle();
+        assert_eq!(r.host().place(), "/home/demo/exports");
+        // One that has gone says so.
+        r.host().forget_file("/home/demo/gone.txt");
+        r.click("Recent");
+        r.click("gone.txt/home/demo");
+        r.idle();
+        r.o.find("gone.txt isn't in this folder any more");
+        r.click("Recent");
+        r.click("Clear");
+        assert_eq!(r.host().recents(), (vec![], vec![]));
+        r.click("Recent");
+        r.o.find("Nothing yet. What you open here is listed for next time.");
     }
     #[test]
     fn tabs_can_be_dragged_into_order() {

@@ -23,6 +23,9 @@ pub struct Editor { doc: Doc, text: String, saved: String, /// Waiting for the s
 impl Editor {
     pub fn new(doc: Doc, text: String) -> Editor { Editor { doc, saved: text.clone(), text, saving: false, wrong: None, question: None, find: String::new(), swap: String::new(), replacing: false, line: None, said: None, sel: (0, 0), hit: None, jump: Some((0, 0)), at: 0, focus: true, painted: None } }
     pub fn title(&self) -> String { self.doc.title() }
+    /// Only the name, and where it is as well.
+    pub fn short(&self) -> String { match &self.doc { Doc::File(p, _) => leaf(p).into(), Doc::Member(s) => s.member.member.clone() } }
+    pub fn full(&self) -> String { match &self.doc { Doc::File(p, _) => p.clone(), Doc::Member(s) => s.member.title() } }
     pub fn unsaved(&self) -> bool { self.text != self.saved }
     pub fn failed(&mut self, e: String) { self.saving = false; self.wrong = Some(e); }
     pub fn stored(&mut self, doc: Doc) { self.doc = doc; self.saved.clone_from(&self.text); self.saving = false; }
