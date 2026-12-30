@@ -26,7 +26,14 @@ impl Server {
     /// `wake` runs whenever a call arrives.
     pub fn start(port: u16, token: &str, wake: impl Fn() + Send + Sync + 'static) -> Result<Server, String> {
         if token.len() < 16 { return Err("The API needs a token of at least 16 characters".into()); }
-        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("The API couldn't use port {port}. {e}"))?;
+        // A Mac can hold on to a port for a moment after the server that had it stops.
+        let mut tries = 0;
+        let l = loop {
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 20 => { tries += 1; std::thread::sleep(Duration::from_millis(50)); }
+                l => break l,
+            }
+        }.map_err(|e| format!("The API couldn't use port {port}. {e}"))?;
         let port = l.local_addr().map_err(|e| e.to_string())?.port();
         let ((tx, calls), stop) = (mpsc::channel(), Arc::new(AtomicBool::new(false)));
         let (ended, key, wake, open) = (stop.clone(), token.to_string(), Arc::new(wake), Arc::new(AtomicUsize::new(0)));
