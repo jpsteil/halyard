@@ -4,6 +4,7 @@ pub mod auth;
 pub mod command;
 pub mod compile;
 pub mod database;
+pub mod download;
 pub mod files;
 pub mod ifs;
 pub mod packet;

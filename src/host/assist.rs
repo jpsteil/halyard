@@ -1,5 +1,5 @@
 //! What an AI tool can have done on a system. Whether it may is settled before this.
-use super::{command, compile::{self, Ran}, database::{Database, Failure, Outcome, Rows, Value}, files::Files, ifs, source::{self, Item, Member, Source}};
+use super::{command, compile::{self, Ran}, database::{Database, Failure, Outcome, Rows, Value}, download, files::Files, ifs, source::{self, Item, Member, Source}};
 use crate::{net::{Error, Result}, sql};
 use sha2::{Digest, Sha256};
 
@@ -21,6 +21,8 @@ pub enum Work {
     /// Text, and the version it replaces.
     WriteFile(String, Vec<String>, String, Option<String>),
     Upload(ifs::Load, Vec<String>, bool),
+    /// Copy to this computer what was found for it.
+    Download(download::Found),
     /// A command, and the folder to start in.
     Shell(String, Option<String>),
 }
@@ -145,6 +147,7 @@ pub fn run(w: Work, quick: &mut Option<Database>, connect: &dyn Fn() -> Result<D
         Work::ReadFile(p, may, from, lines) => ifs::read(&mut files()?, &p, &may, from, lines, version),
         Work::WriteFile(p, may, text, was) => ifs::write(&mut files()?, &p, &may, &text, was.as_deref(), version),
         Work::Upload(l, may, replace) => ifs::upload(&mut files()?, &l, &may, replace),
+        Work::Download(f) => f.save(connect, files),
         Work::Shell(c, folder) => ifs::shell(&mut connect()?, files, &c, folder.as_deref()),
     }
 }

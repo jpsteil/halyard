@@ -4,11 +4,12 @@ use super::remote::{Pending, Wait, OPENING, RUNNING};
 use super::{macros::{hidden_anywhere, Macro, Step}, signon::Grant, theme::{self, palette}, App, Gate};
 use crate::api::{Answer, Call};
 use crate::config::System;
-use crate::host::{assist::{self, Work}, compile, database::Database, files::Files, ifs, source::{bad_name, Member}};
+use crate::host::{assist::{self, Work}, compile, database::Database, download::{self, Wanted}, files::Files, ifs, source::{bad_name, Member}};
 use crate::{history::{Kept, Sets}, mcp::{self, Asked, Form}, net::Error, sql};
 use eframe::egui::*;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,20 +24,22 @@ type Args = Map<String, Value>;
 
 /// What can be agreed to until Halyard closes, a system at a time.
 #[derive(Clone, Copy, PartialEq)]
-enum Act { Sql, Command, Compile, Terminal, Shell, Upload }
+enum Act { Sql, Command, Compile, Terminal, Shell, Upload, Download }
 impl Act {
     fn words(self) -> (&'static str, &'static str) {
         match self { Act::Sql => ("Run this SQL?", "SQL"), Act::Command => ("Run this command?", "commands"), Act::Compile => ("Compile with this command?", "compile commands"), Act::Terminal => ("Open a 5250 session?", "5250 sessions"),
-            Act::Shell => ("Run this shell command?", "shell commands"), Act::Upload => ("Copy these files?", "copying from this computer") }
+            Act::Shell => ("Run this shell command?", "shell commands"), Act::Upload => ("Copy these files?", "copying from this computer"), Act::Download => ("Copy these to this computer?", "copying to this computer") }
     }
 }
-struct Question { system: String, act: Act, text: String, work: Option<Work>, reply: Sender<Answer>, since: Option<Instant>, always: bool }
+struct Question { system: String, act: Act, /// The folder here it's about, which is all that's agreed to.
+    folder: Option<PathBuf>, text: String, work: Option<Work>, reply: Sender<Answer>, since: Option<Instant>, always: bool }
 impl Question {
     /// What it's about, on one line. A list of files is left out.
-    fn said(&self) -> String { let t = if self.act == Act::Upload { self.text.lines().next().unwrap_or_default() } else { &self.text }; t.split_whitespace().collect::<Vec<_>>().join(" ") }
+    fn said(&self) -> String { let t = if matches!(self.act, Act::Upload | Act::Download) { self.text.lines().next().unwrap_or_default() } else { &self.text }; t.split_whitespace().collect::<Vec<_>>().join(" ") }
 }
 #[derive(Default)]
-pub struct Ai { jobs: Jobs, last: u64, asks: VecDeque<Question>, agreed: Vec<(String, Act)>, /// What was done, newest first.
+pub struct Ai { jobs: Jobs, last: u64, asks: VecDeque<Question>, agreed: Vec<(String, Act, Option<PathBuf>)>, /// Questions that had to be looked into first.
+    found: Arc<Mutex<Vec<Question>>>, /// What was done, newest first.
     pub log: VecDeque<(Instant, String)>, idle: Arc<Mutex<Option<(Arc<Grant>, Database, Instant)>>> }
 
 /// Send a job's answer on, or its number if it isn't done in time.
@@ -48,6 +51,7 @@ fn hold(job: u64, rx: Receiver<Answer>, patience: Duration, jobs: &Jobs, form: &
     };
     let _ = out.send(form.tool(a));
 }
+fn failed(e: Error) -> Answer { Answer::error(409, if matches!(e, Error::Refused(_)) { format!("{e}. Ask the user to sign on again in Halyard") } else { e.to_string() }) }
 fn no<T>(why: impl Into<String>) -> Result<T, Answer> { Err(Answer::error(400, why)) }
 fn word(a: &Args, k: &str) -> String { a.get(k).and_then(Value::as_str).unwrap_or_default().to_string() }
 fn number(a: &Args, k: &str, or: usize) -> usize { a.get(k).and_then(Value::as_u64).map_or(or, |n| n as usize) }
@@ -160,6 +164,17 @@ impl App {
                 ask = Some((Act::Upload, l.describe(replace)));
                 (Work::Upload(l, s.ai_folders.clone(), replace), String::new())
             }
+            "download_source" | "download_files" => {
+                let to = download::place(&word(a, "to")).map_err(|e| Answer::error(400, e))?;
+                let w = if name == "download_files" { Wanted::Files(path(a, "from")?, s.ai_folders.clone()) } else {
+                    let maybe = |k: &str, what: &str| if a.contains_key(k) { named(a, k, what).map(Some) } else { Ok(None) };
+                    let (file, member) = (maybe("file", "source file")?, maybe("member", "member")?);
+                    if member.is_some() && file.is_none() { return no("Send the source file the member is in"); }
+                    Wanted::Source(named(a, "library", "library")?, file, member, a.get("lowercase") == Some(&Value::Bool(true)))
+                };
+                self.look(&s, w, to, a.get("replace") == Some(&Value::Bool(true)), reply, ctx)?;
+                return Ok(None);
+            }
             "run_shell" => {
                 let c = word(a, "command").trim().to_string();
                 if c.is_empty() || c.contains('\0') { return no("Send a command"); }
@@ -170,28 +185,28 @@ impl App {
             "open_terminal" => {
                 self.signed_on(&s)?;
                 let text = "It can then type anything there, as you, and you can watch in its tab.".to_string();
-                return Ok(self.ask(Question { system: title, act: Act::Terminal, text, work: None, reply, since: None, always: false }, ctx));
+                return Ok(self.ask(Question { system: title, act: Act::Terminal, folder: None, text, work: None, reply, since: None, always: false }, ctx));
             }
             _ => return no("There's no such tool"),
         };
         self.signed_on(&s)?;
         let said = format!("{title}: {}", said.split_whitespace().collect::<Vec<_>>().join(" "));
         Ok(match ask {
-            Some((act, text)) => self.ask(Question { system: title, act, text, work: Some(work), reply, since: None, always: false }, ctx),
+            Some((act, text)) => self.ask(Question { system: title, act, folder: None, text, work: Some(work), reply, since: None, always: false }, ctx),
             None => { self.note(said); self.start(&s, work, reply, ctx)?; None }
         })
     }
     fn signed_on(&self, s: &System) -> Result<Arc<Grant>, Answer> { self.shared.get(s).ok_or_else(|| Answer::error(409, format!("Nobody is signed on to {}. Ask the user to sign on in Halyard, by opening Source or SQL there", s.title()))) }
     /// Put something to the user, unless they've agreed to all of its kind.
     fn ask(&mut self, q: Question, ctx: &Context) -> Option<Answer> {
-        if self.remote.ai.agreed.contains(&(q.system.clone(), q.act)) { self.go_ahead(q, ctx); return None; }
+        if self.remote.ai.agreed.iter().any(|(s, a, f)| *s == q.system && *a == q.act && match (f, &q.folder) { (Some(f), Some(to)) => to.starts_with(f), (None, None) => true, _ => false }) { self.go_ahead(q, ctx); return None; }
         self.remote.ai.asks.push_back(q);
         ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
         ctx.request_repaint();
         None
     }
     fn go_ahead(&mut self, q: Question, ctx: &Context) {
-        self.note(format!("{}: {}", q.system, match q.act { Act::Terminal => "Opened a 5250 session".into(), Act::Upload => q.said(), _ => format!("Ran {}", q.said()) }));
+        self.note(format!("{}: {}", q.system, match q.act { Act::Terminal => "Opened a 5250 session".into(), Act::Upload | Act::Download => q.said(), _ => format!("Ran {}", q.said()) }));
         // The settings may have changed while the question was up.
         let r = self.open_to_ai(&q.system).and_then(|s| match q.work {
             Some(w) => self.start(&s, w, q.reply.clone(), ctx),
@@ -207,6 +222,23 @@ impl App {
     }
     /// Do something on a system with its shared sign-on, without holding up the window.
     fn start(&mut self, s: &System, work: Work, reply: Sender<Answer>, ctx: &Context) -> Result<(), Answer> {
+        self.away(s, ctx, move |quick, connect, files| Some((reply, assist::run(work, quick, connect, files).map_or_else(failed, Answer::Text))))
+    }
+    /// Find what there is to copy to this computer, then ask about it.
+    fn look(&mut self, s: &System, w: Wanted, to: PathBuf, replace: bool, reply: Sender<Answer>, ctx: &Context) -> Result<(), Answer> {
+        let (system, found, window) = (s.title().to_string(), self.remote.ai.found.clone(), ctx.clone());
+        self.away(s, ctx, move |_, connect, files| match download::find(w, to, replace, connect, files) {
+            Ok(f) => {
+                found.lock().unwrap_or_else(|e| e.into_inner()).push(Question { system, act: Act::Download, folder: Some(f.to.clone()), text: f.describe(), work: Some(Work::Download(f)), reply, since: None, always: false });
+                window.request_repaint();
+                None
+            }
+            Err(e) => Some((reply, failed(e))),
+        })
+    }
+    /// Do a job with the shared sign-on. It's given the connection kept for reading, and ways
+    /// to make others, and gives back the answer, if there is one yet.
+    fn away(&mut self, s: &System, ctx: &Context, job: impl FnOnce(&mut Option<Database>, &dyn Fn() -> Result<Database, Error>, &dyn Fn() -> Result<Files, Error>) -> Option<(Sender<Answer>, Answer)> + Send + 'static) -> Result<(), Answer> {
         let g = self.signed_on(s)?;
         let mut gate = Gate::new(s, false);
         gate.take(&g, s);
@@ -217,9 +249,9 @@ impl App {
             let mut quick = slot().take().filter(|i| Arc::ptr_eq(&i.0, &g)).map(|i| i.1);
             let connect = || { let i = g.sign_on(&login)?; g.using(|| Database::connect(&login, i.password_level)) };
             let files = || { let i = g.sign_on(&login)?; g.using(|| Files::connect(&login, i.password_level)) };
-            let r = assist::run(work, &mut quick, &connect, &files);
+            let r = job(&mut quick, &connect, &files);
             if let Some(d) = quick { *slot() = Some((g.clone(), d, Instant::now())); }
-            let _ = reply.send(match r { Ok(t) => Answer::Text(t), Err(e @ Error::Refused(_)) => Answer::error(409, format!("{e}. Ask the user to sign on again in Halyard")), Err(e) => Answer::error(409, e.to_string()) });
+            if let Some((to, a)) = r { let _ = to.send(a); }
             ctx.request_repaint_after(IDLE);
         });
         Ok(())
@@ -254,8 +286,12 @@ impl App {
     /// Let go of a connection that hasn't been used for a while.
     pub(super) fn rest(&self) { let mut i = self.remote.ai.idle.lock().unwrap_or_else(|e| e.into_inner()); if i.as_ref().is_some_and(|i| i.2.elapsed() >= IDLE) { *i = None; } }
 
+    #[cfg(test)]
+    pub(super) fn questions_waiting(&self) -> usize { self.remote.ai.asks.len() }
     /// The question at the front, if any.
     pub(super) fn questions(&mut self, ctx: &Context) {
+        let found = std::mem::take(&mut *self.remote.ai.found.lock().unwrap_or_else(|e| e.into_inner()));
+        for q in found { self.ask(q, ctx); }
         let Some(mut q) = self.remote.ai.asks.pop_front() else { return };
         let since = *q.since.get_or_insert_with(Instant::now);
         // It can appear under a click meant for something else.
@@ -272,7 +308,7 @@ impl App {
                 Frame::new().fill(palette(ctx).bg).corner_radius(6).inner_margin(10).show(ui, |ui| ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| ui.add(Label::new(RichText::new(&q.text).monospace()).wrap())));
             } else { ui.label(&q.text); }
             ui.add_space(4.0);
-            ui.checkbox(&mut q.always, format!("Allow all {kind} on {} until Halyard closes", q.system));
+            ui.checkbox(&mut q.always, match &q.folder { Some(f) => format!("Allow all copying from {} to {} until Halyard closes", q.system, f.display()), None => format!("Allow all {kind} on {} until Halyard closes", q.system) });
             ui.horizontal(|ui| {
                 yes = ui.add_enabled(ready, Button::new("Allow")).clicked();
                 no = ui.add_enabled(ready, Button::new("Don't allow")).clicked();
@@ -281,7 +317,7 @@ impl App {
             });
         });
         if yes {
-            if q.always { self.remote.ai.agreed.push((q.system.clone(), q.act)); }
+            if q.always { self.remote.ai.agreed.push((q.system.clone(), q.act, q.folder.clone())); }
             self.go_ahead(q, ctx);
         // Esc says no, but a click beside the question says nothing.
         } else if no || ready && m.should_close() && !m.backdrop_response.clicked() {

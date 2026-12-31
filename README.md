@@ -93,7 +93,7 @@ A macro is either saved, `{"name": "Show orders"}`, or sent as steps: `{"steps":
 ### AI tools
 Preferences, AI tools lets an AI tool on this computer write and compile source through Halyard, using the sign-on you have open. It is an MCP server at `http://127.0.0.1:8652/mcp` (streamable HTTP, MCP 2026-07-28 and earlier), off until you turn it on, with a token of its own. For Claude Code, Preferences copies the command that adds it.
 
-A system is closed to AI tools until its settings name libraries they may change or IFS folders they may use, and always if it is marked as production. They write and compile only in those libraries, and read and write files only in those folders. SQL that changes something, CL and shell commands, copying files from this computer, compile commands of their own and 5250 sessions are shown to you first. Shell commands run through QSH and need no SSH. AI tools can read whatever source and data your profile can, and a program or command you allow to run can do whatever your profile can, so use a limited user profile for them.
+A system is closed to AI tools until its settings name libraries they may change or IFS folders they may use, and always if it is marked as production. They write and compile only in those libraries, and read and write files only in those folders. SQL that changes something, CL and shell commands, copying files to or from this computer, compile commands of their own and 5250 sessions are shown to you first. Shell commands run through QSH and need no SSH. AI tools can read whatever source and data your profile can, and a program or command you allow to run can do whatever your profile can, so use a limited user profile for them.
 
 ### Without a window
 `halyard --headless` serves the same API with no window or display. It uses the saved settings without changing them; `HALYARD_TOKEN` and `--port` replace the token and port. To play one macro and stop:
@@ -141,7 +141,7 @@ The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's ve
 
 ## Releases
 
-GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.10`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.11`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
 
 Halyard's own update check finds a release once it's published, pre-releases included. It goes by the tag and the installers' names, so keep both in the form they have now. `cargo test --lib asks_github -- --ignored` tries the check for real.
 

@@ -287,7 +287,7 @@ Then ask for what you want: "Using Halyard, write an RPG program in MYLIB that l
 | | |
 | --- | --- |
 | Without asking | List and read source, run queries that only read, write and compile source in the libraries you named, and read and write files in the folders you named |
-| Only if you allow it | Change data with SQL, run CL and shell commands and programs, copy files from this computer, use a compile command of its own, and open a 5250 session |
+| Only if you allow it | Change data with SQL, run CL and shell commands and programs, copy files to or from this computer, use a compile command of its own, and open a 5250 session |
 | Never | Use a production system, see your own 5250 sessions, or type on a screen that asks for a password |
 
 When it needs you to allow something, Halyard shows exactly what it wants to run. You can allow it once, or allow everything of that kind on that system until Halyard closes. A 5250 session it opens has **(AI)** on its tab, so you can watch. **Preferences, AI tools** lists its recent requests.
@@ -298,6 +298,13 @@ In the folders you named, an AI tool can list, read and write files. A link in t
 It can also copy files there from this computer, such as a web application it has written. Halyard lists them first, so check that nothing private is among them, such as an .env file. It leaves out .git, node_modules and links.
 
 Shell commands run in bash if the system has it, using the sign-on you have open. They need Qshell and PASE on the system, but not SSH. The folders you named don't limit them: like a CL command, a shell command can do anything your profile can. Once started, one can't be stopped from Halyard.
+
+### Copying to this computer
+An AI tool can copy source and IFS files to a folder on this computer, for git or as a backup. It can take a member, a source file or all of a library's source, as text files such as QRPGLESRC/ORDERS.rpgle, or in lower case. IFS files come only from the folders you named, byte for byte, without hidden files, node_modules and links.
+
+Halyard shows you the list, the folder and which files would be replaced before it copies anything. You can allow all copying from that system to that folder, and the folders in it, until Halyard closes. It then replaces files there without asking, so a folder kept in git suits it best.
+
+Nothing on this computer is deleted, and files that haven't changed are left as they are. Hidden folders such as .ssh, and the folders where Windows and Mac programs keep their settings, can't be used.
 
 ### Staying safe
 Reading isn't limited to the libraries you named: it can read any source or table your user profile can, and what it reads goes to the AI service you use. Once you allow a program or a 5250 session, that can do anything your profile can. So the real protection is a separate user profile with authority only to what it needs: add the system to Halyard a second time under another name, sign on there with that profile, and name libraries and folders only on that one.

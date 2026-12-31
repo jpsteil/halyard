@@ -1756,6 +1756,79 @@ mod tests {
         assert!(!crate::demo::leftovers());
     }
     #[test]
+    fn an_ai_tool_copies_to_this_computer() {
+        use serde_json::json;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut r = Rig::new();
+        r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
+        r.app.cfg.systems[0].ai_folders = vec!["/home/demo/exports".into(), "/home/demo/ai-copy".into()];
+        r.sign_on(Tool::Source);
+        // Not the usual place for such files, which is hidden on Windows.
+        let d = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("test-download-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let at = |p: &str| d.join(p).to_str().unwrap().to_string();
+        let send = |r: &mut Rig, name: &str, mut args: serde_json::Value| { args["system"] = "Demo".into(); call(r, port, name, args) };
+        let ask = |r: &mut Rig, name: &str, args: serde_json::Value| { let h = send(r, name, args); answer(r, h) };
+        // The question comes once what there is to copy has been found.
+        let asked = |r: &mut Rig| { let until = Instant::now() + Duration::from_secs(10); while r.app.questions_waiting() == 0 && Instant::now() < until { r.step(vec![]); std::thread::sleep(Duration::from_millis(5)); } let until = Instant::now() + Duration::from_millis(900); while Instant::now() < until { r.step(vec![]); std::thread::sleep(Duration::from_millis(10)); } };
+        // What can't be done is refused without a question.
+        for (n, a, want) in [("download_source", json!({ "library": "DEMOLIB", "to": "src" }), "Give the full path"), ("download_source", json!({ "library": "DEMOLIB", "to": at(".ssh") }), "hidden or settings folder"), ("download_source", json!({ "library": "DEMOLIB", "member": "ORDERS", "to": at("s") }), "Send the source file"),
+            ("download_source", json!({ "library": "NOSUCH", "to": at("s") }), "NOSUCH isn't there"), ("download_source", json!({ "library": "DEMOLIB", "file": "QRPGLESRC", "member": "NOSUCH", "to": at("s") }), "There's nothing to copy in DEMOLIB/QRPGLESRC(NOSUCH)"),
+            ("download_files", json!({ "from": "/home/demo/notes.txt", "to": at("f") }), "You may only use files"), ("download_files", json!({ "from": "/home/demo/exports/none", "to": at("f") }), "isn't there")] { let (ok, t) = ask(&mut r, n, a); assert!(!ok && t.contains(want), "{t}"); }
+        // One member no other test changes, not allowed and then allowed.
+        let one = json!({ "library": "demolib", "file": "qrpglesrc", "member": "locked", "to": at("s"), "lowercase": true });
+        let h = send(&mut r, "download_source", one.clone());
+        asked(&mut r);
+        r.click("Don't allow");
+        assert!(answer(&mut r, h).1.starts_with("The user didn't allow this") && !d.exists());
+        let h = send(&mut r, "download_source", one.clone());
+        asked(&mut r);
+        r.click("Allow");
+        let (ok, t) = answer(&mut r, h);
+        assert!(ok && t.starts_with("Copied 1 member to ") && t.ends_with(": 1 new, 0 changed, 0 the same as before"), "{t}");
+        let text = std::fs::read_to_string(d.join("s/qrpglesrc/locked.rpgle")).unwrap();
+        assert!(text.starts_with("**free\nctl-opt") && text.ends_with("*inlr = *on;\n"), "{text}");
+        // What's there already is replaced only if asked for, and what's the same is left.
+        assert!(ask(&mut r, "download_source", one.clone()).1.contains("Send replace as true"));
+        std::fs::write(d.join("s/qrpglesrc/invoice.rpgle"), "old").unwrap();
+        std::fs::write(d.join("s/qrpglesrc/mine.txt"), "mine").unwrap();
+        let all = json!({ "library": "DEMOLIB", "file": "QRPGLESRC", "to": at("s"), "lowercase": true, "replace": true });
+        let h = send(&mut r, "download_source", all.clone());
+        asked(&mut r);
+        r.shot("ai-download");
+        r.click(&format!("Allow all copying from Demo to {} until Halyard closes", at("s")));
+        r.click("Allow");
+        let (ok, t) = answer(&mut r, h);
+        assert!(ok && t.contains(" 1 changed, 1 the same as before"), "{t}");
+        assert!(std::fs::read_to_string(d.join("s/qrpglesrc/invoice.rpgle")).unwrap() != "old" && std::fs::read_to_string(d.join("s/qrpglesrc/mine.txt")).unwrap() == "mine");
+        // That folder and those in it need no more questions. Others do.
+        let mut within = all.clone();
+        within["to"] = at("s/more").into();
+        assert!(ask(&mut r, "download_source", all).0 && ask(&mut r, "download_source", within).0);
+        assert!(d.join("s/more/qrpglesrc/locked.rpgle").is_file());
+        // Files come byte for byte, without those that are hidden.
+        let h = send(&mut r, "download_files", json!({ "from": "/home/demo/exports/history.log", "to": at("f") }));
+        asked(&mut r);
+        r.click("Allow");
+        let (ok, t) = answer(&mut r, h);
+        assert!(ok && t.starts_with("Copied 1 file to "), "{t}");
+        assert!(std::fs::metadata(d.join("f/history.log")).unwrap().len() == 100_000);
+        crate::demo::folder("/home/demo/ai-copy");
+        assert!(ask(&mut r, "download_files", json!({ "from": "/home/demo/ai-copy", "to": at("f") })).1.starts_with("There's nothing to copy"));
+        for (p, t) in [("web/a.js", "let a;\n"), ("web/.env", "x"), ("b.txt", ""), ("node_modules/c.js", "x")] { assert!(ask(&mut r, "write_file", json!({ "path": format!("/home/demo/ai-copy/{p}"), "text": t })).0, "{p}"); }
+        let h = send(&mut r, "download_files", json!({ "from": "/home/demo/ai-copy", "to": at("f") }));
+        asked(&mut r);
+        r.shot("ai-download-files");
+        r.click("Allow");
+        let (ok, t) = answer(&mut r, h);
+        assert!(ok && t.starts_with("Copied 2 files to ") && t.ends_with("Left out: 2 hidden files, links or node_modules"), "{t}");
+        assert_eq!((std::fs::read(d.join("f/web/a.js")).unwrap(), std::fs::read(d.join("f/b.txt")).unwrap()), (b"let a;\n".to_vec(), vec![]));
+        assert!(!d.join("f/web/.env").exists() && !d.join("f/node_modules").exists());
+        let log: Vec<&str> = r.app.remote.ai.log.iter().map(|l| l.1.as_str()).collect();
+        assert!(log[0].starts_with("Demo: Copy 2 files (7 bytes) from /home/demo/ai-copy to "), "{log:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
     fn ports_are_added_and_kept() {
         let tab = |a: &App, i: usize| match &a.tabs[i].view { View::Ssh(t) => (t.live(), t.open_ports()), _ => panic!("not SSH") };
         let mut r = Rig::new();

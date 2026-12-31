@@ -11,8 +11,8 @@ const MOST: u64 = 2 << 20;
 /// The most characters of a file or a command's output to show.
 const SHOWN: usize = 40_000;
 /// The most that can be copied at once.
-const FILES: usize = 2_000;
-const BYTES: u64 = 200 << 20;
+pub(super) const FILES: usize = 2_000;
+pub(super) const BYTES: u64 = 200 << 20;
 
 fn no<T>(why: impl Into<String>) -> Result<T> { Err(Error::Host(why.into())) }
 
@@ -181,7 +181,7 @@ fn look(dir: &Path, under: &str, l: &mut Load) -> Said<()> {
     }
     Ok(())
 }
-fn amount(n: u64) -> String { if n < 1024 { format!("{n} bytes") } else if n < 1 << 20 { format!("{} KB", n >> 10) } else { format!("{:.1} MB", n as f64 / 1048576.0) } }
+pub(super) fn amount(n: u64) -> String { if n < 1024 { format!("{n} bytes") } else if n < 1 << 20 { format!("{} KB", n >> 10) } else { format!("{:.1} MB", n as f64 / 1048576.0) } }
 impl Load {
     /// What the user is asked, starting with a line that says it all.
     pub fn describe(&self, replace: bool) -> String {
@@ -212,6 +212,33 @@ pub fn upload(f: &mut Files, l: &Load, folders: &[String], replace: bool) -> Res
     }
     Ok(format!("Copied {n} files, {}, to {}{}", amount(size), l.to, if l.skipped > 0 { format!(". Left out {} links, .git or node_modules", l.skipped) } else { String::new() }))
 }
+
+/// The files to copy from a path: each one's full path, its name from there and
+/// its size. Also returns how many were left out: links, and what's hidden or made again.
+pub(super) fn under(f: &mut Files, from: &str, folders: &[String]) -> Result<(Vec<(String, String, u64)>, usize)> {
+    let mut w = walk(f, folders);
+    match w.find(from)? {
+        Some(e) if !e.directory => return if e.name.starts_with('.') { no(format!("{from} is a hidden file, so it isn't copied")) } else { Ok((vec![(from.into(), e.name, e.size)], 0)) },
+        None if home(from, folders).is_some_and(|h| h.len() < from.len()) => return no(format!("{from} isn't there")),
+        _ => {}
+    }
+    let (mut out, mut skipped, mut dirs, mut size) = (vec![], 0, vec![String::new()], 0);
+    let mut looked = 0;
+    while let Some(d) = dirs.pop() {
+        looked += 1;
+        for e in w.at(format!("{from}/{d}").trim_end_matches('/'))? {
+            if e.link || e.name.starts_with('.') || e.name == "node_modules" { skipped += 1; continue; }
+            if e.directory { dirs.push(format!("{d}{}/", e.name)); continue; }
+            size += e.size;
+            out.push((format!("{from}/{d}{}", e.name), format!("{d}{}", e.name), e.size));
+        }
+        if looked + dirs.len() > FILES || out.len() > FILES || size > BYTES { return no(format!("That's too much to copy at once: over {FILES} files or folders, or {} MB", BYTES >> 20)); }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok((out, skipped))
+}
+/// Check that a file is still where it was found, and no link has been put in its way.
+pub(super) fn still(f: &mut Files, path: &str, folders: &[String]) -> Result<()> { match walk(f, folders).find(path)? { Some(e) if !e.directory => Ok(()), _ => no("it isn't there any more") } }
 
 /// Text as one word of a shell command.
 fn word(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
