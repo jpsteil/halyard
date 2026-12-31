@@ -14,6 +14,22 @@ pub(super) fn quoted(s: &str) -> String { format!("'{}'", s.replace('\'', "''"))
 pub fn sql(cl: &str) -> String { format!("CALL QSYS2.QCMDEXC({})", quoted(cl)) }
 pub fn run(d: &mut Database, cl: &str) -> Result<(), Failure> { d.run(&sql(cl), Kind::Call, 0, 0).map(|_| ()) }
 
+/// What the job log says about a command that just failed. The error itself is
+/// often no more than "Errors occurred in command".
+pub fn reasons(d: &mut Database, said: &str) -> String {
+    let q = "SELECT MESSAGE_ID, MESSAGE_TEXT FROM TABLE(QSYS2.JOBLOG_INFO('*')) X WHERE MESSAGE_TYPE IN ('DIAGNOSTIC', 'ESCAPE') ORDER BY ORDINAL_POSITION DESC FETCH FIRST 6 ROWS ONLY";
+    let Ok(v) = d.run(q, Kind::Query, 0, 6) else { return String::new() };
+    let mut out: Vec<String> = vec![];
+    for r in v.iter().filter_map(|o| match o { Outcome::Rows(r) => Some(&r.rows), _ => None }).flatten() {
+        let [id, text] = [0, 1].map(|i| r.get(i).map(|v| v.show().trim().to_string()).unwrap_or_default());
+        // CPF2104 is from putting the library list in order before the command.
+        if text.is_empty() || id == "CPF2104" || id.starts_with("SQL") || said.contains(&text) { continue; }
+        let line = format!("\n{id}: {text}");
+        if !out.contains(&line) { out.insert(0, line); }
+    }
+    out.concat()
+}
+
 /// Changes to a SPOOL file; `None` leaves something as it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Change { /// Library, if given, and output queue.

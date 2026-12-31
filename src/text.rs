@@ -10,10 +10,12 @@ pub fn encoding_name(ccsid: u16) -> &'static str { ENCODINGS.iter().find(|e| e.0
 /// Windows-1252 from 0x80 to 0x9F. Elsewhere it matches Unicode.
 const C1: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
 
+/// Bytes as Windows-1252, which can read anything.
+pub fn windows(b: &[u8]) -> String { let high: Vec<char> = C1.chars().collect(); b.iter().map(|&b| if (0x80..0xA0).contains(&b) { high[b as usize - 0x80] } else { b as char }).collect() }
 fn decode(b: &[u8], ccsid: u16) -> Option<String> {
     Some(match ccsid {
         UTF8 => String::from_utf8(b.to_vec()).ok()?,
-        WINDOWS => { let high: Vec<char> = C1.chars().collect(); b.iter().map(|&b| if (0x80..0xA0).contains(&b) { high[b as usize - 0x80] } else { b as char }).collect() }
+        WINDOWS => windows(b),
         n => ebcdic::decode_ccsid(b, n),
     })
 }

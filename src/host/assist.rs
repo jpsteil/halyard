@@ -1,5 +1,5 @@
 //! What an AI tool can have done on a system. Whether it may is settled before this.
-use super::{command, compile::{self, Ran}, database::{Database, Failure, Outcome, Rows, Value}, source::{self, Item, Member, Source}};
+use super::{command, compile::{self, Ran}, database::{Database, Failure, Outcome, Rows, Value}, files::Files, ifs, source::{self, Item, Member, Source}};
 use crate::{net::{Error, Result}, sql};
 use sha2::{Digest, Sha256};
 
@@ -15,6 +15,14 @@ pub enum Work {
     Compile(Member, String, Option<String>, Vec<String>, bool),
     Sql(String, usize),
     Command(String, Vec<String>),
+    /// For files, the folders they have to be in.
+    ListFiles(String, Vec<String>),
+    ReadFile(String, Vec<String>, usize, usize),
+    /// Text, and the version it replaces.
+    WriteFile(String, Vec<String>, String, Option<String>),
+    Upload(ifs::Load, Vec<String>, bool),
+    /// A command, and the folder to start in.
+    Shell(String, Option<String>),
 }
 fn no<T>(why: impl Into<String>) -> Result<T> { Err(Error::Host(why.into())) }
 fn plain(e: Failure) -> Error {
@@ -29,7 +37,7 @@ fn version(text: &str) -> String { Sha256::digest(text.as_bytes()).iter().take(8
 fn tidy(text: &str) -> String { let t = text.replace("\r\n", "\n"); t.strip_suffix('\n').unwrap_or(&t).split('\n').map(str::trim_end).collect::<Vec<_>>().join("\n") }
 
 /// Do it. `quick` is a connection kept for reading; anything else gets one of its own.
-pub fn run(w: Work, quick: &mut Option<Database>, connect: &dyn Fn() -> Result<Database>) -> Result<String> {
+pub fn run(w: Work, quick: &mut Option<Database>, connect: &dyn Fn() -> Result<Database>, files: &dyn Fn() -> Result<Files>) -> Result<String> {
     let mut reading = |f: &dyn Fn(&mut Database) -> Result<String>| {
         let old = quick.is_some();
         if !old { *quick = Some(connect()?); }
@@ -124,9 +132,20 @@ pub fn run(w: Work, quick: &mut Option<Database>, connect: &dyn Fn() -> Result<D
         Work::Command(cl, libraries) => {
             let mut d = connect()?;
             compile::look_in(&mut d, &libraries)?;
-            command::run(&mut d, &cl).map_err(plain)?;
+            if let Err(e) = command::run(&mut d, &cl) {
+                let link = matches!(e, Failure::Link(_));
+                let e = plain(e);
+                if link { return Err(e); }
+                let t = e.to_string();
+                return no(format!("{t}{}", command::reasons(&mut d, &t)));
+            }
             Ok("The command ended normally".into())
         }
+        Work::ListFiles(p, may) => ifs::list(&mut files()?, &p, &may),
+        Work::ReadFile(p, may, from, lines) => ifs::read(&mut files()?, &p, &may, from, lines, version),
+        Work::WriteFile(p, may, text, was) => ifs::write(&mut files()?, &p, &may, &text, was.as_deref(), version),
+        Work::Upload(l, may, replace) => ifs::upload(&mut files()?, &l, &may, replace),
+        Work::Shell(c, folder) => ifs::shell(&mut connect()?, files, &c, folder.as_deref()),
     }
 }
 /// Rows as JSON, short enough for an AI tool to take in.

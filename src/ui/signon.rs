@@ -23,11 +23,14 @@ impl Grant {
     pub fn using<T>(&self, connect: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
         if !self.live() { return Err(Error::Refused("The system turned this sign-on down. Sign on again".into())); }
         let r = connect();
-        if matches!(r, Err(Error::Refused(_))) { self.refused.store(true, Ordering::SeqCst); }
+        if matches!(r, Err(Error::Refused(_))) { self.refused.store(true, Ordering::SeqCst); self.secret.forget(); }
         r
     }
     /// The same sign-on, as a terminal gives it. Only once the system has accepted it.
     pub fn terminal(&self) -> Option<auth::Terminal> { Some(auth::Terminal { user: self.user.clone(), secret: self.secret.clone(), level: self.info.get().filter(|_| self.live())?.2.password_level }) }
+    /// Whether it still has the password itself.
+    pub fn plain(&self) -> bool { self.live() && self.secret.plain().is_some() }
+    pub fn secret(&self) -> Arc<Secret> { self.secret.clone() }
     /// Check this sign-on with the system, once for all tabs. Each server a tab
     /// goes on to use checks it again anyway.
     pub fn sign_on(&self, l: &Login) -> Result<SystemInfo, Error> {
@@ -46,20 +49,26 @@ pub struct Gate {
     /// Opened as someone else: neither shares its sign-on nor takes the shared one.
     pub private: bool,
     grant: Option<Arc<Grant>>,
+    /// Whether to hold on to the password itself, if that's to be asked.
+    pub keep: Option<bool>,
+    /// The user is signed on already, but only the scrambled password was kept.
+    pub again: bool,
     /// Signing on without having asked.
     quiet: bool, news: bool,
     /// The password level just learned, for the system's settings.
     pub level: Option<u8>,
 }
 impl Gate {
-    pub fn new(system: &System, private: bool) -> Gate { Gate { user: if private { String::new() } else { system.user.clone() }, password: blank(), private, grant: None, quiet: false, news: false, level: None } }
+    pub fn new(system: &System, private: bool) -> Gate { Gate { user: if private { String::new() } else { system.user.clone() }, password: blank(), private, grant: None, keep: None, again: false, quiet: false, news: false, level: None } }
     /// The sign-on that would be used if no password were typed.
     fn held(&self) -> Option<&Arc<Grant>> { self.grant.as_ref().filter(|g| g.live() && self.password.is_empty() && g.user.eq_ignore_ascii_case(self.user.trim())) }
     /// What to connect with: a typed password, else the sign-on already held.
     pub fn login(&mut self, s: &System) -> (Login, Arc<Grant>) {
         let held = self.held().cloned();
+        let keep = s.keep_password || self.keep.is_some();
         self.quiet = held.is_some();
-        let g = held.unwrap_or_else(|| Arc::new(Grant { user: self.user.trim().into(), secret: Arc::new(Secret::typed(std::mem::replace(&mut self.password, blank()))), refused: AtomicBool::new(false), info: OnceLock::new() }));
+        let secret = |p| { let s = Secret::typed(p); if keep { s.keeping() } else { s } };
+        let g = held.unwrap_or_else(|| Arc::new(Grant { user: self.user.trim().into(), secret: Arc::new(secret(std::mem::replace(&mut self.password, blank()))), refused: AtomicBool::new(false), info: OnceLock::new() }));
         self.grant = Some(g.clone());
         (Login { host: s.host.clone(), user: g.user.clone(), secret: g.secret.clone(), tls: s.tls, pin: s.pin.clone(), ports: s.host_ports(), level: s.level }, g)
     }
@@ -90,8 +99,13 @@ impl Gate {
                 return;
             }
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.heading(format!("Sign on to {}", system.title()));
-                theme::dim(ui, if self.private { format!("{why}, in this tab only") } else { why.into() });
+                if self.again {
+                    ui.heading("Enter your password for SSH");
+                    theme::dim(ui, format!("You're signed on to {}, but SSH needs the password itself and Halyard has kept only a scrambled form. {}", system.title(), if self.keep == Some(false) { "You'll be asked for each new SSH tab." } else { "After this, SSH opens without asking." }));
+                } else {
+                    ui.heading(format!("Sign on to {}", system.title()));
+                    theme::dim(ui, if self.private { format!("{why}, in this tab only") } else { why.into() });
+                }
                 ui.add_space(6.0);
                 let hint = if self.held().is_some() { "Leave empty to use your earlier sign-on" } else { "" };
                 let u = theme::field(ui, "User", &mut self.user, "", false);
@@ -99,11 +113,14 @@ impl Gate {
                 // Read Enter first: taking focus back would hide that it was just lost.
                 let enter = (u.lost_focus() || w.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui.memory(|m| m.focused().is_none()) { if self.user.is_empty() { u.request_focus() } else { w.request_focus() } }
+                if let Some(k) = &mut self.keep {
+                    ui.checkbox(k, "Keep my password in memory for SSH").on_hover_text("SSH needs the password itself, and Halyard normally keeps only a scrambled form. With this on, one sign-on opens SSH along with the other tabs. It's never saved, and is wiped when you sign off or close Halyard.");
+                }
                 if let Some(e) = error { ui.colored_label(p.bad, e); }
                 if !system.tls { theme::dim(ui, "This connection isn't encrypted. Your password is sent hashed, but file contents and query results cross the network in the clear."); }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    go = (ui.add_enabled_ui(!busy, |ui| primary(ui, "Sign on")).inner.clicked() || enter) && !busy;
+                    go = (ui.add_enabled_ui(!busy, |ui| primary(ui, if self.again { "Open SSH" } else { "Sign on" })).inner.clicked() || enter) && !busy;
                     if busy { ui.spinner(); }
                 });
                 // The box keeps what was typed for Undo, so make it forget.
@@ -223,7 +240,7 @@ mod tests {
         for level in [3, 2] { let (l, same) = gate.login(&System { level: Some(level), ..s.clone() }); assert!(Arc::ptr_eq(&g, &same) && g.sign_on(&l).is_ok()); }
     }
     #[test]
-    fn edits_keep_the_sign_on_only_for_the_same_place() {
+    fn editkeep_the_sign_on_only_for_the_same_place() {
         let (s, mut all) = (system("a"), Shared::default());
         all.heard(&s, &mut signed(&s, "JIM", false));
         let new = System { production: true, ..system("b") };

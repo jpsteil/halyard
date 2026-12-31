@@ -10,7 +10,7 @@ Choose **Add system** in the sidebar and enter its host name or IP address. Leav
 Click a system in the sidebar to see what you can open: **5250**, **SPOOL files**, **Files**, **Source** and **SQL**. Each one opens in its own tab. The toolbar buttons show their names when you point at them.
 
 ### Sign on
-You sign on once per system. SPOOL files, Files, Source and SQL share it until you choose Sign off or close Halyard. A refused password is never tried again by itself.
+You sign on once per system. SSH, SPOOL files, Files, Source and SQL share it until you choose Sign off or close Halyard. A refused password is never tried again by itself.
 
 Terminals show the system's own sign-on screen. To skip it, open the system's **Settings** and turn on **Sign on to terminals from Halyard**. The system decides whether to allow that, through its QRMTSIGN value. If it is set to \*REJECT the terminal is refused, so leave the option off there.
 
@@ -18,6 +18,8 @@ Terminals show the system's own sign-on screen. To skip it, open the system's **
 Many systems use a certificate they made themselves. The first time you connect, Halyard shows its fingerprint. Compare it with your administrator's before you trust it. Halyard then remembers it, and tells you if it ever changes.
 
 ### Tabs
+Click a tool under a system to open it. If it's open already, Halyard asks whether to go to that tab, the one furthest right if there are several, or to open another. It doesn't ask with **Double-click to open** turned on in Preferences, and always opens another. Tabs opened by an AI tool or as someone else don't count.
+
 The dot on a tab is coloured while it is connected or signed on, and grey when it isn't. Drag a tab by its name to move it. While a member or file is open in the editor, its tab is named after it; point at the name to see where it is. The **Manual** button at the top right opens this manual.
 
 ## 5250 terminal
@@ -59,6 +61,30 @@ To find out what a system uses, look at its system value QCHRID with DSPSYSVAL: 
 Each system has its own. Open its **Settings** in the sidebar and choose **Terminal colours**. The colour of its tab dot is there too.
 
 **Custom** begins with the colours of the theme the system uses, or of the set you had chosen, so you can change just one or two. **Start again from the theme** puts the theme's colours back.
+
+## SSH
+**SSH** under a system opens a shell there in a tab, for PASE commands, Git, Node.js and the like. The system must have its SSH server running (STRTCPSVR \*SSHD), and your user must be allowed to use it.
+
+The port is 22 unless you give another **SSH port** in the system's **Settings**. PUB400 uses 2222, which Halyard knows.
+
+### Signing on
+SSH needs your password itself, and Halyard normally keeps only a scrambled form of it. So the first SSH tab asks for it, even if you've signed on already. Leave **Keep my password in memory for SSH** ticked and later SSH tabs open without asking, with the same sign-on as everything else. The password is never saved, and is wiped when you sign off or close Halyard. You can turn this off in the system's **Settings**. Halyard can't use SSH key files.
+
+The first time, Halyard shows the server's key and asks whether to trust it. After that it stops, before sending your password, if the key is ever different. That can mean something is posing as your system, or only that SSH was set up again there, so ask before you trust the new key.
+
+### Using it
+Keys work as in other terminals, and full-screen programs such as `vi` do too.
+
+| To | Do this |
+| --- | --- |
+| Stop a program | Ctrl+C with nothing selected |
+| Copy | Select with the mouse, then Ctrl+C |
+| Paste | Ctrl+V |
+| Look back | The mouse wheel, or Shift+Page Up and Shift+Page Down, up to 5,000 lines |
+
+It uses the system's terminal colours and cursor, and its text size if you set one. Closing the tab ends the shell and what runs in it. Signing off leaves open shells open. AI tools can't see or use your SSH tabs.
+
+If accented characters look wrong, the shell isn't using UTF-8. Put `export LANG=EN_US.UTF-8` in the `.profile` file in your home folder.
 
 ## SPOOL files
 
@@ -239,7 +265,7 @@ A screen step waits for that title. Each hidden step takes the next value from t
 An AI tool on this computer, such as Claude Code, can write and compile programs through Halyard. It uses MCP, the usual way for such tools to reach other programs. It works with the sign-on you have open, and never sees your password.
 
 ### Setting it up
-1. In the system's **Settings**, name the **Libraries AI tools may change**. Without any, AI tools can't use the system at all.
+1. In the system's **Settings**, name the **Libraries AI tools may change**, the **IFS folders AI tools may use**, or both. Put commas between folders. With neither, AI tools can't use the system at all.
 2. In **Preferences, AI tools**, turn on **Let AI tools use Halyard**.
 3. Press **Copy command for Claude Code** and run it once in a terminal. Other tools need the address and token shown there.
 4. Sign on to the system, by opening **Source** for example, and leave Halyard open while the tool works.
@@ -249,14 +275,21 @@ Then ask for what you want: "Using Halyard, write an RPG program in MYLIB that l
 ### What it can do
 | | |
 | --- | --- |
-| Without asking | List and read source, run queries that only read, and write and compile source in the libraries you named |
-| Only if you allow it | Change data with SQL, run commands and programs, use a compile command of its own, and open a 5250 session |
+| Without asking | List and read source, run queries that only read, write and compile source in the libraries you named, and read and write files in the folders you named |
+| Only if you allow it | Change data with SQL, run CL and shell commands and programs, copy files from this computer, use a compile command of its own, and open a 5250 session |
 | Never | Use a production system, see your own 5250 sessions, or type on a screen that asks for a password |
 
 When it needs you to allow something, Halyard shows exactly what it wants to run. You can allow it once, or allow everything of that kind on that system until Halyard closes. A 5250 session it opens has **(AI)** on its tab, so you can watch. **Preferences, AI tools** lists its recent requests.
 
+### Files and shell commands
+In the folders you named, an AI tool can list, read and write files. A link in them isn't followed, since it could lead anywhere, and libraries can't be reached this way.
+
+It can also copy files there from this computer, such as a web application it has written. Halyard lists them first, so check that nothing private is among them, such as an .env file. It leaves out .git, node_modules and links.
+
+Shell commands run in bash if the system has it, using the sign-on you have open. They need Qshell and PASE on the system, but not SSH. The folders you named don't limit them: like a CL command, a shell command can do anything your profile can. Once started, one can't be stopped from Halyard.
+
 ### Staying safe
-Reading isn't limited to the libraries you named: it can read any source or data your user profile can, and what it reads goes to the AI service you use. Once you allow a program or a 5250 session, that can do anything your profile can. So the real protection is a separate user profile with authority only to what it needs: add the system to Halyard a second time under another name, sign on there with that profile, and name libraries only on that one.
+Reading isn't limited to the libraries you named: it can read any source or table your user profile can, and what it reads goes to the AI service you use. Once you allow a program or a 5250 session, that can do anything your profile can. So the real protection is a separate user profile with authority only to what it needs: add the system to Halyard a second time under another name, sign on there with that profile, and name libraries and folders only on that one.
 
 The token is like a password. AI tools have their own, which doesn't work for the REST API. A tool that can read the files on this computer could find the REST API's token in Halyard's settings, so leave the REST API off if you don't use it. Also check that the system's owner allows AI tools.
 
@@ -286,9 +319,10 @@ Your network must let these through to the system.
 | Files | 9473 | 8473 |
 | SPOOL files | 9474 | 8474 |
 | Sign-on | 9476 | 8476 |
+| SSH | 22, or the system's own | |
 
 ## Security and your settings
-Passwords are held in memory only, in scrambled form, and wiped when the last tab using them is done. A password typed on the system's own screen is never picked up. If a system later asks for a weaker password level, Halyard asks you before sending anything.
+Passwords are held in memory only, in scrambled form, and wiped when the last tab using them is done. For SSH the password itself is held too, if you choose so, until you sign off or close Halyard. The keys of SSH servers you trust are saved with the settings. A password typed on the system's own screen is never picked up. If a system later asks for a weaker password level, Halyard asks you before sending anything.
 
 Settings are kept in `~/.config/halyard`, or `%APPDATA%\Halyard` on Windows. The macros there hold the other text you typed while recording. The last 500 SQL statements for each system are there too, with any values typed in them. So are the names in the Recent lists, until you choose **Clear** there, and your library sets.
 

@@ -11,6 +11,7 @@ pub mod schema;
 mod search;
 mod signon;
 mod sql;
+mod ssh;
 mod terminal;
 pub mod theme;
 mod typing;
@@ -23,17 +24,22 @@ use hosts::{HostTab, Kind};
 use prefs::{Page, Prefs};
 use signon::{Gate, Shared};
 use sql::SqlTab;
+use ssh::{Learned, SshTab};
 use std::time::{Duration, Instant};
 use terminal::Terminal;
 use theme::{palette, primary};
 
-enum View { Terminal(Box<Terminal>), Host(Box<HostTab>), Sql(Box<SqlTab>) }
+enum View { Terminal(Box<Terminal>), Host(Box<HostTab>), Sql(Box<SqlTab>), Ssh(Box<SshTab>) }
 struct Tab { id: u64, view: View, /// Opened by an AI tool.
     ai: bool }
 impl Tab {
-    fn system(&self) -> &System { match &self.view { View::Terminal(t) => &t.system, View::Host(h) => &h.system, View::Sql(q) => &q.system } }
+    fn system(&self) -> &System { match &self.view { View::Terminal(t) => &t.system, View::Host(h) => &h.system, View::Sql(q) => &q.system, View::Ssh(t) => &t.system } }
+    /// What it shows; `None` is a 5250 terminal.
+    fn tool(&self) -> Option<Tool> { match &self.view { View::Terminal(_) => None, View::Host(h) => Some(match h.kind { Kind::Spool => Tool::Spool, Kind::Files => Tool::Files, Kind::Source => Tool::Source }), View::Sql(_) => Some(Tool::Sql), View::Ssh(_) => Some(Tool::Ssh) } }
+    /// Put the keyboard in it, if it's a terminal.
+    fn focus(&mut self) { match &mut self.view { View::Terminal(t) => t.focus(), View::Ssh(t) => t.focus(), _ => {} } }
     /// Connected, or for the tabs that reconnect by themselves, signed on.
-    fn live(&self) -> bool { match &self.view { View::Terminal(t) => t.live(), View::Host(h) => h.connected(), View::Sql(q) => q.connected() } }
+    fn live(&self) -> bool { match &self.view { View::Terminal(t) => t.live(), View::Host(h) => h.connected(), View::Sql(q) => q.connected(), View::Ssh(t) => t.live() } }
     /// What's open in it, in full.
     fn full(&self) -> Option<String> { match &self.view { View::Host(h) => h.editor.as_ref().map(|e| e.full()), _ => None } }
     fn label(&self) -> String {
@@ -44,12 +50,12 @@ impl Tab {
             let who = h.gate.user.trim().to_uppercase();
             return if h.gate.private && !who.is_empty() { format!("{n} - {} as {who}", h.system.title()) } else { format!("{n} - {}", h.system.title()) };
         }
-        let (system, what, gate) = match &self.view { View::Terminal(t) => return if self.ai { format!("{} (AI)", t.system.title()) } else { t.system.title().into() }, View::Host(h) => (&h.system, match h.kind { Kind::Spool => "SPOOL", Kind::Files => "files", Kind::Source => "source" }, &h.gate), View::Sql(q) => (&q.system, "SQL", &q.gate) };
+        let (system, what, gate) = match &self.view { View::Terminal(t) => return if self.ai { format!("{} (AI)", t.system.title()) } else { t.system.title().into() }, View::Host(h) => (&h.system, match h.kind { Kind::Spool => "SPOOL", Kind::Files => "files", Kind::Source => "source" }, &h.gate), View::Sql(q) => (&q.system, "SQL", &q.gate), View::Ssh(t) => (&t.system, "SSH", &t.entry.gate) };
         let who = gate.user.trim().to_uppercase();
         if gate.private && !who.is_empty() { format!("{} {what} as {who}", system.title()) } else { format!("{} {what}", system.title()) }
     }
     fn gate(&mut self) -> Option<(&System, &mut Gate)> {
-        match &mut self.view { View::Terminal(t) => t.gate(), View::Host(h) => Some((&h.system, &mut h.gate)), View::Sql(q) => Some((&q.system, &mut q.gate)) }
+        match &mut self.view { View::Terminal(t) => t.gate(), View::Host(h) => Some((&h.system, &mut h.gate)), View::Sql(q) => Some((&q.system, &mut q.gate)), View::Ssh(t) => Some((&t.system, &mut t.entry.gate)) }
     }
 }
 /// Something that would undo uncommitted changes, held back until the user says
@@ -60,18 +66,20 @@ struct Leaving { exit: Exit, /// Terminals in use that this closes, until the us
     chosen: Option<Vec<u64>>, /// Files and members that weren't saved can go.
     discard: bool }
 /// What a tab can show besides a terminal.
-#[derive(Clone, Copy)]
-enum Tool { Spool, Files, Source, Sql }
-const TOOLS: [(Tool, &str); 4] = [(Tool::Spool, "SPOOL files"), (Tool::Files, "Files"), (Tool::Source, "Source"), (Tool::Sql, "SQL")];
+#[derive(Clone, Copy, PartialEq)]
+enum Tool { Spool, Files, Source, Sql, Ssh }
+const TOOLS: [(Tool, &str); 5] = [(Tool::Ssh, "SSH"), (Tool::Spool, "SPOOL files"), (Tool::Files, "Files"), (Tool::Source, "Source"), (Tool::Sql, "SQL")];
 struct Editor { index: Option<usize>, draft: System, port: String, /// The libraries for AI tools, as typed.
-    ai: String, remove: bool, /// Showing how its terminals look, not how to connect.
+    ai: String, /// And their folders.
+    folders: String, ssh: String, remove: bool, /// Showing how its terminals look, not how to connect.
     look: bool }
 
 /// Made from docs/manual.md by tools/build-manual.py.
 const MANUAL: &[u8] = include_bytes!("../../docs/manual.pdf");
 pub struct App { cfg: Config, /// How opening the manual went.
     opening: Option<std::sync::mpsc::Receiver<Result<(), String>>>, tabs: Vec<Tab>, active: usize, next: u64, open: Option<usize>, shared: Shared, editor: Option<Editor>, prefs: Option<Prefs>, message: Option<String>,
-    leaving: Option<Leaving>, /// Nothing holds up closing the window any more.
+    leaving: Option<Leaving>, /// A tool was clicked that's open already, in this tab. `None` is a 5250 terminal.
+    another: Option<(System, Option<Tool>, u64)>, /// Nothing holds up closing the window any more.
     quitting: bool,
     /// The theme on show, which may be a system's own.
     themed: String,
@@ -91,14 +99,14 @@ impl App {
     fn make(ctx: &Context, demo: bool, sets: bool) -> App {
         let mut message = None;
         let cfg = if demo {
-            let system = crate::demo::start().map(|d| System { name: "Demo".into(), host: "127.0.0.1".into(), port: d.telnet, tls: false, user: "DEMO".into(), ports: Some(d.ports), ..Default::default() });
+            let system = crate::demo::start().map(|d| System { name: "Demo".into(), host: "127.0.0.1".into(), port: d.telnet, ssh_port: d.ssh, tls: false, user: "DEMO".into(), ports: Some(d.ports), ..Default::default() });
             Config { systems: system.into_iter().collect(), theme: "Dark".into(), terminal: config::TerminalSettings { macros: vec![crate::demo::example()], ..Default::default() }, temporary: true, ..Default::default() }
         } else {
             // An unreadable file is left alone rather than overwritten with defaults.
             Config::load().unwrap_or_else(|e| { message = Some(format!("Settings weren't loaded. {e}")); Config { temporary: true, ..Default::default() } })
         };
         theme::install(ctx, &cfg.theme);
-        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, opening: None, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, quitting: false, themed: String::new(), remote: Default::default(), updates: Default::default(), shown: None };
+        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, opening: None, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, another: None, quitting: false, themed: String::new(), remote: Default::default(), updates: Default::default(), shown: None };
         if !sets { return app; }
         for i in 0..app.cfg.sets.len() { if app.cfg.sets[i].start { app.open_set(i, ctx); } }
         app
@@ -109,7 +117,7 @@ impl App {
         for t in &set.tabs {
             let Some(s) = t.find(&self.cfg.systems).cloned() else { missing += 1; continue };
             match t.tool.as_str() {
-                "spool" => self.launch(&s, Tool::Spool, false, ctx), "files" => self.launch(&s, Tool::Files, false, ctx), "source" => self.launch(&s, Tool::Source, false, ctx), "sql" => self.launch(&s, Tool::Sql, false, ctx),
+                "spool" => self.launch(&s, Tool::Spool, false, ctx), "files" => self.launch(&s, Tool::Files, false, ctx), "source" => self.launch(&s, Tool::Source, false, ctx), "sql" => self.launch(&s, Tool::Sql, false, ctx), "ssh" => self.launch(&s, Tool::Ssh, false, ctx),
                 _ => self.add(View::Terminal(Box::new(Terminal::open(s, ctx)))),
             }
         }
@@ -118,7 +126,7 @@ impl App {
     }
     fn keep_set(&mut self, name: String) {
         let tabs = self.tabs.iter().map(|t| {
-            let (s, tool) = match &t.view { View::Terminal(v) => (&v.system, "5250"), View::Host(v) => (&v.system, match v.kind { Kind::Spool => "spool", Kind::Files => "files", Kind::Source => "source" }), View::Sql(v) => (&v.system, "sql") };
+            let (s, tool) = match &t.view { View::Terminal(v) => (&v.system, "5250"), View::Host(v) => (&v.system, match v.kind { Kind::Spool => "spool", Kind::Files => "files", Kind::Source => "source" }), View::Sql(v) => (&v.system, "sql"), View::Ssh(v) => (&v.system, "ssh") };
             SavedTab { system: s.name.clone(), host: s.host.clone(), port: s.port, tool: tool.into() }
         }).collect();
         match self.cfg.sets.iter_mut().find(|s| s.name == name) { Some(s) => s.tabs = tabs, None => self.cfg.sets.push(SessionSet { name, tabs, start: false }) }
@@ -149,10 +157,38 @@ impl App {
     fn launch(&mut self, s: &System, tool: Tool, private: bool, ctx: &Context) {
         let g = self.shared.get(s).filter(|_| !private);
         let view = match tool {
+            Tool::Ssh => { let mut t = SshTab::open(s.clone(), private); if let Some(g) = &g { t.offer(g, ctx); } View::Ssh(Box::new(t)) }
             Tool::Sql => { let mut t = SqlTab::open(s.clone(), !self.cfg.temporary, private, ctx); if let Some(g) = &g { t.offer(g); } View::Sql(Box::new(t)) }
             _ => { let mut t = HostTab::open(s.clone(), match tool { Tool::Spool => Kind::Spool, Tool::Source => Kind::Source, _ => Kind::Files }, !self.cfg.temporary, private, ctx); if let Some(g) = &g { t.offer(g); } View::Host(Box::new(t)) }
         };
         self.add(view);
+    }
+    fn fresh(&mut self, s: &System, tool: Option<Tool>, ctx: &Context) { match tool { Some(t) => self.launch(s, t, false, ctx), None => self.add(View::Terminal(Box::new(Terminal::open(s.clone(), ctx)))) } }
+    /// A tool was chosen in the sidebar. One click is easily made to get back to
+    /// a tab, so ask if there is one. AI tools' tabs and other users' don't count.
+    fn pick(&mut self, s: &System, tool: Option<Tool>, ctx: &Context) {
+        let open = self.tabs.iter_mut().rev().filter_map(|t| (t.tool() == tool && !t.ai && t.system().same_entry(s) && !t.gate().is_some_and(|(_, g)| g.private)).then_some(t.id)).next();
+        match open.filter(|_| !self.cfg.double_click) { Some(id) => self.another = Some((s.clone(), tool, id)), None => self.fresh(s, tool, ctx) }
+    }
+    fn another(&mut self, ctx: &Context) {
+        let Some((s, tool, id)) = self.another.take() else { return };
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let name = tool.map_or("5250", |t| TOOLS.iter().find(|x| x.0 == t).map_or("", |x| x.1));
+        let (mut go, mut new, mut no) = (false, false, false);
+        Modal::new(Id::unique("another")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading(format!("{name} is already open for {}", s.title()));
+            ui.label("Go to the open tab, or open another?");
+            ui.horizontal(|ui| {
+                go = primary(ui, "Go to open tab").on_hover_text(self.tabs[i].full().unwrap_or_else(|| self.tabs[i].label())).clicked();
+                new = ui.button("Open another").clicked();
+                no = ui.button("Cancel").clicked();
+            });
+            // A click beside it doesn't count, as the second of two would close it unread.
+            ui.input(|i| { go |= i.key_pressed(Key::Enter); no |= i.key_pressed(Key::Escape); });
+        });
+        if new { self.fresh(&s, tool, ctx); } else if go && !no { self.active = i; self.tabs[i].focus(); } else if !no { self.another = Some((s, tool, id)); return; }
+        ctx.request_repaint();
     }
     /// Tabs whose uncommitted changes this would undo.
     fn held(&self, exit: &Exit) -> Vec<usize> {
@@ -171,7 +207,7 @@ impl App {
     /// Terminals someone is signed on to that this would close.
     fn sessions(&self, exit: &Exit) -> Vec<String> {
         if self.cfg.close_unasked { return vec![]; }
-        self.tabs.iter().filter(|t| matches!(&t.view, View::Terminal(v) if v.in_use()) && match exit { Exit::Close(id) => t.id == *id, Exit::SignOff(_) => false, Exit::Quit => true }).map(Tab::label).collect()
+        self.tabs.iter().filter(|t| match &t.view { View::Terminal(v) => v.in_use(), View::Ssh(v) => v.live(), _ => false } && match exit { Exit::Close(id) => t.id == *id, Exit::SignOff(_) => false, Exit::Quit => true }).map(Tab::label).collect()
     }
     fn leave(&mut self, exit: Exit, ctx: &Context) { let sessions = self.sessions(&exit); if sessions.is_empty() && self.held(&exit).is_empty() && self.unsaved(&exit).is_empty() { self.go(exit, ctx); } else { self.leaving = Some(Leaving { exit, sessions, chosen: None, discard: false }); } }
     fn go(&mut self, exit: Exit, ctx: &Context) {
@@ -205,7 +241,7 @@ impl App {
             let m = Modal::new(Id::unique("sessions")).frame(theme::dialog(ctx)).show(ctx, |ui| {
                 ui.set_width(440.0);
                 ui.heading(if matches!(l.exit, Exit::Quit) { "Close Halyard?" } else { "Close this session?" });
-                ui.label(if l.sessions.len() == 1 { format!("The 5250 session {} looks signed on. Anything unfinished there may be lost.", l.sessions[0]) } else { format!("These 5250 sessions look signed on: {}. Anything unfinished there may be lost.", l.sessions.join(", ")) });
+                ui.label(if l.sessions.len() == 1 { format!("{} is still in use. Anything unfinished there may be lost.", l.sessions[0]) } else { format!("These are still in use: {}. Anything unfinished there may be lost.", l.sessions.join(", ")) });
                 ui.horizontal(|ui| { no = primary(ui, "Go back").clicked(); yes = ui.add(Button::new(RichText::new("Close anyway").color(palette(ctx).bad))).clicked(); });
             });
             if yes { l.sessions.clear(); }
@@ -249,9 +285,12 @@ impl App {
             match &mut t.view {
                 View::Host(h) => **h = HostTab::open(s.clone(), h.kind, !self.cfg.temporary, false, ctx),
                 View::Sql(q) => **q = q.signed_off(s.clone(), !self.cfg.temporary),
+                // It stays open, but can't be opened again without signing on.
+                View::Ssh(t) => t.signed_off(),
                 View::Terminal(_) => {}
             }
         }
+        if let Some(g) = self.shared.get(s) { g.secret().forget(); }
         self.shared.forget(s);
     }
     /// Share a sign-on made in one tab with the system's other tabs.
@@ -262,7 +301,7 @@ impl App {
             if self.shared.heard(&system, gate).is_none() { continue; }
             for t in &mut self.tabs {
                 let Some(g) = t.gate().and_then(|(s, _)| self.shared.get(s)) else { continue };
-                match &mut t.view { View::Host(h) => h.offer(&g), View::Sql(q) => q.offer(&g), View::Terminal(_) => {} }
+                match &mut t.view { View::Host(h) => h.offer(&g), View::Sql(q) => q.offer(&g), View::Terminal(_) | View::Ssh(_) => {} }
             }
         }
     }
@@ -273,7 +312,7 @@ impl App {
             let Some((host, level)) = self.tabs[i].gate().and_then(|(s, g)| Some((s.host.clone(), g.level.take()?))) else { continue };
             for s in self.cfg.systems.iter_mut().filter(|s| s.host.eq_ignore_ascii_case(&host) && s.level != Some(level)) { s.level = Some(level); changed = true; }
             for t in &mut self.tabs {
-                let s = match &mut t.view { View::Terminal(v) => &mut v.system, View::Host(v) => &mut v.system, View::Sql(v) => &mut v.system };
+                let s = match &mut t.view { View::Terminal(v) => &mut v.system, View::Host(v) => &mut v.system, View::Sql(v) => &mut v.system, View::Ssh(v) => &mut v.system };
                 if s.host.eq_ignore_ascii_case(&host) { s.level = Some(level); }
             }
         }
@@ -281,7 +320,7 @@ impl App {
     }
     fn edit(&mut self, index: Option<usize>) {
         let draft = index.map(|i| self.cfg.systems[i].clone()).unwrap_or_default();
-        self.editor = Some(Editor { index, port: draft.port.to_string(), ai: draft.ai.join(" "), draft, remove: false, look: false });
+        self.editor = Some(Editor { index, port: draft.port.to_string(), ai: draft.ai.join(" "), folders: draft.ai_folders.join(", "), ssh: if draft.ssh_port > 0 { draft.ssh_port.to_string() } else { String::new() }, draft, remove: false, look: false });
     }
     fn import(&mut self) {
         let found: Vec<System> = config::import().into_iter().filter(|s| !self.cfg.systems.iter().any(|x| x.host == s.host && x.port == s.port)).collect();
@@ -335,14 +374,14 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let ctx = ui.ctx().clone();
                 let r = theme::row(ui, &[theme::col("5250", 1.0)], false, false);
-                if self.opens(&r) { self.add(View::Terminal(Box::new(Terminal::open(s.clone(), &ctx)))); }
-                for (tool, name) in TOOLS { let r = theme::row(ui, &[theme::col(name, 1.0)], false, false); if self.opens(&r) { self.launch(&s, tool, false, &ctx); } }
+                if self.opens(&r) { self.pick(&s, None, &ctx); }
+                for (tool, name) in TOOLS { let r = theme::row(ui, &[theme::col(name, 1.0)], false, false); if self.opens(&r) { self.pick(&s, Some(tool), &ctx); } }
                 if let Some(g) = self.shared.get(&s) {
                     let who = format!("Signed on: {}", g.user.to_uppercase());
                     let r = theme::row(ui, &[Col { color: Some(p.dim), ..theme::col(&who, 1.0) }], false, false).on_hover_text("Sign off or use another user");
                     Popup::menu(&r).show(|ui| {
                         ui.set_min_width(220.0);
-                        if ui.button("Sign off").on_hover_text("Forgets the password and signs off this system's tabs. Open terminals and tabs opened as someone else stay.").clicked() { self.leave(Exit::SignOff(s.clone()), &ctx); }
+                        if ui.button("Sign off").on_hover_text("Forgets the password and signs off this system's tabs. Open terminals, SSH sessions and tabs opened as someone else stay.").clicked() { self.leave(Exit::SignOff(s.clone()), &ctx); }
                         ui.separator();
                         theme::dim(ui, "Open as someone else");
                         for (tool, name) in TOOLS { if ui.button(name).clicked() { self.launch(&s, tool, true, &ctx); } }
@@ -382,12 +421,12 @@ impl App {
                 let f = ui.scope_builder(UiBuilder::new().scope_id(Id::unique(("tab", self.tabs[i].id))), |ui| Frame::new().fill(if on { p.raised } else { Color32::TRANSPARENT }).corner_radius(6).inner_margin(Margin::symmetric(10, 2)).show(ui, |ui| {
                     let (r, h) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 3.5, if live { self.cfg.dot(self.tabs[i].system()).map_or(p.good, |c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)) } else { p.dim });
-                    h.on_hover_text(match (&self.tabs[i].view, live) { (View::Terminal(_), true) => "Connected", (View::Terminal(_), false) => "Not connected", (_, true) => "Signed on", (_, false) => "Not signed on" });
+                    h.on_hover_text(match (&self.tabs[i].view, live) { (View::Terminal(_) | View::Ssh(_), true) => "Connected", (View::Terminal(_) | View::Ssh(_), false) => "Not connected", (_, true) => "Signed on", (_, false) => "Not signed on" });
                     let t = RichText::new(self.tabs[i].label()).color(if on { p.text } else { p.dim });
                     let mut r = ui.add(Button::new(t).frame(false).sense(Sense::click_and_drag()));
                     if let Some(f) = self.tabs[i].full() { r = r.on_hover_text(f); }
                     if r.dragged() { ui.ctx().set_cursor_icon(CursorIcon::Grabbing); drag = r.interact_pointer_pos().map(|at| (i, at.x)); }
-                    if r.clicked() || r.drag_started() { self.active = i; if let View::Terminal(t) = &mut self.tabs[i].view { t.focus(); } }
+                    if r.clicked() || r.drag_started() { self.active = i; self.tabs[i].focus(); }
                     let waiting = matches!(&self.tabs[i].view, View::Sql(q) if q.holding());
                     if waiting { let (r, h) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover()); let long = matches!(&self.tabs[i].view, View::Sql(q) if q.waiting_long()); ui.painter().circle_filled(r.center(), 3.5, if long { p.bad } else { p.accent }); h.on_hover_text(if long { "Uncommitted changes have kept rows locked for over 5 minutes" } else { "Uncommitted changes" }); ui.ctx().request_repaint_after(std::time::Duration::from_secs(20)); }
                     if ui.add(Button::new(RichText::new("×").size(18.0).color(p.dim)).frame(false)).on_hover_text("Close tab").clicked() { close = Some(i); }
@@ -420,7 +459,7 @@ impl App {
         ui.spacing_mut().item_spacing.x = 14.0;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(t) = self.tabs.get_mut(self.active) {
-                match &mut t.view { View::Terminal(v) => v.status_right(ui), View::Host(v) => v.status_right(ui), View::Sql(v) => v.status_right(ui) }
+                match &mut t.view { View::Terminal(v) => v.status_right(ui), View::Host(v) => v.status_right(ui), View::Sql(v) => v.status_right(ui), View::Ssh(v) => v.status_right(ui) }
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 if let Some(m) = self.message.take() { self.shown = Some((m, Instant::now())); }
@@ -431,9 +470,9 @@ impl App {
                 }
                 match self.tabs.get_mut(self.active) {
                     Some(t) => {
-                        let system = match &t.view { View::Terminal(v) => v.system.title(), View::Host(v) => v.system.title(), View::Sql(v) => v.system.title() }.to_string();
+                        let system = match &t.view { View::Terminal(v) => v.system.title(), View::Host(v) => v.system.title(), View::Sql(v) => v.system.title(), View::Ssh(v) => v.system.title() }.to_string();
                         theme::status(ui, &system, p.text);
-                        match &mut t.view { View::Terminal(v) => v.status_left(ui), View::Host(v) => v.status_left(ui), View::Sql(v) => v.status_left(ui) }
+                        match &mut t.view { View::Terminal(v) => v.status_left(ui), View::Host(v) => v.status_left(ui), View::Sql(v) => v.status_left(ui), View::Ssh(v) => v.status_left(ui) }
                     }
                     None => {
                         let n = self.cfg.systems.len();
@@ -455,7 +494,7 @@ impl App {
                 if ui.button("Import existing sessions").clicked() { self.import(); }
             } else {
                 ui.heading("Nothing open");
-                theme::dim(ui, "Pick a system on the left to open a terminal, SPOOL files, files, source or SQL.");
+                theme::dim(ui, "Pick a system on the left to open a terminal, SSH, SPOOL files, files, source or SQL.");
             }
         });
     }
@@ -464,9 +503,10 @@ impl App {
         let Some(e) = &mut self.editor else { return };
         let p = palette(ctx);
         let (mut done, mut save, mut remove) = (false, false, false);
-        let ai = libraries(&e.ai);
+        let (ai, folders) = (libraries(&e.ai), crate::host::ifs::folders(&e.folders));
         let port = e.port.trim().parse::<u16>().ok().filter(|n| *n > 0);
-        let valid = !e.draft.host.trim().is_empty() && port.is_some() && e.draft.user.trim().chars().count() <= 10 && e.draft.device.trim().chars().count() <= 10 && ai.is_ok();
+        let ssh = if e.ssh.trim().is_empty() { Some(0) } else { e.ssh.trim().parse::<u16>().ok().filter(|n| *n > 0) };
+        let valid = !e.draft.host.trim().is_empty() && port.is_some() && ssh.is_some() && e.draft.user.trim().chars().count() <= 10 && e.draft.device.trim().chars().count() <= 10 && ai.is_ok() && folders.is_ok();
         let m = Modal::new(Id::unique("editor")).frame(theme::dialog(ctx)).show(ctx, |ui| {
             ui.set_width(660.0);
             ui.heading(if e.index.is_some() { "System settings" } else { "Add system" });
@@ -482,8 +522,10 @@ impl App {
                     theme::field(&mut c[0], "User", &mut e.draft.user, "Optional", false);
                     theme::field(&mut c[1], "Device name", &mut e.draft.device, "Assigned by the system", false);
                 });
-                ui.columns(2, |c| {
+                ui.columns(3, |c| {
                     theme::field(&mut c[0], "Terminal port", &mut e.port, "992", false);
+                    let usual = System { ssh_port: 0, host: e.draft.host.clone(), ..Default::default() }.ssh().to_string();
+                    theme::field(&mut c[2], "SSH port", &mut e.ssh, &usual, false);
                     c[1].spacing_mut().item_spacing.y = 4.0;
                     c[1].label(RichText::new("Terminal characters").small().color(p.dim));
                     c[1].spacing_mut().interact_size.y = 31.0;
@@ -494,13 +536,20 @@ impl App {
                     if e.draft.tls && e.port == "23" { e.port = "992".into(); } else if !e.draft.tls && e.port == "992" { e.port = "23".into(); }
                 }
                 if !e.draft.tls { ui.label(RichText::new("Without TLS, terminal passwords cross the network in the clear.").small().color(p.bad)); }
-                ui.checkbox(&mut e.draft.wide, "Allow 27 × 132 screens");
                 ui.checkbox(&mut e.draft.sign_on, "Sign on to terminals from Halyard").on_hover_text("One sign-on opens terminals along with SPOOL files, Files, Source and SQL. The system decides whether to allow it (QRMTSIGN). Most that don't will show their own sign-on screen, but one set to *REJECT refuses the terminal: turn this off for it.");
-                ui.checkbox(&mut e.draft.production, "Production system").on_hover_text("Ask before every SQL UPDATE, DELETE, MERGE, ALTER and DROP, and start SQL tabs with Auto-commit off");
+                ui.checkbox(&mut e.draft.keep_password, "Keep the password in memory for SSH").on_hover_text("SSH needs the password itself, and Halyard normally keeps only a scrambled form. With this on, one sign-on opens SSH along with the other tabs. It's never saved, and is wiped when you sign off or close Halyard.");
+                ui.columns(2, |c| {
+                    c[0].checkbox(&mut e.draft.production, "Production system").on_hover_text("Ask before every SQL UPDATE, DELETE, MERGE, ALTER and DROP, and start SQL tabs with Auto-commit off");
+                    c[1].checkbox(&mut e.draft.wide, "Allow 27 × 132 screens");
+                });
                 ui.add_space(4.0);
                 if e.draft.production { theme::dim(ui, "AI tools can't use a production system."); } else {
-                    theme::field(ui, "Libraries AI tools may change", &mut e.ai, "None, so they can't use this system", false);
-                    if let Err(w) = &ai { ui.colored_label(p.bad, w); }
+                    ui.columns(2, |c| {
+                        theme::field(&mut c[0], "Libraries AI tools may change", &mut e.ai, "None", false);
+                        theme::field(&mut c[1], "IFS folders AI tools may use", &mut e.folders, "None, or such as /home/me/app", false);
+                    });
+                    if let Some(w) = ai.as_ref().err().or(folders.as_ref().err()) { ui.colored_label(p.bad, w); }
+                    else if e.ai.trim().is_empty() && e.folders.trim().is_empty() { theme::dim(ui, "With neither, AI tools can't use this system."); }
                 }
             });
             ui.add_space(6.0);
@@ -519,16 +568,21 @@ impl App {
             let mut s = e.draft.clone();
             for v in [&mut s.host, &mut s.name, &mut s.user, &mut s.device] { *v = v.trim().to_string(); }
             s.port = port.unwrap_or(992);
-            s.ai = ai.unwrap_or_default();
+            s.ssh_port = ssh.unwrap_or(0);
+            // So does the key of an SSH server, along with its port.
+            if e.index.and_then(|i| self.cfg.systems.get(i)).is_some_and(|old| old.host != s.host || old.ssh() != s.ssh()) { s.ssh_key.clear(); }
+            (s.ai, s.ai_folders) = (ai.unwrap_or_default(), folders.unwrap_or_default());
             let i = e.index.unwrap_or(self.cfg.systems.len());
             // A trusted certificate and a password level belong to one host only.
             match self.cfg.systems.get(i) { Some(old) if old.host == s.host => s.level = old.level, Some(_) => { s.pin.clear(); s.level = None; } None => {} }
             // Open tabs follow the edit, so Reconnect uses the new settings.
             if let Some(old) = self.cfg.systems.get(i) {
+                if !s.keep_password && let Some(g) = self.shared.get(old) { g.secret().forget(); }
                 self.shared.edited(old, &s);
                 for t in &mut self.tabs {
                     match &mut t.view {
                         View::Terminal(v) if v.system.same_entry(old) => v.system = s.clone(),
+                        View::Ssh(v) if v.system.same_entry(old) => v.system = s.clone(),
                         View::Host(v) if v.system.same_entry(old) => v.update(&s),
                         View::Sql(v) if v.system.same_entry(old) => v.update(&s),
                         _ => {}
@@ -569,7 +623,7 @@ impl App {
         match hosts::no_outline(&ctx) { None => hosts::set_no_outline(&ctx, self.cfg.no_outline), Some(off) if off != self.cfg.no_outline => { self.cfg.no_outline = off; self.save(); } _ => {} }
         let p = palette(&ctx);
         // Take in background results first, so the bar and the view agree.
-        for t in &mut self.tabs { match &mut t.view { View::Host(h) => h.poll(), View::Sql(q) => q.poll(), View::Terminal(v) => { v.poll(&ctx); if let Some(g) = self.shared.get(&v.system) { v.offer(&g, &ctx); } } } }
+        for t in &mut self.tabs { match &mut t.view { View::Host(h) => h.poll(), View::Sql(q) => q.poll(), View::Terminal(v) => { v.poll(&ctx); if let Some(g) = self.shared.get(&v.system) { v.offer(&g, &ctx); } } View::Ssh(v) => { v.poll(&ctx); if let Some(g) = self.shared.get(&v.system) { v.offer(&g, &ctx); } } } }
         self.levels();
         self.share();
         for t in &mut self.tabs { if let View::Sql(q) = &mut t.view { q.blocked = self.leaving.is_some(); } }
@@ -581,7 +635,7 @@ impl App {
         Panel::top("tabs").exact_size(46.0).frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(10, 6))).show(ui, |ui| self.tab_strip(ui));
         CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
             let Some(t) = self.tabs.get_mut(self.active) else { return self.welcome(ui) };
-            let (pin, host) = ui.push_id(t.id, |ui| match &mut t.view { View::Terminal(v) => { let look = self.cfg.look(&v.system); (v.show(ui, &self.cfg.terminal, look), v.system.host.clone()) }, View::Host(v) => (v.show(ui), v.system.host.clone()), View::Sql(v) => (v.show(ui), v.system.host.clone()) }).inner;
+            let (pin, host) = ui.push_id(t.id, |ui| match &mut t.view { View::Terminal(v) => { let look = self.cfg.look(&v.system); (v.show(ui, &self.cfg.terminal, look), v.system.host.clone()) }, View::Host(v) => (v.show(ui), v.system.host.clone()), View::Sql(v) => (v.show(ui), v.system.host.clone()), View::Ssh(v) => { let look = self.cfg.look(&v.system); (v.show(ui, look), v.system.host.clone()) } }).inner;
             if let Some(f) = pin { for s in self.cfg.systems.iter_mut().filter(|s| s.host == host) { s.pin = f.clone(); } self.save(); }
         });
         let recorded: Vec<_> = self.tabs.iter_mut().filter_map(|t| match &mut t.view { View::Terminal(v) => v.recorded.take(), _ => None }).collect();
@@ -591,10 +645,19 @@ impl App {
             list.sort_by_key(|m| m.name.to_lowercase());
             self.save();
         }
+        for i in 0..self.tabs.len() {
+            let View::Ssh(v) = &mut self.tabs[i].view else { continue };
+            let (Some(l), at) = (v.learned.take(), v.system.clone()) else { continue };
+            for s in self.cfg.systems.iter_mut() {
+                match &l { Learned::Key(k) if s.host.eq_ignore_ascii_case(&at.host) && s.ssh() == at.ssh() => s.ssh_key = k.clone(), Learned::Keep if s.same_entry(&at) => s.keep_password = true, _ => {} }
+            }
+            self.save();
+        }
         self.editor(&ctx);
         self.preferences(&ctx);
         self.updates.dialog(&ctx);
         self.leaving(&ctx);
+        self.another(&ctx);
         self.questions(&ctx);
     }
 }
@@ -1599,6 +1662,213 @@ mod tests {
         r.shot("ai-preferences");
     }
     #[test]
+    fn an_ai_tool_uses_files_and_a_shell() {
+        use serde_json::json;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut r = Rig::new();
+        r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
+        // The settings name the folder. A path that isn't one can't be saved.
+        r.app.edit(Some(0));
+        r.app.editor.as_mut().unwrap().folders = "home/demo".into();
+        for _ in 0..6 { r.step(vec![]); }
+        r.o.find("\"home/demo\" can't be used: give the full path, starting with /");
+        r.app.editor.as_mut().unwrap().folders = "/home/demo/ai, /home/demo/exports".into();
+        for _ in 0..6 { r.step(vec![]); }
+        r.shot("ai-folders");
+        r.click("Save");
+        assert_eq!(r.app.cfg.systems[0].ai_folders, ["/home/demo/ai", "/home/demo/exports"]);
+        r.sign_on(Tool::Source);
+        let ask = |r: &mut Rig, name: &str, mut args: serde_json::Value| { args["system"] = "Demo".into(); let h = call(r, port, name, args); answer(r, h) };
+        let asked = |r: &mut Rig| { let until = Instant::now() + Duration::from_millis(1000); while Instant::now() < until { r.step(vec![]); std::thread::sleep(Duration::from_millis(10)); } };
+        // Files stay in the folders that were named.
+        for p in ["/home/demo/notes.txt", "/home/demo/ai/../notes.txt", "/home/demo/aide"] { assert!(!ask(&mut r, "read_file", json!({ "path": p })).0, "{p}"); }
+        assert!(ask(&mut r, "write_file", json!({ "path": "/home/demo/notes.txt", "text": "x" })).1.starts_with("You may only use files in these folders"));
+        assert!(ask(&mut r, "write_source", json!({ "library": "DEMOLIB", "file": "QRPGLESRC", "member": "X", "text": "x", "type": "RPGLE" })).1.starts_with("You may not change any library"));
+        assert!(ask(&mut r, "list_files", json!({ "path": "/home/demo/exports" })).1.contains("history.log  "));
+        // An empty folder is one, and can be copied into. A missing one says so.
+        assert!(ask(&mut r, "list_files", json!({ "path": "/home/demo/ai" })).1.contains("not found"));
+        crate::demo::folder("/home/demo/ai");
+        assert_eq!(ask(&mut r, "list_files", json!({ "path": "/home/demo/ai" })), (true, "/home/demo/ai is empty".into()));
+        assert!(ask(&mut r, "list_files", json!({ "path": "/home/demo/ai/none" })).1.contains("isn't there"));
+        // One is made with its folders, and replaced only by someone who has seen it.
+        let (ok, t) = ask(&mut r, "write_file", json!({ "path": "/home/demo/ai/web/app.js", "text": "let a = 1;\nlet b = 2;\n" }));
+        assert!(ok && t.starts_with("Created /home/demo/ai/web/app.js, version "), "{t}");
+        assert_eq!(ask(&mut r, "list_files", json!({ "path": "/home/demo/ai" })).1, "web/");
+        assert!(ask(&mut r, "write_file", json!({ "path": "/home/demo/ai/web/app.js", "text": "x" })).1.contains("is there already"));
+        assert!(ask(&mut r, "write_file", json!({ "path": "/home/demo/ai/web/app.js", "text": "x", "version": "0" })).1.contains("has changed since"));
+        let (ok, t) = ask(&mut r, "read_file", json!({ "path": "/home/demo/ai/web/app.js", "from": 2, "lines": 1 }));
+        assert!(ok && t.contains("UTF-8") && t.contains("3 lines, showing 2 to 2") && t.ends_with("\n\nlet b = 2;"), "{t}");
+        let version = t.split("version ").nth(1).unwrap().split(',').next().unwrap().to_string();
+        assert!(ask(&mut r, "write_file", json!({ "path": "/home/demo/ai/web/app.js", "text": "let a = 3;\n", "version": version })).0);
+        assert!(ask(&mut r, "read_file", json!({ "path": "/home/demo/ai/web/app.js" })).1.ends_with("let a = 3;\n"));
+        let (ok, t) = ask(&mut r, "read_file", json!({ "path": "/home/demo/exports/history.log" }));
+        assert!(ok && t.contains("showing 1 to 4000"), "{}", &t[..100]);
+        // A link could lead anywhere, so it isn't followed.
+        assert!(ask(&mut r, "write_file", json!({ "path": "/home/demo/ai/web/shortcut", "text": "x" })).0);
+        for (n, a) in [("read_file", json!({ "path": "/home/demo/ai/web/shortcut" })), ("write_file", json!({ "path": "/home/demo/ai/web/shortcut/a.js", "text": "x" })), ("list_files", json!({ "path": "/home/demo/ai/web/shortcut" }))] { assert!(ask(&mut r, n, a).1.contains("is a link, so it isn't followed"), "{n}"); }
+        // Copying from this computer is shown first.
+        let d = std::env::temp_dir().join(format!("halyard-upload-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        for (n, b) in [("app.js", &b"new"[..]), ("lib/logo.png", &[0, 255, 1]), ("package.json", b"{}")] { std::fs::write(d.join(n), b).unwrap(); }
+        let send = json!({ "system": "Demo", "from": d.to_str().unwrap(), "to": "/home/demo/ai/web" });
+        assert!(!ask(&mut r, "upload_files", json!({ "from": d.to_str().unwrap(), "to": "/home/demo" })).0);
+        let h = call(&mut r, port, "upload_files", send.clone());
+        asked(&mut r);
+        r.shot("ai-upload");
+        r.click("Allow");
+        assert_eq!(answer(&mut r, h), (false, "Nothing was copied. Already there: /home/demo/ai/web/app.js. Send replace as true to replace them".into()));
+        let mut again = send;
+        again["replace"] = true.into();
+        let h = call(&mut r, port, "upload_files", again);
+        asked(&mut r);
+        r.click("Allow");
+        assert_eq!(answer(&mut r, h), (true, "Copied 3 files, 8 bytes, to /home/demo/ai/web".into()));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(ask(&mut r, "list_files", json!({ "path": "/home/demo/ai/web" })).1, "lib/\napp.js  3 bytes\npackage.json  2 bytes\nshortcut  link");
+        assert!(ask(&mut r, "read_file", json!({ "path": "/home/demo/ai/web/lib/logo.png" })).1.contains("isn't a plain text file"));
+        // So is every shell command. It leaves nothing behind.
+        let h = call(&mut r, port, "run_shell", json!({ "system": "Demo", "command": "npm install\necho \"it's done\"", "folder": "/home/demo/ai/web" }));
+        asked(&mut r);
+        assert!(!h.is_finished());
+        r.shot("ai-shell");
+        r.click("Allow");
+        assert_eq!(answer(&mut r, h), (true, "Exit code 0\n\nThe demo was asked to run:\nnpm install\necho \"it's done\"".into()));
+        let h = call(&mut r, port, "run_shell", json!({ "system": "Demo", "command": "exit 3" }));
+        asked(&mut r);
+        r.click("Allow");
+        let (ok, t) = answer(&mut r, h);
+        assert!(!ok && t.starts_with("Exit code 3"), "{t}");
+        let h = call(&mut r, port, "run_shell", json!({ "system": "Demo", "command": "rm -rf ~" }));
+        asked(&mut r);
+        r.click("Don't allow");
+        assert!(answer(&mut r, h).1.starts_with("The user didn't allow this"));
+        // A command that fails says why, from the job log.
+        let h = call(&mut r, port, "run_command", json!({ "system": "Demo", "command": "FROB NOSUCH(1)" }));
+        asked(&mut r);
+        r.click("Allow");
+        let (ok, t) = answer(&mut r, h);
+        assert!(!ok && t.ends_with("\nCPD0043: Keyword NOSUCH not valid for this command.\nCPF0006: Errors occurred in command.") && !t.contains("CPF2104"), "{t}");
+        let log: Vec<&str> = r.app.remote.ai.log.iter().map(|l| l.1.as_str()).collect();
+        assert!(log[1].ends_with("Not allowed: rm -rf ~ In your home folder") && log.iter().any(|l| l.contains("Demo: Copy 3 files (8 bytes) from ")), "{log:?}");
+        assert!(!crate::demo::leftovers());
+    }
+    #[test]
+    fn a_tool_that_is_open_can_be_gone_back_to() {
+        let mut r = Rig::new();
+        let ctx = r.o.ctx.clone();
+        let s = r.app.cfg.systems[0].clone();
+        let dialog = |r: &mut Rig| for _ in 0..6 { r.step(vec![]); };
+        r.step(vec![]);
+        r.click("SQL");
+        assert!(r.app.another.is_none() && r.app.tabs.len() == 1);
+        // Neither another tool, another user's tab nor an AI tool's counts.
+        r.click("5250");
+        r.app.tabs[1].ai = true;
+        r.click("5250");
+        r.app.launch(&s, Tool::Files, true, &ctx);
+        r.click("Files");
+        assert!(r.app.another.is_none() && r.app.tabs.len() == 5);
+        // Two of a kind: the one furthest right is gone to.
+        r.click("SQL");
+        dialog(&mut r);
+        r.shot("already-open");
+        r.click("Open another");
+        assert_eq!((r.app.tabs.len(), r.app.active), (6, 5));
+        r.app.active = 1;
+        r.click("SQL");
+        dialog(&mut r);
+        // The second click of two, beside the question.
+        let pos = pos2(600.0, 700.0);
+        for pressed in [true, false] { r.step(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]); }
+        assert!(r.app.another.is_some());
+        r.click("Go to open tab");
+        assert_eq!((r.app.tabs.len(), r.app.active), (6, 5));
+        r.app.active = 1;
+        r.click("SQL");
+        dialog(&mut r);
+        r.key(Key::Escape);
+        assert_eq!((r.app.tabs.len(), r.app.active, r.app.another.is_none()), (6, 1, true));
+        // Two clicks are meant, so they open another at once.
+        r.app.cfg.double_click = true;
+        r.app.pick(&s, Some(Tool::Sql), &ctx);
+        assert!(r.app.another.is_none() && r.app.tabs.len() == 7);
+    }
+    #[test]
+    fn ssh_opens_a_shell_in_a_tab() {
+        let tab = |a: &App, i: usize| match &a.tabs[i].view { View::Ssh(t) => (t.live(), t.text()), _ => panic!("not SSH") };
+        let mut r = Rig::new();
+        let ctx = r.o.ctx.clone();
+        // Signed on already, but only the scrambled password was kept.
+        r.sign_on(Tool::Files);
+        r.click("SSH");
+        for _ in 0..3 { r.step(vec![]); }
+        r.shot("ssh-sign-on");
+        r.o.find("Enter your password for SSH");
+        r.click("Keep my password in memory for SSH");
+        r.shot("ssh-each-time");
+        r.click("Keep my password in memory for SSH");
+        r.click("Password");
+        assert!(!tab(&r.app, 1).0);
+        r.step(vec![Event::Text("secret".into())]);
+        r.key(Key::Enter);
+        r.until("asks about the key", |a| matches!(&a.tabs[1].view, View::Ssh(t) if t.asking()));
+        r.step(vec![]);
+        r.shot("ssh-key");
+        r.click("Trust this key");
+        r.until("a shell", |a| tab(a, 1).1.contains("Type help"));
+        let s = r.app.cfg.systems[0].clone();
+        assert!(s.keep_password && s.ssh_key.starts_with("ssh-ed25519 SHA256:"));
+        assert_eq!(r.app.tabs[1].label(), "Demo SSH");
+        // Typing, keys and what programs draw.
+        for c in ["ls", "size"] { r.step(vec![Event::Text(c.into())]); r.key(Key::Enter); }
+        r.until("an answer", |a| tab(a, 1).1.contains(" columns"));
+        r.step(vec![Event::Text("nosuch".into())]);
+        r.shot("ssh");
+        r.step(vec![Event::Copy]);
+        r.until("Ctrl+C", |a| tab(a, 1).1.contains("nosuch^C"));
+        r.step(vec![Event::Paste("lines\n".into())]);
+        r.until("a paste", |a| tab(a, 1).1.contains("line 200"));
+        for pressed in [true, false] { r.step(vec![Event::Key { key: Key::PageUp, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT }]); }
+        assert!(!tab(&r.app, 1).1.contains("line 200") && tab(&r.app, 1).1.contains("line 1"));
+        r.shot("ssh-scrolled");
+        r.step(vec![Event::Text("full".into())]);
+        r.key(Key::Enter);
+        r.until("a full-screen program", |a| tab(a, 1).1.trim() == "A full-screen program");
+        // Another opens without asking anything.
+        r.app.launch(&s, Tool::Ssh, false, &ctx);
+        r.until("a second shell", |a| tab(a, 2).1.contains("Type help"));
+        // Closing one that's in use asks first.
+        let id = r.app.tabs[2].id;
+        r.app.leave(Exit::Close(id), &ctx);
+        assert!(r.app.leaving.take().is_some_and(|l| l.sessions == ["Demo SSH"]));
+        r.step(vec![Event::Text("exit".into())]);
+        r.key(Key::Enter);
+        r.until("the end", |a| !tab(a, 2).0);
+        for _ in 0..3 { r.step(vec![]); }
+        r.shot("ssh-ended");
+        r.click("Reconnect");
+        r.until("a shell again", |a| tab(a, 2).0);
+        // Another key stops it, and signing off forgets the password but leaves shells open.
+        r.app.cfg.systems[0].ssh_key = "ssh-ed25519 SHA256:other".into();
+        let s = r.app.cfg.systems[0].clone();
+        r.app.launch(&s, Tool::Ssh, false, &ctx);
+        r.until("a changed key", |a| matches!(&a.tabs[3].view, View::Ssh(t) if t.asking()));
+        r.step(vec![]);
+        r.shot("ssh-key-changed");
+        let g = r.app.shared.get(&s).unwrap();
+        assert!(g.plain());
+        r.app.sign_off(&s, &ctx);
+        assert!(!g.plain() && tab(&r.app, 1).0);
+        // The port has to be one, and another port means another key.
+        r.app.edit(Some(0));
+        r.app.editor.as_mut().unwrap().ssh = "2222".into();
+        for _ in 0..6 { r.step(vec![]); }
+        r.shot("ssh-settings");
+        r.click("Save");
+        assert_eq!((r.app.cfg.systems[0].ssh(), r.app.cfg.systems[0].ssh_key.as_str()), (2222, ""));
+        assert_eq!((System { host: "PUB400.COM".into(), ..Default::default() }.ssh(), System::default().ssh()), (2222, 22));
+    }
+    #[test]
     fn a_system_says_which_characters_its_terminals_use() {
         let mut r = Rig::new();
         r.app.edit(Some(0));
@@ -1678,6 +1948,18 @@ mod tests {
         let h = call(&mut r, port, "send_keys", json!({ "terminal": id, "steps": [{ "key": "tab" }] }));
         let (ok, t) = answer(&mut r, h);
         assert!(ok && t.starts_with("Cursor at row"), "{t}");
+        // An error stops everything but Reset, after which the rest can go on.
+        let fail = |r: &Rig| if let View::Terminal(t) = &r.app.tabs.iter().find(|t| t.id == id).unwrap().view { t.fail() };
+        fail(&r);
+        let h = call(&mut r, port, "send_keys", json!({ "terminal": id, "steps": [{ "key": "tab" }, { "key": "reset" }] }));
+        assert!(answer(&mut r, h).1.contains("the system reported an error"));
+        for steps in [json!([{ "key": "reset" }]), json!([{ "key": "reset" }, { "key": "tab" }]), json!([{ "key": "reset" }])] {
+            let h = call(&mut r, port, "send_keys", json!({ "terminal": id, "steps": steps }));
+            let (ok, t) = answer(&mut r, h);
+            assert!(ok && t.starts_with("Cursor at row"), "{t}");
+            if let View::Terminal(t) = &r.app.tabs.iter().find(|t| t.id == id).unwrap().view { let s = t.screen(); assert!(!s.locked && s.error.is_none()); }
+            if steps.as_array().unwrap().len() == 1 { fail(&r); }
+        }
         let h = call(&mut r, port, "screenshot", json!({ "terminal": id }));
         assert_eq!(answer(&mut r, h), (true, "image/png".into()));
         let h = call(&mut r, port, "close_terminal", json!({ "terminal": id }));

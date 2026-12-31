@@ -51,15 +51,24 @@ impl Files {
     }
 
     pub fn list(&mut self, dir: &str) -> Result<Vec<Entry>> {
+        let dir = dir.trim_end_matches('/');
+        let (mut out, mut rc) = self.find(&format!("{dir}/*"))?;
+        // Nothing matched: the folder is empty or isn't there, so look for the folder itself.
+        if rc == 2 && (dir.is_empty() || matches!(self.find(dir)?, (v, 0) if v.iter().any(|e| e.directory || e.link))) { rc = 0; }
+        if rc != 0 { return Err(failure(rc)); }
+        out.sort_by_key(|e| (!e.directory, e.name.to_lowercase()));
+        Ok(out)
+    }
+    /// What matches a path, whose last part may be `*`, and the code it ended with if that wasn't success.
+    fn find(&mut self, pattern: &str) -> Result<(Vec<Entry>, u16)> {
         let mut t = vec![0u8; 20];
         t[6..8].copy_from_slice(&UNICODE.to_be_bytes());
         t[8..12].copy_from_slice(&1u32.to_be_bytes());
         t[14..16].copy_from_slice(&0xFFFFu16.to_be_bytes());
         t[16..18].copy_from_slice(&0x0101u16.to_be_bytes());
-        let pattern = format!("{}/*", dir.trim_end_matches('/'));
-        Packet::new(FILE, 0x000A, &t).section(0x0002, &utf16(&pattern)).send(&mut self.s)?;
+        Packet::new(FILE, 0x000A, &t).section(0x0002, &utf16(pattern)).send(&mut self.s)?;
         let (mut out, mut held) = (vec![], 0);
-        let mut failed = None;
+        let mut failed = 0;
         loop {
             let r = Packet::receive(&mut self.s)?;
             match r.id() {
@@ -68,14 +77,12 @@ impl Files {
                     if held > MOST { return Err(Error::Protocol("a folder listing too large to hold in memory".into())); }
                     out.push(e)
                 },
-                0x8001 => match r.u16(22)? { 0 | 18 => {} rc => failed = Some(failure(rc)) },
+                0x8001 => match r.u16(22)? { 0 | 18 => {} rc => failed = rc },
                 id => return Err(Error::Protocol(format!("file reply {id:04X}"))),
             }
             if r.u16(20)? == 0 { break; }
         }
-        if let Some(e) = failed { return Err(e); }
-        out.sort_by_key(|e| (!e.directory, e.name.to_lowercase()));
-        Ok(out)
+        Ok((out, failed))
     }
     fn entry(&self, r: &Packet) -> Result<Option<Entry>> {
         let sections = r.sections();

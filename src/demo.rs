@@ -7,7 +7,7 @@ use crate::term::{stream::record, telnet::frame};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-pub struct Demo { pub telnet: u16, pub ports: Ports }
+pub struct Demo { pub telnet: u16, pub ssh: u16, pub ports: Ports }
 
 fn serve(f: impl Fn(TcpStream) -> Option<()> + Send + Sync + Copy + 'static) -> std::io::Result<u16> {
     let l = TcpListener::bind(("127.0.0.1", 0))?;
@@ -17,7 +17,92 @@ fn serve(f: impl Fn(TcpStream) -> Option<()> + Send + Sync + Copy + 'static) -> 
 }
 
 pub fn start() -> std::io::Result<Demo> {
-    Ok(Demo { telnet: serve(terminal)?, ports: Ports { signon: serve(sign_on)?, file: serve(files)?, print: serve(print)?, database: serve(database)? } })
+    Ok(Demo { telnet: serve(terminal)?, ssh: serve(shell)?, ports: Ports { signon: serve(sign_on)?, file: serve(files)?, print: serve(print)?, database: serve(database)? } })
+}
+
+// ---- SSH ------------------------------------------------------------------
+
+/// A shell with a few commands of its own. Nothing is really run.
+struct Shell { user: String, line: String, size: (u32, u32), /// Letters typed that weren't kept.
+    long: usize }
+/// The same for as long as the demo is open.
+fn host_key() -> Option<russh::keys::PrivateKey> {
+    static SEED: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let seed = SEED.get_or_init(|| { let mut b = [0; 32]; let _ = getrandom::fill(&mut b); b });
+    russh::keys::PrivateKey::new(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(seed).into(), "").ok()
+}
+fn shell(s: TcpStream) -> Option<()> {
+    s.set_nonblocking(true).ok()?;
+    let mut config = russh::server::Config::default();
+    (config.keys, config.auth_rejection_time) = (vec![host_key()?], std::time::Duration::ZERO);
+    tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?.block_on(async {
+        let h = Shell { user: String::new(), line: String::new(), size: (0, 0), long: 0 };
+        russh::server::run_stream(std::sync::Arc::new(config), tokio::net::TcpStream::from_std(s).ok()?, h).await.ok()?.await.ok()
+    })
+}
+use russh::{server::{Auth, Msg, Response, Session}, Channel, ChannelId, MethodKind, MethodSet, Pty};
+type Went<T> = Result<T, russh::Error>;
+fn reject(m: MethodKind) -> Auth { Auth::Reject { proceed_with_methods: Some(MethodSet::from(&[m][..])), partial_success: false } }
+impl Shell {
+    fn way(&self) -> MethodKind { match self.user.as_str() { "prompts" | "codes" => MethodKind::KeyboardInteractive, "keys" => MethodKind::PublicKey, _ => MethodKind::Password } }
+    fn enter(&mut self) -> (String, Option<u32>) {
+        let l = std::mem::take(&mut self.line);
+        let long = std::mem::take(&mut self.long);
+        let out = match l.trim() {
+            _ if long > 0 => format!("{} letters\r\n", l.len() + long),
+            "" => String::new(),
+            "size" => format!("{} rows, {} columns\r\n", self.size.0, self.size.1),
+            "where" => "\x1b[6n".into(),
+            "ls" => "\x1b[1;34mbin\x1b[0m  \x1b[1;34mweb\x1b[0m  \x1b[32mstart.sh\x1b[0m  notes.txt  \x1b[31mold.tar.gz\x1b[0m\r\n".into(),
+            "lines" => (1..=200).map(|n| format!("line {n}\r\n")).collect(),
+            "full" => "\x1b[?1049h\x1b[2J\x1b[H\x1b[7m A full-screen program \x1b[0m".into(),
+            "help" => "This is a pretend shell. It knows ls, size, lines, full and exit.\r\n".into(),
+            x if x == "exit" || x.starts_with("exit ") => return ("logout\r\n".into(), Some(x[4..].trim().parse().unwrap_or(0))),
+            x => format!("{}: not found. Try help.\r\n", x.split(' ').next().unwrap_or(x)),
+        };
+        (if l.trim() == "full" || l.trim() == "where" { out } else { out + "$ " }, None)
+    }
+}
+impl russh::server::Handler for Shell {
+    type Error = russh::Error;
+    async fn auth_none(&mut self, user: &str) -> Went<Auth> { self.user = user.into(); Ok(reject(self.way())) }
+    async fn auth_password(&mut self, _: &str, p: &str) -> Went<Auth> { Ok(if p == "wrong" { reject(self.way()) } else { Auth::Accept }) }
+    async fn auth_keyboard_interactive<'a>(&'a mut self, _: &str, _: &str, r: Option<Response<'a>>) -> Went<Auth> {
+        let Some(mut r) = r else {
+            let p = if self.user == "codes" { ("Code: ".into(), true) } else { ("Password: ".into(), false) };
+            return Ok(Auth::Partial { name: "".into(), instructions: "".into(), prompts: vec![p].into() });
+        };
+        Ok(if r.next().is_some_and(|b| b.as_ref() == b"wrong") { reject(self.way()) } else { Auth::Accept })
+    }
+    async fn channel_open_session(&mut self, _: Channel<Msg>, reply: russh::server::ChannelOpenHandle, _: &mut Session) -> Went<()> { reply.accept().await; Ok(()) }
+    async fn pty_request(&mut self, _: ChannelId, _: &str, cols: u32, rows: u32, _: u32, _: u32, _: &[(Pty, u32)], _: &mut Session) -> Went<()> { self.size = (rows, cols); Ok(()) }
+    async fn window_change_request(&mut self, _: ChannelId, cols: u32, rows: u32, _: u32, _: u32, _: &mut Session) -> Went<()> { self.size = (rows, cols); Ok(()) }
+    async fn shell_request(&mut self, c: ChannelId, s: &mut Session) -> Went<()> {
+        s.channel_success(c)?;
+        s.data(c, b"Welcome to the demo. Type help to see what it can do.\r\n$ ".to_vec())
+    }
+    async fn data(&mut self, c: ChannelId, b: &[u8], s: &mut Session) -> Went<()> {
+        // The answer to "where".
+        if b.starts_with(b"\x1b[") && b.ends_with(b"R") { return s.data(c, format!("cursor at {}\r\n$ ", String::from_utf8_lossy(&b[1..])).into_bytes()); }
+        let mut out = String::new();
+        for x in String::from_utf8_lossy(b).chars() {
+            match x {
+                '\r' => {
+                    let (t, end) = self.enter();
+                    out += "\r\n";
+                    out += &t;
+                    if let Some(n) = end { s.data(c, out.into_bytes())?; s.exit_status_request(c, n)?; return s.close(c); }
+                }
+                '\x7f' => if self.line.pop().is_some() { out += "\x08 \x08"; },
+                // Leaves the full-screen program.
+                'q' if self.line.is_empty() => out += "\x1b[?1049l$ ",
+                '\x03' => { self.line.clear(); out += "^C\r\n$ "; }
+                x if x < ' ' => {}
+                x => { if self.line.len() < 10_000 { self.line.push(x); } else { self.long += 1; } out.push(x); }
+            }
+        }
+        s.data(c, out.into_bytes())
+    }
 }
 
 // ---- terminal -------------------------------------------------------------
@@ -157,7 +242,16 @@ fn long() -> &'static [u8] {
     static TEXT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| (0..LONG / 10).flat_map(|i| format!("line{i:05}\n").into_bytes()).collect())
 }
-/// Paths to contents; `None` is a folder. Each connection starts afresh.
+/// What AI tools make, which every connection sees.
+static SHARED: std::sync::Mutex<Tree> = std::sync::Mutex::new(Tree::new());
+/// Whether a shell command left its folder behind.
+#[cfg(test)]
+pub fn leftovers() -> bool { SHARED.lock().unwrap_or_else(|e| e.into_inner()).keys().any(|k| k.starts_with("/tmp/halyard-")) }
+/// Make a folder every connection sees.
+#[cfg(test)]
+pub fn folder(path: &str) { SHARED.lock().unwrap_or_else(|e| e.into_inner()).insert(path.into(), None); }
+fn shared(path: &str) -> bool { path.starts_with("/home/demo/ai") || path.starts_with("/tmp/halyard-") }
+/// Paths to contents; `None` is a folder. Each connection starts afresh, except for what's shared.
 type Tree = std::collections::BTreeMap<String, Option<Vec<u8>>>;
 fn tree() -> Tree {
     let mut t = Tree::new();
@@ -178,6 +272,10 @@ fn files(mut s: TcpStream) -> Option<()> {
     let mut level = 0u16;
     loop {
         let r = Packet::receive(&mut s).ok()?;
+        // Held until the change is kept, though the answer goes out before.
+        let mut all = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        fs.retain(|k, _| !shared(k));
+        fs.extend(all.clone());
         let names: Vec<String> = r.sections().iter().map(|x| from_utf16(x.1)).collect();
         let path = names.first().map(|n| n.trim_end_matches('/').to_string()).unwrap_or_default();
         // The name "locked" exercises a refusal.
@@ -187,15 +285,20 @@ fn files(mut s: TcpStream) -> Option<()> {
             0x0016 => { level = r.u16(22).ok()?.min(NEWEST); Packet::new(FILE, 0x8009, &[0, 0, 0, NEWEST as u8, 0, 0, 0, 0, 0x80, 0]).section(0x0A, &1200u16.to_be_bytes()).send(&mut s).ok()? }
             0x000A => {
                 let dir = path.trim_end_matches("/*");
-                if !matches!(fs.get(dir), Some(None)) { status(3).send(&mut s).ok()?; continue; }
-                for (name, c) in fs.iter().filter(|(k, _)| !k.is_empty() && above(k) == dir) {
+                // Without a * it's about one thing. Like PUB400, an empty folder gives the same code as a missing one.
+                let all = path.ends_with("/*");
+                let found: Vec<_> = fs.iter().filter(|(k, _)| if all { !k.is_empty() && above(k) == dir } else { **k == path }).collect();
+                if found.is_empty() { status(2).send(&mut s).ok()?; continue; }
+                for (name, c) in found {
                     let mut t = vec![0u8; 72];
                     t[1] = 1;
                     t[10..14].copy_from_slice(&1_798_000_000u32.to_be_bytes());
                     t[33] = if c.is_none() { 0x10 } else { 0 };
                     t[35] = if c.is_none() { 2 } else { 1 };
+                    // Something made with this name is a link.
+                    t[71] = name.ends_with("/shortcut") as u8;
                     t[61..69].copy_from_slice(&c.as_ref().map_or(0, |c| c.len() as u64).to_be_bytes());
-                    Packet::new(FILE, 0x8005, &t).section(2, &utf16(&name[dir.len() + 1..])).send(&mut s).ok()?;
+                    Packet::new(FILE, 0x8005, &t).section(2, &utf16(name.rsplit('/').next().unwrap_or_default())).send(&mut s).ok()?;
                 }
                 status(18).send(&mut s).ok()?;
             }
@@ -249,6 +352,7 @@ fn files(mut s: TcpStream) -> Option<()> {
             }
             _ => status(0).send(&mut s).ok()?,
         }
+        *all = fs.iter().filter(|(k, _)| shared(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     }
 }
 
@@ -498,6 +602,18 @@ fn command(cl: &str, answered: &mut Vec<String>) -> Plan {
         sources().insert(name, NEW.take());
         return Plan::Change(0);
     }
+    if let Some(p) = cl.strip_prefix("MKDIR DIR('").and_then(|c| c.strip_suffix("') DTAAUT(*EXCLUDE) OBJAUT(*NONE)")) { SHARED.lock().unwrap_or_else(|e| e.into_inner()).insert(p.into(), None); return Plan::Change(0); }
+    if cl.starts_with("ADDENVVAR ENVVAR(") || cl.starts_with("RMVENVVAR ENVVAR(") { return Plan::Change(0); }
+    if let Some(p) = cl.strip_prefix("QSH CMD('exec /QOpenSys/usr/bin/sh ").and_then(|c| c.strip_suffix("/run')")) {
+        // Nothing is really run: it says what it was asked, and "exit 3" ends with 3.
+        let mut all = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let text = |n: &str| all.get(&format!("{p}/{n}")).cloned().flatten().map(|b| String::from_utf8_lossy(&b).into_owned());
+        let (Some(c), Some(_)) = (text("command"), text("run")) else { return refuse("The script was not found.") };
+        let code = c.lines().rev().find_map(|l| l.strip_prefix("exit ")).unwrap_or("0").to_string();
+        all.insert(format!("{p}/output"), Some(format!("The demo was asked to run:\n{c}").into_bytes()));
+        all.insert(format!("{p}/status"), Some(code.into_bytes()));
+        return Plan::Change(0);
+    }
     if cl.starts_with("RMVLIBLE LIB(") { return Plan::Change(0); }
     if let Some(l) = cl.strip_prefix("ADDLIBLE LIB(") { return if l.starts_with("GONE)") { refuse("Library GONE not found.") } else { Plan::Change(0) }; }
     if let Some(made) = compile(cl) { return if made { Plan::Change(0) } else { refuse("Compilation stopped. Severity 30 errors found in program.") }; }
@@ -605,6 +721,7 @@ thread_local! {
 fn source(sql: &str) -> Option<Plan> {
     let text = |n: &[&'static str], rows: Vec<Vec<String>>| Plan::Rows(Table { fields: n.iter().map(|n| (*n, 449, 130, 0, 0, 37)).collect(), rows: rows.iter().map(|r| r.iter().map(|s| vary(s, 130)).collect()).collect() });
     let list = |v: &[[&str; 5]]| text(&["NAME", "KIND", "TEXT", "LINES", "CHANGED"], v.iter().map(|r| r.map(String::from).to_vec()).collect());
+    if sql.contains("QSYS2.JOBLOG_INFO('*')") { return Some(text(&["ID", "TEXT"], [["CPF0006", "Errors occurred in command."], ["CPD0043", "Keyword NOSUCH not valid for this command."], ["CPF2104", "Library not removed from the library list."]].map(|l| l.map(String::from).to_vec()).to_vec())); }
     if sql.contains("QSYS2.LIBRARY_LIST_INFO") { return Some(list(&[["DEMOLIB", "", "Demo data", "0", ""], ["QGPL", "", "General purpose library", "0", ""]])); }
     if sql.starts_with("SELECT SYSTEM_SCHEMA_NAME, SCHEMA_TEXT") { return Some(text(&["NAME", "TEXT"], [["DEMOLIB", "Demo data"], ["DEMOTEST", "Demo programs being tested"], ["QGPL", "General purpose library"]].iter().filter(|l| sql.contains(&format!("'{}'", l[0]))).map(|l| l.map(String::from).to_vec()).collect())); }
     if sql.starts_with("SELECT SYSTEM_SCHEMA_NAME FROM QSYS2.SYSSCHEMAS") { return Some(text(&["NAME"], ["DEMOLIB", "DEMOTEST", "QGPL"].iter().filter(|l| sql.contains(&format!("'{l}'"))).map(|l| vec![l.to_string()]).collect())); }

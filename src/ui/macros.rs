@@ -70,6 +70,8 @@ impl Player {
     pub fn new(m: &Macro) -> Player { Player { hidden: None, name: m.name.clone(), steps: m.steps.clone().into(), since: Instant::now(), begun: false, paused: false } }
     /// Play with nobody watching: never stop to ask, and give the first screen time to appear.
     pub fn unattended(m: &Macro, hidden: Vec<String>) -> Player { Player { hidden: Some(hidden.into()), begun: true, ..Player::new(m) } }
+    /// Whether Reset comes next, which is the only step that can follow an error. Takes it if so.
+    pub fn resets(&mut self) -> bool { !self.paused && matches!(self.steps.front(), Some(Step::Key(k)) if k == "reset") && self.steps.pop_front().is_some() }
     /// What to do now that the keyboard is free.
     pub fn next(&mut self, s: &Screen) -> Next {
         if self.paused { return Next::Pause; }

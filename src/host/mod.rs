@@ -5,6 +5,7 @@ pub mod command;
 pub mod compile;
 pub mod database;
 pub mod files;
+pub mod ifs;
 pub mod packet;
 pub mod scs;
 pub mod secret;

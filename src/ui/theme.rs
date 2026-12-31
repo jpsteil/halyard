@@ -22,7 +22,7 @@ const TINTED: [(&str, [u32; 6]); 6] = [
     ("Slate", [0x2B3444, 0x364154, 0x566479, 0xA3C5FB, 0xE8EDF5, 0xB3BFD0]), ("Lagoon", [0x1F3A40, 0x29484F, 0x47696F, 0x7FD6DE, 0xE4F1F2, 0xA9C4C8]),
     ("Forest", [0x26382F, 0x31463B, 0x506A5B, 0x8FDCB0, 0xE8F0EA, 0xB0C4B7]), ("Plum", [0x352C42, 0x423753, 0x62547A, 0xCDB4FA, 0xEEE9F5, 0xC0B4D0]),
     ("Mocha", [0x3A322C, 0x483E37, 0x6A5D53, 0xF2BD8F, 0xF3ECE5, 0xC9BBAE]), ("Graphite", [0x3A3D42, 0x474B51, 0x666B73, 0xADCBFA, 0xF0F1F3, 0xC1C5CB])];
-fn mix(a: Color32, b: Color32, share: f32) -> Color32 {
+pub fn mix(a: Color32, b: Color32, share: f32) -> Color32 {
     let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * share).round() as u8;
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }

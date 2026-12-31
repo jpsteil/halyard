@@ -13,9 +13,57 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act { Copy, Char(char), Send(Aid), Move(isize, isize), Tab, BackTab, Home, End, Back, Del, EraseEof, EraseInput, Insert, FieldExit, FieldMinus, Dup, Paste(String) }
 
-/// Signing on before the terminal opens, so its sign-on screen isn't needed.
-struct Entry { gate: Gate, checking: Option<Receiver<Result<Arc<Grant>, Error>>>, error: Option<String>, untrusted: Option<(String, String)>, weaker: Option<(u8, u8)>, /// The last shared sign-on tried, so each is tried by itself only once.
+/// Signing on before a session opens. The sign-on server is asked first: a wrong
+/// password shouldn't use up tries on the session too.
+pub struct Entry { pub gate: Gate, checking: Option<Receiver<Result<Arc<Grant>, Error>>>, pub error: Option<String>, untrusted: Option<(String, String)>, weaker: Option<(u8, u8)>, /// The last shared sign-on tried, so each is tried by itself only once.
     offered: Option<Arc<Grant>> }
+impl Entry {
+    pub fn new(s: &System, private: bool) -> Entry { Entry { gate: Gate::new(s, private), checking: None, error: None, untrusted: None, weaker: None, offered: None } }
+    pub fn busy(&self) -> bool { self.checking.is_some() }
+    /// Try the system's shared sign-on.
+    pub fn offer(&mut self, g: &Arc<Grant>, s: &System, ctx: &Context) {
+        if self.offered.as_ref().is_some_and(|o| Arc::ptr_eq(o, g)) { return; }
+        self.offered = Some(g.clone());
+        if self.checking.is_none() && self.untrusted.is_none() && self.weaker.is_none() && self.gate.take(g, s) { self.check(s, ctx); }
+    }
+    fn check(&mut self, s: &System, ctx: &Context) {
+        let (l, g) = self.gate.login(s);
+        let ((tx, rx), ctx) = (channel(), ctx.clone());
+        self.error = None;
+        self.checking = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(g.sign_on(&l).map(|_| g)); ctx.request_repaint(); });
+    }
+    /// The sign-on, once the system has accepted it.
+    pub fn poll(&mut self) -> Option<Arc<Grant>> {
+        let r = self.checking.as_ref().and_then(|c| c.try_recv().ok())?;
+        self.checking = None;
+        match r {
+            Ok(g) => { self.gate.connected(); return Some(g); }
+            Err(Error::Untrusted { fingerprint, reason }) => self.untrusted = Some((fingerprint, reason)),
+            Err(Error::Weaker { was, now }) => self.weaker = Some((was, now)),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        None
+    }
+    /// Ask who is signing on. Returns a certificate the user accepted.
+    pub fn enter(&mut self, ui: &mut Ui, s: &mut System, why: &str) -> Option<String> {
+        let ctx = ui.ctx().clone();
+        if let Some((f, r)) = self.untrusted.clone() {
+            let ok = trust(ui, s.title(), &f, &r);
+            if let Some(f) = &ok { self.untrusted = None; s.pin = f.clone(); self.check(s, &ctx); }
+            return ok;
+        }
+        if let Some((was, now)) = self.weaker {
+            if let Some(yes) = weaker(ui, s.title(), was, now) {
+                self.weaker = None;
+                if yes { s.level = Some(now); self.check(s, &ctx); } else { self.gate.decline(); }
+            }
+            return None;
+        }
+        if self.gate.form(ui, s, self.checking.is_some(), self.error.as_deref(), why) { self.check(s, &ctx); }
+        None
+    }
+}
 
 pub struct Terminal {
     pub system: System,
@@ -64,7 +112,7 @@ fn key_legend(rows: &[String]) -> Vec<(u8, String)> {
 
 impl Terminal {
     pub fn open(system: System, ctx: &Context) -> Terminal {
-        let entry = Entry { gate: Gate::new(&system, false), checking: None, error: None, untrusted: None, weaker: None, offered: None };
+        let entry = Entry::new(&system, false);
         let mut t = Terminal { tls: system.tls, session: Session::idle(), entry, system, queue: VecDeque::new(), notice: None, select: None, ctrl_alone: None, swallow: false, want_focus: true, recorder: None, player: None, outcome: None, naming: None, recorded: None, settings: Default::default(), look: Default::default() };
         if !t.system.sign_on { t.connect(None, ctx); }
         t
@@ -82,52 +130,20 @@ impl Terminal {
     pub fn gate(&mut self) -> Option<(&System, &mut Gate)> { self.system.sign_on.then_some((&self.system, &mut self.entry.gate)) }
     #[cfg(test)]
     pub fn page(&self) -> u16 { self.session.lock().display.screen.page }
+    /// As if the system had reported an error.
+    #[cfg(test)]
+    pub fn fail(&self) { let s = &mut self.session.lock().display.screen; s.error = Some("Function key not allowed.".into()); s.locked = true; }
     fn idle(&self) -> bool { self.session.lock().status == Status::Idle }
     /// Use the system's shared sign-on, if this tab is waiting for one.
     pub fn offer(&mut self, g: &Arc<Grant>, ctx: &Context) {
-        let e = &self.entry;
-        if !self.system.sign_on || !self.idle() || e.offered.as_ref().is_some_and(|o| Arc::ptr_eq(o, g)) { return; }
-        self.entry.offered = Some(g.clone());
-        let e = &self.entry;
-        if e.checking.is_none() && e.untrusted.is_none() && e.weaker.is_none() && self.entry.gate.take(g, &self.system) { self.check(ctx); }
+        if self.system.sign_on && self.idle() { self.entry.offer(g, &self.system, ctx); }
     }
-    /// Ask the sign-on server first: a wrong password shouldn't use up tries on the terminal too.
-    fn check(&mut self, ctx: &Context) {
-        let (l, g) = self.entry.gate.login(&self.system);
-        let ((tx, rx), ctx) = (channel(), ctx.clone());
-        self.entry.error = None;
-        self.entry.checking = Some(rx);
-        std::thread::spawn(move || { let _ = tx.send(g.sign_on(&l).map(|_| g)); ctx.request_repaint(); });
-    }
-    pub fn poll(&mut self, ctx: &Context) {
-        let Some(r) = self.entry.checking.as_ref().and_then(|c| c.try_recv().ok()) else { return };
-        self.entry.checking = None;
-        match r {
-            Ok(g) => { self.entry.gate.connected(); self.connect(Some(g), ctx); }
-            Err(Error::Untrusted { fingerprint, reason }) => self.entry.untrusted = Some((fingerprint, reason)),
-            Err(Error::Weaker { was, now }) => self.entry.weaker = Some((was, now)),
-            Err(e) => self.entry.error = Some(e.to_string()),
-        }
-    }
-    /// Ask who is signing on. Returns a certificate the user accepted.
+    pub fn poll(&mut self, ctx: &Context) { if let Some(g) = self.entry.poll() { self.connect(Some(g), ctx); } }
     fn enter(&mut self, ui: &mut Ui) -> Option<String> {
-        let ctx = ui.ctx().clone();
-        if let Some((f, r)) = self.entry.untrusted.clone() {
-            let ok = trust(ui, self.system.title(), &f, &r);
-            if let Some(f) = &ok { self.entry.untrusted = None; self.system.pin = f.clone(); self.check(&ctx); }
-            return ok;
-        }
-        if let Some((was, now)) = self.entry.weaker {
-            if let Some(yes) = weaker(ui, self.system.title(), was, now) {
-                self.entry.weaker = None;
-                if yes { self.system.level = Some(now); self.check(&ctx); } else { self.entry.gate.decline(); }
-            }
-            return None;
-        }
-        let e = &mut self.entry;
-        if e.gate.form(ui, &self.system, e.checking.is_some(), e.error.as_deref(), "To open a terminal, and for this system's other tabs") { self.check(&ctx); }
-        else if self.entry.checking.is_none() { ui.vertical_centered(|ui| { ui.add_space(18.0); if ui.button("Use the system's own sign-on screen").clicked() { self.connect(None, &ctx); } }); }
-        None
+        let pin = self.entry.enter(ui, &mut self.system, "To open a terminal, and for this system's other tabs");
+        let e = &self.entry;
+        if pin.is_none() && !e.busy() && e.untrusted.is_none() && e.weaker.is_none() { let ctx = ui.ctx().clone(); ui.vertical_centered(|ui| { ui.add_space(18.0); if ui.button("Use the system's own sign-on screen").clicked() { self.connect(None, &ctx); } }); }
+        pin
     }
     pub fn focus(&mut self) { self.want_focus = true; }
     pub fn live(&self) -> bool { matches!(self.session.lock().status, Status::Connected) }
@@ -241,7 +257,7 @@ impl Terminal {
                     Step::Type(t) => self.queue.extend(t.chars().map(Act::Char)),
                     Step::Paste(t) => self.queue.push_back(Act::Paste(t)),
                     Step::Cursor(r, c) => { let s = &mut self.session.lock().display.screen; if r < s.rows && c < s.cols { s.cursor = r * s.cols + c; } }
-                    Step::Key(k) => match keys::act(&k) { Some(Do::Act(a)) => self.queue.push_back(a), Some(Do::Attention) => self.session.attention(), Some(Do::SystemRequest) => self.session.system_request(), _ => {} },
+                    Step::Key(k) => match keys::act(&k) { Some(Do::Act(a)) => self.queue.push_back(a), Some(Do::Attention) => self.session.attention(), Some(Do::SystemRequest) => self.session.system_request(), Some(Do::Reset) => self.session.lock().display.reset(), _ => {} },
                     Step::Screen(_) | Step::Hidden => {}
                 }
                 true
@@ -253,6 +269,7 @@ impl Terminal {
             let g = self.session.lock();
             let (locked, error) = (g.display.screen.locked, g.display.screen.error.is_some());
             drop(g);
+            if error && self.queue.is_empty() && self.player.as_mut().is_some_and(Player::resets) { self.session.lock().display.reset(); continue; }
             if error { self.queue.clear(); if self.player.is_some() { self.finish(Err("Macro stopped: the system reported an error".into())); } }
             if locked { return; }
             let Some(a) = self.queue.pop_front() else { if self.advance(ctx) { continue; } return };

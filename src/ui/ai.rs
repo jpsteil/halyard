@@ -4,7 +4,7 @@ use super::remote::{Pending, Wait, OPENING, RUNNING};
 use super::{macros::{hidden_anywhere, Macro, Step}, signon::Grant, theme::{self, palette}, App, Gate};
 use crate::api::{Answer, Call};
 use crate::config::System;
-use crate::host::{assist::{self, Work}, compile, database::Database, source::{bad_name, Member}};
+use crate::host::{assist::{self, Work}, compile, database::Database, files::Files, ifs, source::{bad_name, Member}};
 use crate::{history::{Kept, Sets}, mcp::{self, Asked, Form}, net::Error, sql};
 use eframe::egui::*;
 use serde_json::{json, Map, Value};
@@ -23,13 +23,18 @@ type Args = Map<String, Value>;
 
 /// What can be agreed to until Halyard closes, a system at a time.
 #[derive(Clone, Copy, PartialEq)]
-enum Act { Sql, Command, Compile, Terminal }
+enum Act { Sql, Command, Compile, Terminal, Shell, Upload }
 impl Act {
     fn words(self) -> (&'static str, &'static str) {
-        match self { Act::Sql => ("Run this SQL?", "SQL"), Act::Command => ("Run this command?", "commands"), Act::Compile => ("Compile with this command?", "compile commands"), Act::Terminal => ("Open a 5250 session?", "5250 sessions") }
+        match self { Act::Sql => ("Run this SQL?", "SQL"), Act::Command => ("Run this command?", "commands"), Act::Compile => ("Compile with this command?", "compile commands"), Act::Terminal => ("Open a 5250 session?", "5250 sessions"),
+            Act::Shell => ("Run this shell command?", "shell commands"), Act::Upload => ("Copy these files?", "copying from this computer") }
     }
 }
 struct Question { system: String, act: Act, text: String, work: Option<Work>, reply: Sender<Answer>, since: Option<Instant>, always: bool }
+impl Question {
+    /// What it's about, on one line. A list of files is left out.
+    fn said(&self) -> String { let t = if self.act == Act::Upload { self.text.lines().next().unwrap_or_default() } else { &self.text }; t.split_whitespace().collect::<Vec<_>>().join(" ") }
+}
 #[derive(Default)]
 pub struct Ai { jobs: Jobs, last: u64, asks: VecDeque<Question>, agreed: Vec<(String, Act)>, /// What was done, newest first.
     pub log: VecDeque<(Instant, String)>, idle: Arc<Mutex<Option<(Arc<Grant>, Database, Instant)>>> }
@@ -86,8 +91,8 @@ impl App {
     fn note(&mut self, what: String) { let l = &mut self.remote.ai.log; l.push_front((Instant::now(), what)); l.truncate(100); }
     /// A system AI tools may use.
     fn open_to_ai(&self, name: &str) -> Result<System, Answer> {
-        self.cfg.systems.iter().find(|s| s.title().eq_ignore_ascii_case(name.trim()) && !s.production && !s.ai.is_empty()).cloned()
-            .ok_or_else(|| Answer::error(403, format!("{name} isn't open to AI tools. Its user can name libraries for them in the system's settings, unless it's a production system")))
+        self.cfg.systems.iter().find(|s| s.title().eq_ignore_ascii_case(name.trim()) && s.for_ai()).cloned()
+            .ok_or_else(|| Answer::error(403, format!("{name} isn't open to AI tools. Its user can name libraries or folders for them in the system's settings, unless it's a production system")))
     }
     fn library_sets(&self, s: &System) -> Sets {
         let file = if self.cfg.temporary { None } else { crate::config::folder().map(|d| d.join("library-sets.json")) };
@@ -95,13 +100,14 @@ impl App {
     }
     fn tool(&mut self, name: &str, a: &Args, reply: Sender<Answer>, ctx: &Context) -> Result<Option<Answer>, Answer> {
         if name == "list_systems" {
-            let v: Vec<Value> = self.cfg.systems.iter().filter(|s| !s.production && !s.ai.is_empty()).map(|s| { let l = self.library_sets(s); json!({ "name": s.title(), "signed_on_as": self.shared.get(s).map(|g| g.user.to_uppercase()), "libraries_you_may_change": s.ai, "library_sets": l.sets, "set_used_for_compiles": l.compile.filter(|c| !c.is_empty()) }) }).collect();
-            return Ok(Some(if v.is_empty() { Answer::Text("No systems are open to AI tools. Their user can open one by naming libraries in its settings in Halyard.".into()) } else { Answer::Json(200, json!(v)) }));
+            let v: Vec<Value> = self.cfg.systems.iter().filter(|s| s.for_ai()).map(|s| { let l = self.library_sets(s); json!({ "name": s.title(), "signed_on_as": self.shared.get(s).map(|g| g.user.to_uppercase()), "libraries_you_may_change": s.ai, "folders_you_may_use": s.ai_folders, "library_sets": l.sets, "set_used_for_compiles": l.compile.filter(|c| !c.is_empty()) }) }).collect();
+            return Ok(Some(if v.is_empty() { Answer::Text("No systems are open to AI tools. Their user can open one by naming libraries or folders in its settings in Halyard.".into()) } else { Answer::Json(200, json!(v)) }));
         }
         if a.contains_key("terminal") { return self.ai_terminal(name, a, reply); }
         let s = self.open_to_ai(&word(a, "system"))?;
         let title = s.title().to_string();
-        let may = |l: &str| if s.ai.iter().any(|x| x == l) { Ok(()) } else { Err(Answer::error(403, format!("You may only change these libraries on {title}: {}", s.ai.join(", ")))) };
+        let may = |l: &str| if s.ai.iter().any(|x| x == l) { Ok(()) } else { Err(Answer::error(403, if s.ai.is_empty() { format!("You may not change any library on {title}") } else { format!("You may only change these libraries on {title}: {}", s.ai.join(", ")) })) };
+        let path = |a: &Args, k: &str| ifs::allowed(&word(a, k), &s.ai_folders).map_err(|e| Answer::error(403, e));
         let mut ask = None;
         let (work, said) = match name {
             "list_source" => { let p = word(a, "place"); (Work::List(p.clone()), format!("Listed {}", if p.is_empty() { "the library list" } else { &p })) }
@@ -145,6 +151,22 @@ impl App {
                 ask = Some((Act::Command, if libraries.is_empty() { c.clone() } else { format!("{c}\n\nLooking first in {}", libraries.join(", ")) }));
                 (Work::Command(c.clone(), libraries), format!("Ran {c}"))
             }
+            "list_files" => { let p = path(a, "path")?; let t = format!("Listed {p}"); (Work::ListFiles(p, s.ai_folders.clone()), t) }
+            "read_file" => { let p = path(a, "path")?; let t = format!("Read {p}"); (Work::ReadFile(p, s.ai_folders.clone(), number(a, "from", 1), number(a, "lines", usize::MAX)), t) }
+            "write_file" => { let p = path(a, "path")?; let t = format!("Wrote {p}"); (Work::WriteFile(p, s.ai_folders.clone(), word(a, "text"), a.get("version").and_then(Value::as_str).map(String::from)), t) }
+            "upload_files" => {
+                let replace = a.get("replace") == Some(&Value::Bool(true));
+                let l = ifs::gather(&word(a, "from"), &path(a, "to")?).map_err(|e| Answer::error(400, e))?;
+                ask = Some((Act::Upload, l.describe(replace)));
+                (Work::Upload(l, s.ai_folders.clone(), replace), String::new())
+            }
+            "run_shell" => {
+                let c = word(a, "command").trim().to_string();
+                if c.is_empty() || c.contains('\0') { return no("Send a command"); }
+                let folder = a.get("folder").and_then(Value::as_str).map(ifs::clean).transpose().map_err(|e| Answer::error(400, e))?;
+                ask = Some((Act::Shell, format!("{c}\n\nIn {}", folder.as_deref().unwrap_or("your home folder"))));
+                (Work::Shell(c, folder), String::new())
+            }
             "open_terminal" => {
                 self.signed_on(&s)?;
                 let text = "It can then type anything there, as you, and you can watch in its tab.".to_string();
@@ -169,7 +191,7 @@ impl App {
         None
     }
     fn go_ahead(&mut self, q: Question, ctx: &Context) {
-        self.note(format!("{}: {}", q.system, if q.work.is_some() { format!("Ran {}", q.text.split_whitespace().collect::<Vec<_>>().join(" ")) } else { "Opened a 5250 session".into() }));
+        self.note(format!("{}: {}", q.system, match q.act { Act::Terminal => "Opened a 5250 session".into(), Act::Upload => q.said(), _ => format!("Ran {}", q.said()) }));
         // The settings may have changed while the question was up.
         let r = self.open_to_ai(&q.system).and_then(|s| match q.work {
             Some(w) => self.start(&s, w, q.reply.clone(), ctx),
@@ -194,7 +216,8 @@ impl App {
             let slot = || idle.lock().unwrap_or_else(|e| e.into_inner());
             let mut quick = slot().take().filter(|i| Arc::ptr_eq(&i.0, &g)).map(|i| i.1);
             let connect = || { let i = g.sign_on(&login)?; g.using(|| Database::connect(&login, i.password_level)) };
-            let r = assist::run(work, &mut quick, &connect);
+            let files = || { let i = g.sign_on(&login)?; g.using(|| Files::connect(&login, i.password_level)) };
+            let r = assist::run(work, &mut quick, &connect, &files);
             if let Some(d) = quick { *slot() = Some((g.clone(), d, Instant::now())); }
             let _ = reply.send(match r { Ok(t) => Answer::Text(t), Err(e @ Error::Refused(_)) => Answer::error(409, format!("{e}. Ask the user to sign on again in Halyard")), Err(e) => Answer::error(409, e.to_string()) });
             ctx.request_repaint_after(IDLE);
@@ -262,7 +285,7 @@ impl App {
             self.go_ahead(q, ctx);
         // Esc says no, but a click beside the question says nothing.
         } else if no || ready && m.should_close() && !m.backdrop_response.clicked() {
-            self.note(format!("{}: Not allowed: {}", q.system, if q.work.is_some() { q.text.split_whitespace().collect::<Vec<_>>().join(" ") } else { "a 5250 session".into() }));
+            self.note(format!("{}: Not allowed: {}", q.system, if q.work.is_some() { q.said() } else { "a 5250 session".into() }));
             let _ = q.reply.send(Answer::error(403, "The user didn't allow this. Don't look for another way to do it: ask them what they want instead"));
         } else { self.remote.ai.asks.push_front(q); }
     }

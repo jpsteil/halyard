@@ -57,10 +57,16 @@ enum State { /// As typed, until a system says which scheme it uses.
     Kept(u8, Locked) }
 
 /// A password on its way to becoming a sign-on for one user.
-pub struct Secret(Mutex<State>);
+pub struct Secret(Mutex<State>, /// The password itself, if something needs it: SSH can't use the scrambled form.
+    Mutex<Option<Locked>>);
 impl Secret {
     /// Takes the text and wipes it.
-    pub fn typed(password: impl Into<Zeroizing<String>>) -> Secret { let p = password.into(); Secret(Mutex::new(State::Typed(Locked::new(p.as_bytes())))) }
+    pub fn typed(password: impl Into<Zeroizing<String>>) -> Secret { let p = password.into(); Secret(Mutex::new(State::Typed(Locked::new(p.as_bytes()))), Mutex::new(None)) }
+    /// Hold on to the password as well, until `forget`. Only right after typing.
+    pub fn keeping(self) -> Secret { if let State::Typed(p) = &*self.state() { *self.kept() = Some(Locked::new(p.get())); } self }
+    fn kept(&self) -> std::sync::MutexGuard<'_, Option<Locked>> { self.1.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub fn plain(&self) -> Option<Zeroizing<String>> { self.kept().as_ref().and_then(|p| std::str::from_utf8(p.get()).ok().map(|s| Zeroizing::new(s.into()))) }
+    pub fn forget(&self) { *self.kept() = None; }
     /// Whether this could be a password. Always so once it has been used.
     pub fn plausible(&self) -> bool {
         match &*self.state() { State::Typed(p) => std::str::from_utf8(p.get()).is_ok_and(|s| (1..=128).contains(&s.chars().count())), State::Kept(..) => true }
@@ -94,6 +100,16 @@ mod tests {
         assert_eq!(s.with(1, "JIM", <[u8]>::to_vec).unwrap(), first);
         // Another scheme can't be served without the password.
         assert!(matches!(s.with(0, "JIM", <[u8]>::to_vec), Err(Error::Refused(_))) && s.plausible());
+    }
+    #[test]
+    fn the_password_stays_only_if_asked() {
+        let s = Secret::typed("Purple7Fox".to_string());
+        assert!(s.plain().is_none());
+        let s = s.keeping();
+        s.with(1, "JIM", |_| ()).unwrap();
+        assert_eq!(s.plain().unwrap().as_str(), "Purple7Fox");
+        s.forget();
+        assert!(s.plain().is_none() && s.with(1, "JIM", |_| ()).is_ok());
     }
     #[test]
     fn odd_lengths() {

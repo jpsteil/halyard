@@ -16,6 +16,7 @@ pub mod paint;
 pub mod pdf;
 pub mod printing;
 pub mod sql;
+pub mod ssh;
 pub mod syntax;
 pub mod system;
 pub mod term;

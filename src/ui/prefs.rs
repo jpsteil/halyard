@@ -93,9 +93,9 @@ impl Prefs {
         if !cfg.api.ai { return; }
         ui.add_space(6.0);
         ui.label(RichText::new("Systems they can use").family(medium()));
-        let open: Vec<_> = cfg.systems.iter().filter(|s| !s.production && !s.ai.is_empty()).collect();
-        if open.is_empty() { theme::dim(ui, "None yet. Name some libraries in a system's settings."); }
-        for s in open { ui.label(format!("{}: {}", s.title(), s.ai.join(", "))); }
+        let open: Vec<_> = cfg.systems.iter().filter(|s| s.for_ai()).collect();
+        if open.is_empty() { theme::dim(ui, "None yet. Name some libraries or folders in a system's settings."); }
+        for s in open { ui.label(format!("{}: {}", s.title(), s.ai.iter().chain(&s.ai_folders).map(String::as_str).collect::<Vec<_>>().join(", "))); }
         ui.add_space(6.0);
         ui.label(RichText::new("Recent requests").family(medium()));
         if log.is_empty() { theme::dim(ui, "Nothing yet"); }
@@ -227,7 +227,7 @@ impl Prefs {
                     if ui.checkbox(&mut cfg.sets[i].start, "Open when Halyard starts").changed() { out.save = true; }
                 });
             });
-            let what = cfg.sets[i].tabs.iter().map(|t| { let s = if t.system.is_empty() { &t.host } else { &t.system }; format!("{s} {}", match t.tool.as_str() { "spool" => "SPOOL files", "files" => "Files", "source" => "Source", "sql" => "SQL", _ => "5250" }) }).collect::<Vec<_>>().join(", ");
+            let what = cfg.sets[i].tabs.iter().map(|t| { let s = if t.system.is_empty() { &t.host } else { &t.system }; format!("{s} {}", match t.tool.as_str() { "spool" => "SPOOL files", "files" => "Files", "source" => "Source", "sql" => "SQL", "ssh" => "SSH", _ => "5250" }) }).collect::<Vec<_>>().join(", ");
             ui.add(Label::new(RichText::new(what).small().color(palette(ui.ctx()).dim)).wrap());
             ui.separator();
         });

@@ -23,16 +23,28 @@ pub struct System {
     pub look: Option<Look>,
     /// The colour of the dot on its connected tabs, if not the theme's green.
     pub dot: Option<u32>,
-    /// Libraries AI tools may change. They can't use the system at all if there are none.
+    /// Libraries AI tools may change. They can't use the system at all if neither these nor folders are named.
     pub ai: Vec<String>,
+    /// IFS folders AI tools may use without asking.
+    pub ai_folders: Vec<String>,
+    /// The port SSH uses; 0 for the usual one.
+    pub ssh_port: u16,
+    /// The SSH server's key, once the user has accepted it.
+    pub ssh_key: String,
+    /// Hold on to the password in memory while signed on, as SSH can't use the scrambled form.
+    pub keep_password: bool,
     #[serde(skip)]
     pub ports: Option<Ports>,
 }
 impl Default for System {
-    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, keyboard: String::new(), sign_on: false, production: false, pin: String::new(), level: None, theme: String::new(), look: None, dot: None, ai: vec![], ports: None } }
+    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, keyboard: String::new(), sign_on: false, production: false, pin: String::new(), level: None, theme: String::new(), look: None, dot: None, ai: vec![], ai_folders: vec![], ssh_port: 0, ssh_key: String::new(), keep_password: false, ports: None } }
 }
 impl System {
     pub fn title(&self) -> &str { if self.name.is_empty() { &self.host } else { &self.name } }
+    /// Whether AI tools may use it at all. They never can if it's a production system.
+    pub fn for_ai(&self) -> bool { !self.production && !(self.ai.is_empty() && self.ai_folders.is_empty()) }
+    /// The port to use for SSH. PUB400, the public system, has its own.
+    pub fn ssh(&self) -> u16 { if self.ssh_port > 0 { self.ssh_port } else if self.host.trim().eq_ignore_ascii_case("pub400.com") { 2222 } else { 22 } }
     /// Whether an open tab was started from this saved system.
     pub fn same_entry(&self, o: &System) -> bool { (&self.name, &self.host, self.port) == (&o.name, &o.host, o.port) }
     pub fn host_ports(&self) -> Ports { self.ports.unwrap_or_else(|| Ports::standard(self.tls)) }
@@ -64,7 +76,7 @@ pub struct SessionSet { pub name: String, pub tabs: Vec<SavedTab>, /// Open when
     pub start: bool }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SavedTab { pub system: String, pub host: String, pub port: u16, /// "5250", "spool", "files", "source" or "sql".
+pub struct SavedTab { pub system: String, pub host: String, pub port: u16, /// "5250", "spool", "files", "source", "sql" or "ssh".
     pub tool: String }
 impl SavedTab {
     /// The saved system this meant, even if it was renamed since.
