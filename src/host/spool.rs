@@ -107,6 +107,8 @@ impl Spool {
     }
 
     pub fn socket(&self) -> std::io::Result<std::net::TcpStream> { self.s.socket() }
+    /// See `Stream::ended`.
+    pub fn ended(&mut self) -> bool { self.s.ended() }
 
     /// List files, handing them over in batches as they arrive in the server's
     /// order. `user` may be a profile name, `*CURRENT` or `*ALL`.

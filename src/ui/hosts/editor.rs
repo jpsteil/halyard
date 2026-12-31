@@ -8,6 +8,7 @@ const MOST: u64 = 2 << 20;
 /// What is being edited, as it was last read.
 #[derive(Clone)]
 pub enum Doc { File(String, FileText), Member(Source) }
+#[derive(Clone)]
 pub enum Target { File(String, Option<u64>), Member(Member) }
 impl Doc { fn title(&self) -> String { match self { Doc::File(p, _) => leaf(p).into(), Doc::Member(s) => s.member.title() } } }
 
@@ -163,7 +164,7 @@ impl Worker {
     /// A database connection of its own, so nothing left open can lock the member.
     pub(super) fn alone(&self) -> Result<Database, Error> {
         let (l, g, n) = self.login.as_ref().ok_or(Error::Host("Sign on first".into()))?;
-        g.using(|| Database::connect(l, *n)).map_err(|e| match e { Error::Io(e) => Error::Host(format!("This needs the database server, which didn't answer. {e}")), e => e })
+        g.using(|| Database::connect(l, *n)).map_err(|e| match e { e @ Error::Io(_) => Error::Host(format!("This needs the database server, which didn't answer. {e}")), e => e })
     }
     pub(super) fn fetch(&mut self, t: Target) -> Result<Got, Error> {
         Ok(match t {

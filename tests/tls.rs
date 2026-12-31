@@ -41,3 +41,19 @@ fn refusal_explains_tls() {
     assert!(text(Some("")).contains("Encrypt with TLS"));
     assert!(!text(None).contains("TLS"));
 }
+
+#[test]
+fn notices_that_the_other_side_has_closed() {
+    let port = server();
+    let Err(Error::Untrusted { fingerprint, .. }) = connect("localhost", port, Some("")) else { panic!("accepted an unknown certificate") };
+    let mut s = connect("localhost", port, Some(&fingerprint)).unwrap();
+    // Looking neither waits nor loses what has come already.
+    assert!(!s.ended());
+    let mut b = [0; 5];
+    s.read_exact(&mut b).unwrap();
+    assert!(&b == b"hello" && !s.ended());
+    // The server hangs up once it gets this.
+    s.write_all(b"x").and_then(|_| s.flush()).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !s.ended() { assert!(std::time::Instant::now() < until, "never noticed"); std::thread::sleep(std::time::Duration::from_millis(5)); }
+}

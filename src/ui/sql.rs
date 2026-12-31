@@ -33,19 +33,20 @@ const MAC: bool = cfg!(target_os = "macos");
 const ALL_ROWS: usize = 100_000;
 const SCRIPT_ROWS: usize = 10_000;
 
-enum Ask { Connect(Login, Arc<Grant>), Run { run: u64, sql: String, skip: usize, rows: usize, count: bool }, Script { run: u64, list: Vec<String> }, Details { id: u64, sql: String }, Browse(What), Edit { run: u64, check: String, update: String }, Auto(bool), End { run: u64, commit: bool } }
+enum Ask { Connect(Login, Arc<Grant>), Run { run: u64, sql: String, skip: usize, rows: usize, count: bool }, Script { run: u64, list: Vec<String> }, Details { id: u64, sql: String }, Browse(What), Edit { run: u64, check: String, update: String }, Auto(bool), End { run: u64, commit: bool }, Reconnect }
 struct Ran { sql: String, result: Result<Vec<Outcome>, Fault>, exec: f64, fetch: f64 }
 enum Got { Connected(String), Ran(u64, Ran), Total(u64, Result<u64, String>), Finished(u64, f64), CancelSent, Details(u64, Details), Browsed(What, Result<Vec<Vec<String>>, String>), Edited(u64, Ran), Saved(Result<String, String>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String),
     /// The mode now in force, and why it isn't the one asked for.
     Auto(bool, Option<String>), Pending(bool), Ended(u64, bool, Ran), /// Waiting changes are gone, or may be.
-    Undone(&'static str) }
+    Undone(&'static str), Reconnected(Option<String>) }
 const LOST: &str = "The connection ended while changes were waiting to be committed. The system undoes such changes. Check the data, then run them again if you still need them.";
 const UNSURE: &str = "The connection was lost during the commit, so Halyard can't tell whether the changes were kept. Check the data before running anything again.";
 const FORCED: &str = "The system rolled back this tab's uncommitted changes itself, usually because of a conflict with other work. Run them again if you still need them.";
 /// Uncommitted changes older than this are pointed out, as they hold locks.
 const LONG: Duration = Duration::from_secs(300);
 #[derive(Clone, Default)]
-struct Fault { text: String, help: String, cancelled: bool }
+struct Fault { text: String, help: String, cancelled: bool, /// There's no connection any more.
+    lost: bool }
 /// Catalog facts about the tables in a query.
 #[derive(Clone, Default)]
 struct Details { /// Upper-case column name to the tables that have it.
@@ -71,7 +72,8 @@ impl Link {
 }
 
 struct Worker { link: Arc<Link>, tx: Sender<Got>, ctx: Context, login: Option<(Login, Arc<Grant>, u8)>, db: Option<Database>, auto: bool, /// Changes are waiting for a commit.
-    pending: bool }
+    pending: bool, /// This connection has options or tables of its own, and those of the last one are gone.
+    own: bool, gone: bool }
 impl Worker {
     fn say(&self, g: Got) { let _ = self.tx.send(g); self.ctx.request_repaint(); }
     fn stopped(&self, run: u64) -> bool { self.link.stopped.load(Ordering::SeqCst) == run }
@@ -82,7 +84,7 @@ impl Worker {
             if !self.auto { d.auto_commit(false).map_err(|e| match e { Failure::Link(e) => e, Failure::Sql(e) => Error::Host(e.to_string()) })?; }
             *hold(&self.link.canceller) = d.canceller().map(|c| (c, g.clone()));
             *hold(&self.link.sock) = d.socket().ok();
-            self.db = Some(d);
+            (self.db, self.own) = (Some(d), false);
         }
         Ok(self.db.as_mut().unwrap())
     }
@@ -119,6 +121,22 @@ impl Worker {
         };
         if self.pending { self.wait(false); self.say(Got::Undone(gone)); }
     }
+    /// The connection is gone. Whoever uses the next one should know what isn't in it.
+    fn drop_db(&mut self) { self.db = None; self.gone |= std::mem::take(&mut self.own); }
+    /// Let go of a connection that the system closed since it was last used. If that takes more
+    /// with it than the connection, the statement isn't run, and this says why.
+    fn renew(&mut self, user: bool) -> Option<Fault> {
+        let mut undone = false;
+        if self.db.as_mut().is_some_and(Database::ended) {
+            self.drop_db();
+            undone = std::mem::take(&mut self.pending);
+            if undone { self.say(Got::Pending(false)); self.say(Got::Undone(LOST)); }
+        }
+        if !undone && !(user && self.gone) { return None; }
+        let help = if self.gone { "A new one doesn't have the SET options, QTEMP tables and such from this one. Set those again if you need them, then run this again." } else { "Run it again to use a new one." };
+        if user { self.gone = false; }
+        Some(Fault { text: "The system closed the connection, so this wasn't run.".into(), help: help.into(), lost: true, ..Default::default() })
+    }
     fn set_auto(&mut self, on: bool) -> Result<(), Failure> {
         if self.auto == on { return Ok(()); }
         if let Some(d) = &mut self.db {
@@ -132,24 +150,27 @@ impl Worker {
     fn timed(&mut self, run: u64, text: String, skip: usize, rows: usize, page: bool) -> Ran {
         // Stopped before it began, so the connection and any waiting changes are fine.
         if self.stopped(run) { return Ran { sql: text, result: Err(Fault { text: "Cancelled".into(), cancelled: true, ..Default::default() }), exec: 0.0, fetch: 0.0 }; }
+        let user = run != u64::MAX;
+        if let Some(f) = self.renew(user) { return Ran { sql: text, result: Err(f), exec: 0.0, fetch: 0.0 }; }
         let start = Instant::now();
         let fresh = self.db.is_none();
         let r = self.run(&text, skip, rows, page);
+        self.own |= self.db.is_some() && user && sql::stays(&text);
         self.follow(&text, &r);
         let manual = !self.auto;
         let took = self.db.as_ref().map(|d| d.took).filter(|_| r.is_ok());
         let (exec, fetch) = took.map_or((start.elapsed().as_secs_f64(), 0.0), |t| (t.0.as_secs_f64(), t.1.as_secs_f64()));
         let result = r.map_err(|e| {
             let lost = matches!(e, Failure::Link(_));
-            if lost { self.db = None; }
+            if lost { self.drop_db(); if user { self.gone = false; } }
             if let Failure::Link(Error::Refused(e)) = &e { self.say(Got::SignOnFailed(e.clone())); }
-            if self.stopped(run) { return Fault { text: "Cancelled".into(), help: if lost { "The connection was closed to stop it. The next statement opens a new one.".into() } else { String::new() }, cancelled: true }; }
+            if self.stopped(run) { return Fault { text: "Cancelled".into(), help: if lost { "The connection was closed to stop it. The next statement opens a new one.".into() } else { String::new() }, cancelled: true, lost: false }; }
             match e {
-                Failure::Sql(s) if manual && s.code == -7008 => Fault { text: s.to_string(), help: format!("This usually means the table isn't journaled, so the system can't hold changes to it for Commit or Roll back. To change it anyway, turn Auto-commit on; changes then take effect at once and can't be undone.\n\n{}", s.help), cancelled: false },
-                Failure::Sql(s) => Fault { text: s.to_string(), help: if s.id.is_empty() { s.help } else { format!("{}: {}", s.id, s.help) }, cancelled: false },
-                Failure::Link(e) if fresh && self.db.is_none() => Fault { text: format!("Couldn't reach the database server. {e}"), ..Default::default() },
-                Failure::Link(e) if manual => Fault { text: format!("The connection was lost. {e}"), help: "The system undoes changes that weren't committed. The next statement opens a new connection, without QTEMP objects or SET options from this one.".into(), cancelled: false },
-                Failure::Link(e) => Fault { text: format!("The connection was lost. {e}"), help: "If this statement changes data, check whether it finished before running it again. The next statement opens a new connection, without QTEMP objects or SET options from this one.".into(), cancelled: false },
+                Failure::Sql(s) if manual && s.code == -7008 => Fault { text: s.to_string(), help: format!("This usually means the table isn't journaled, so the system can't hold changes to it for Commit or Roll back. To change it anyway, turn Auto-commit on; changes then take effect at once and can't be undone.\n\n{}", s.help), ..Default::default() },
+                Failure::Sql(s) => Fault { text: s.to_string(), help: if s.id.is_empty() { s.help } else { format!("{}: {}", s.id, s.help) }, ..Default::default() },
+                Failure::Link(e) if fresh && self.db.is_none() => Fault { text: format!("Couldn't reach the database server. {e}"), lost: true, ..Default::default() },
+                Failure::Link(e) if manual => Fault { text: format!("The connection was lost. {e}"), help: "The system undoes changes that weren't committed. The next statement opens a new connection, without QTEMP objects or SET options from this one.".into(), cancelled: false, lost: true },
+                Failure::Link(e) => Fault { text: format!("The connection was lost. {e}"), help: "If this statement changes data, check whether it finished before running it again. The next statement opens a new connection, without QTEMP objects or SET options from this one.".into(), cancelled: false, lost: true },
             }
         });
         Ran { sql: text, result, exec, fetch }
@@ -158,7 +179,7 @@ impl Worker {
         let start = Instant::now();
         match a {
             Ask::Connect(l, g) => {
-                (self.login, self.db) = (None, None);
+                (self.login, self.db, self.own, self.gone) = (None, None, false, false);
                 let go = |w: &mut Worker| -> Result<String, Error> { let i = g.sign_on(&l)?; w.login = Some((l, g, i.password_level)); w.db()?; Ok(i.version) };
                 let r = go(self);
                 self.say(match r { Ok(v) => Got::Connected(v), Err(Error::Untrusted { fingerprint, reason }) => Got::Untrusted(fingerprint, reason), Err(Error::Weaker { was, now }) => Got::Weaker(was, now), Err(e) => Got::SignOnFailed(e.to_string()) });
@@ -169,10 +190,13 @@ impl Worker {
                 self.say(Got::Ran(run, r));
                 // Rows are on screen before the count starts.
                 if let Some(q) = sql::count(&sql).filter(|_| more && count && !self.stopped(run)) {
+                    let own = self.own;
                     let n = self.timed(run, q, 0, 1, false).result.map_err(|e| e.text).and_then(|v| match &v[..] {
                         [Outcome::Rows(r)] => r.rows.first().and_then(|r| r.first()).and_then(|v| v.show().parse().ok()).ok_or("The count wasn't a number".to_string()),
                         _ => Err("The system returned no count".into()),
                     });
+                    // This is easily overlooked, so the next statement says it again
+                    self.gone |= own && self.db.is_none();
                     self.say(Got::Total(run, n));
                 }
                 self.say(Got::Finished(run, start.elapsed().as_secs_f64()));
@@ -182,7 +206,8 @@ impl Worker {
                     if self.stopped(run) || !self.login.as_ref().is_some_and(|l| l.1.live()) { break; }
                     let r = self.timed(run, s, 0, SCRIPT_ROWS, true);
                     // Going on could commit half of what was meant to be done together.
-                    let stop = !self.auto && r.result.is_err();
+                    // Nor should the rest run without the options that came before it.
+                    let stop = r.result.as_ref().is_err_and(|e| !self.auto || e.lost);
                     self.say(Got::Ran(run, r));
                     if stop { break; }
                 }
@@ -210,8 +235,11 @@ impl Worker {
                 self.say(Got::Edited(run, r));
                 self.say(Got::Finished(run, start.elapsed().as_secs_f64()));
             }
+            Ask::Reconnect => { let r = self.db().err(); self.say(match r { Some(Error::Refused(e)) => Got::SignOnFailed(e), e => Got::Reconnected(e.map(|e| e.to_string())) }); }
             Ask::Auto(on) => {
-                let e = self.set_auto(on).err().map(|e| { if matches!(e, Failure::Link(_)) { self.db = None; } e.to_string() });
+                // Nothing is waiting, so a new connection does as well
+                if !self.pending && self.db.as_mut().is_some_and(Database::ended) { self.drop_db(); }
+                let e = self.set_auto(on).err().map(|e| { if matches!(e, Failure::Link(_)) { self.drop_db(); } e.to_string() });
                 // A new connection starts in whichever mode is wanted.
                 if e.is_some() && self.db.is_none() { self.auto = on; }
                 self.say(Got::Auto(self.auto, e));
@@ -371,7 +399,7 @@ impl SqlTab {
         let (ask, rx) = channel::<Ask>();
         let (tx, got) = channel();
         let link = Arc::new(Link::default());
-        let mut w = Worker { link: link.clone(), tx: tx.clone(), ctx: ctx.clone(), login: None, db: None, auto: !system.production, pending: false };
+        let mut w = Worker { link: link.clone(), tx: tx.clone(), ctx: ctx.clone(), login: None, db: None, auto: !system.production, pending: false, own: false, gone: false };
         std::thread::spawn(move || for a in rx { w.handle(a); });
         let file = |n: &str| if keep { config::folder().map(|d| d.join(n)) } else { None };
         let mut error = None;
@@ -581,11 +609,14 @@ impl SqlTab {
                     (self.busy, self.changing) = (None, false);
                     if let Some(x) = self.script.as_mut().filter(|x| x.seconds.is_none()) {
                         x.seconds = Some(s);
+                        // While it's on, only this stops a script by itself.
+                        if self.auto && x.steps.len() < x.planned && x.steps.last().is_some_and(|s| !s.ok && s.result != "Cancelled") { self.error = Some(format!("The script stopped at statement {} of {}, because the connection was lost.", x.steps.len(), x.planned)); }
                         if !self.auto && x.steps.len() < x.planned && x.steps.last().is_some_and(|s| !s.ok) { self.error = Some(format!("The script stopped at statement {} of {}, because Auto-commit is off and it failed.{}{}", x.steps.len(), x.planned, if x.steps.last().is_some_and(|s| s.result.contains("SQL-7008")) { " The table probably isn't journaled, so the system can't hold changes to it. Changing it needs Auto-commit on, and then it can't be undone." } else { "" }, if self.pending.is_some() { " Commit or roll back what ran before it." } else { "" })); }
                     }
                 }
                 Got::Pending(p) => self.pending = if p { self.pending.or(Some(Instant::now())) } else { None },
                 Got::Undone(why) => self.undone = Some(why),
+                Got::Reconnected(e) => { self.busy = None; match e { None => { self.note = Some("Connected again".into()); for i in &mut self.items { if let Body::Error(f) = &mut i.body { f.lost = false; } } } Some(e) => self.error = Some(e) } }
                 Got::Auto(on, e) => { self.auto = on; if std::mem::take(&mut self.switching) { self.busy = None; } if let Some(e) = e { self.error = Some(e); } }
                 Got::Ended(run, commit, r) => {
                     let (date, time) = now();
@@ -938,7 +969,12 @@ impl SqlTab {
         let p = palette(ui.ctx());
         match &self.items[i].body {
             Body::Message(m) => { ui.add_space(10.0); ui.label(RichText::new(m).size(17.0)); theme::dim(ui, line(&self.items[i].sql, 300)); return; }
-            Body::Error(e) => { let e = e.clone(); ScrollArea::vertical().auto_shrink(false).show(ui, |ui| fault(ui, &e, &self.items[i].sql)); return; }
+            Body::Error(e) => {
+                let (e, sql, idle) = (e.clone(), self.items[i].sql.clone(), self.busy.is_none() && !self.cancelling);
+                let go = ScrollArea::vertical().auto_shrink(false).show(ui, |ui| { fault(ui, &e, &sql); ui.add_space(8.0); e.lost && ui.add_enabled(idle, Button::new("Reconnect")).clicked() }).inner;
+                if go { self.begin(); let _ = self.ask.send(Ask::Reconnect); }
+                return;
+            }
             Body::Grid(_) => {}
         }
         if self.record { Panel::right(ui.scope_id().with("record")).resizable(true).default_size(380.0).min_size(240.0).frame(Frame::new().fill(p.side).corner_radius(6).inner_margin(12)).show(ui, |ui| self.record_view(ui, i)); }
@@ -1364,15 +1400,46 @@ mod tests {
         // The next connection doesn't fall back to committing at once.
         run(&mut t, "delete from orders");
         assert!(t.holding());
+        // It was gone before the commit was sent, so there's no doubt
         cut(&t);
         t.end(true); settle(&mut t);
-        assert!(t.undone == Some(UNSURE) && !t.holding() && t.error.is_some());
+        assert!(t.undone == Some(LOST) && !t.holding() && t.error.is_some());
         // With nothing waiting, there is nothing to report.
         t.undone = None;
         run(&mut t, "select * from orders");
         cut(&t);
         run(&mut t, "select * from orders");
         assert!(t.undone.is_none());
+    }
+    #[test]
+    fn a_closed_connection_is_replaced() {
+        let mut t = tab(false);
+        let ports = t.system.ports.unwrap();
+        let fault = |t: &SqlTab| match &t.items[0].body { Body::Error(f) => Some(f.clone()), _ => None };
+        let restart = || assert!(crate::demo::restart(&ports) > 0);
+        // Nobody notices, whether it reads or changes something, as nothing was sent.
+        for s in ["select * from orders", "delete from orders where order_no = 1"] { restart(); run(&mut t, s); assert!(fault(&t).is_none() && t.error.is_none(), "{s}"); }
+        restart();
+        t.toggle_auto(); settle(&mut t);
+        assert!(!t.auto && t.error.is_none());
+        t.toggle_auto(); settle(&mut t);
+        // An option set in it would be missed, so that's said once, and nothing is run.
+        run(&mut t, "set schema demolib");
+        restart();
+        run(&mut t, "delete from orders");
+        let f = fault(&t).unwrap();
+        assert!(f.lost && f.text.contains("so this wasn't run") && f.help.contains("SET options"), "{} {}", f.text, f.help);
+        run(&mut t, "delete from orders");
+        assert!(fault(&t).is_none());
+        // Cut off halfway, it may have worked. It isn't sent again, nor is the rest of a script.
+        crate::demo::cut(&ports, 1);
+        run(&mut t, "delete from orders");
+        let f = fault(&t).unwrap();
+        assert!(f.lost && f.text == "The connection was lost. The system closed the connection" && f.help.contains("check whether it finished"), "{} {}", f.text, f.help);
+        run(&mut t, "select * from orders");
+        crate::demo::cut(&ports, 1);
+        run(&mut t, "set schema demolib; delete from orders; select * from orders");
+        assert!(t.script.as_ref().unwrap().steps.len() == 1 && t.error.as_ref().unwrap().contains("statement 1 of 3, because the connection was lost"), "{:?}", t.error);
     }
     #[test]
     fn stopping_early_keeps_waiting_changes() {

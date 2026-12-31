@@ -22,10 +22,15 @@ pub enum Error {
     /// nothing was sent. These are password levels.
     Weaker { was: u8, now: u8 },
 }
+impl Error {
+    /// The other side closed the connection, rather than not answering.
+    pub fn cut(&self) -> bool { use io::ErrorKind::*; matches!(self, Error::Io(e) if matches!(e.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe)) }
+}
 impl From<io::Error> for Error { fn from(e: io::Error) -> Self { Error::Io(e) } }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
+            Error::Io(_) if self.cut() => f.write_str("The system closed the connection"),
             Error::Io(e) => write!(f, "{e}"),
             Error::Untrusted { reason, .. } => write!(f, "Certificate not trusted: {reason}"),
             Error::Protocol(s) => write!(f, "Unexpected response: {s}"),
@@ -48,6 +53,25 @@ impl Stream {
     /// A second handle to the socket, for shutting it down from another thread.
     pub fn socket(&self) -> io::Result<TcpStream> {
         match self { Stream::Plain(s) => s.try_clone(), Stream::Tls(s) => s.sock.try_clone() }
+    }
+    /// Whether the system has closed this, as it does when it restarts. Only for a connection on
+    /// which nothing is under way: what's asked next would be lost, but nothing has been yet.
+    pub fn ended(&mut self) -> bool {
+        let wait = |s: &mut Stream, on: bool| match s { Stream::Plain(s) => s.set_nonblocking(!on), Stream::Tls(s) => s.sock.set_nonblocking(!on) }.is_ok();
+        let quiet = |e: io::Error| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
+        if !wait(self, false) { return true; }
+        let gone = match self {
+            Stream::Plain(s) => s.peek(&mut [0]).map_or_else(|e| !quiet(e), |n| n == 0),
+            // TLS may have something of its own to say first
+            Stream::Tls(s) => loop {
+                match s.conn.read_tls(&mut s.sock) {
+                    Ok(0) => break true,
+                    Ok(_) => if s.conn.process_new_packets().map_or(true, |s| s.peer_has_closed()) { break true },
+                    Err(e) => break !quiet(e),
+                }
+            },
+        };
+        !wait(self, true) || gone
     }
 }
 impl Read for Stream {

@@ -82,6 +82,13 @@ pub fn verb(s: &str) -> String {
 }
 pub fn kind(s: &str) -> Kind { match verb(s).as_str() { "SELECT" | "WITH" | "VALUES" => Kind::Query, "CALL" => Kind::Call, _ => Kind::Other } }
 
+/// Whether a statement may leave something behind in its connection that others rely on, such as
+/// an option or a table in QTEMP. What isn't known to leave nothing counts.
+pub fn stays(s: &str) -> bool {
+    !matches!(verb(s).as_str(), "" | "SELECT" | "WITH" | "VALUES" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE" | "CREATE" | "ALTER" | "DROP" | "COMMENT" | "LABEL" | "GRANT" | "REVOKE" | "COMMIT" | "ROLLBACK")
+        || solid(s).iter().any(|t| s[t.1.clone()].trim_matches('"').eq_ignore_ascii_case("QTEMP"))
+}
+
 /// `Some(true)` for COMMIT and `Some(false)` for ROLLBACK, but not for
 /// ROLLBACK TO SAVEPOINT, which leaves the transaction open.
 pub fn ending(s: &str) -> Option<bool> {

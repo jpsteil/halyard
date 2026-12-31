@@ -187,6 +187,8 @@ impl Database {
         Ok(d)
     }
     pub fn socket(&self) -> std::io::Result<std::net::TcpStream> { self.s.socket() }
+    /// See `Stream::ended`.
+    pub fn ended(&mut self) -> bool { self.s.ended() }
     /// `None` when the server didn't name its job.
     pub fn canceller(&self) -> Option<Canceller> { (!self.job.is_empty()).then(|| Canceller { login: self.login.clone(), level: self.level, job: self.job.clone() }) }
 

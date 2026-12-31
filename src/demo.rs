@@ -12,8 +12,36 @@ pub struct Demo { pub telnet: u16, pub ssh: u16, pub ports: Ports }
 fn serve(f: impl Fn(TcpStream) -> Option<()> + Send + Sync + Copy + 'static) -> std::io::Result<u16> {
     let l = TcpListener::bind(("127.0.0.1", 0))?;
     let port = l.local_addr()?.port();
-    std::thread::spawn(move || for s in l.incoming().flatten() { std::thread::spawn(move || f(s)); });
+    std::thread::spawn(move || for s in l.incoming().flatten() {
+        #[cfg(test)]
+        if let Ok(s) = s.try_clone() { OPEN.lock().unwrap_or_else(|e| e.into_inner()).push((port, s)); }
+        std::thread::spawn(move || f(s));
+    });
     Ok(port)
+}
+#[cfg(test)]
+static OPEN: std::sync::Mutex<Vec<(u16, TcpStream)>> = std::sync::Mutex::new(vec![]);
+/// Close all connections to these ports, as a restart does. How many there were.
+#[cfg(test)]
+pub fn restart(ports: &Ports) -> usize {
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (gone, left): (Vec<_>, Vec<_>) = open.drain(..).partition(|(p, _)| [ports.file, ports.print, ports.database].contains(p));
+    *open = left;
+    gone.iter().filter(|(_, s)| s.shutdown(std::net::Shutdown::Both).is_ok()).count()
+}
+#[cfg(test)]
+static CUT: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(vec![]);
+/// Close the connection instead of answering, for the next so many requests to these ports.
+#[cfg(test)]
+pub fn cut(ports: &Ports, times: usize) { for p in [ports.file, ports.print, ports.database] { CUT.lock().unwrap_or_else(|e| e.into_inner()).extend(std::iter::repeat_n(p, times)); } }
+fn asked(s: &mut TcpStream) -> Option<Packet> {
+    let r = Packet::receive(s).ok()?;
+    #[cfg(test)]
+    {
+        let (port, mut cut) = (s.local_addr().ok()?.port(), CUT.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(i) = cut.iter().position(|p| *p == port) { cut.remove(i); let _ = s.shutdown(std::net::Shutdown::Both); return None; }
+    }
+    Some(r)
 }
 
 pub fn start() -> std::io::Result<Demo> {
@@ -274,6 +302,14 @@ pub fn leftovers() -> bool { SHARED.lock().unwrap_or_else(|e| e.into_inner()).ke
 /// Make a folder every connection sees.
 #[cfg(test)]
 pub fn folder(path: &str) { SHARED.lock().unwrap_or_else(|e| e.into_inner()).insert(path.into(), None); }
+/// Make a file, and a member in a source file of its own, that outlast connections.
+#[cfg(test)]
+pub fn lasting(path: &str, member: &str) {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner()).insert(path.into(), Some(NOTES.into()));
+    let (file, _) = member.split_once('/').unwrap();
+    let mut all = sources();
+    for n in [format!("{file}/"), member.into()] { all.insert(n, vec![(100, 240_115, "**free".into())]); }
+}
 fn shared(path: &str) -> bool { path.starts_with("/home/demo/ai") || path.starts_with("/tmp/halyard-") }
 /// Paths to contents; `None` is a folder. Each connection starts afresh, except for what's shared.
 type Tree = std::collections::BTreeMap<String, Option<Vec<u8>>>;
@@ -295,7 +331,7 @@ fn files(mut s: TcpStream) -> Option<()> {
     const NEWEST: u16 = 24;
     let mut level = 0u16;
     loop {
-        let r = Packet::receive(&mut s).ok()?;
+        let r = asked(&mut s)?;
         // Held until the change is kept, though the answer goes out before.
         let mut all = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         fs.retain(|k, _| !shared(k));
@@ -392,7 +428,7 @@ fn print(mut s: TcpStream) -> Option<()> {
     list.extend((0..1500).map(|i| ("DAYEND", "BATCHJOB", 1 + i % 9, match i % 40 { 0 => "*MESSAGE", 1..4 => "*HELD", _ => "*READY" }, "013000", "OPERATOR")));
     let (mut open, mut sent) = (0usize, false);
     loop {
-        let r = Packet::receive(&mut s).ok()?;
+        let r = asked(&mut s)?;
         // The top flag bit means more replies follow; the request's ID is echoed.
         let reply = |rc: u8, last: bool| {
             let mut t = vec![0u8; 12];
@@ -804,7 +840,7 @@ fn database(mut s: TcpStream) -> Option<()> {
     let (mut open, mut left, mut at, mut slow): (Option<Table>, Vec<Table>, usize, bool) = (None, vec![], 0, false);
     let (mut change, mut last): (u32, (i32, &str, String)) = (0, (0, "00000", String::new()));
     loop {
-        let r = Packet::receive(&mut s).ok()?;
+        let r = asked(&mut s)?;
         let bitmap = r.u32(20).ok()?;
         let reply = |class: u16, code: i32| {
             let mut t = [0u8; 20];

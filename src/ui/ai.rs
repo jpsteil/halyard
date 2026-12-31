@@ -247,6 +247,8 @@ impl App {
         std::thread::spawn(move || {
             let slot = || idle.lock().unwrap_or_else(|e| e.into_inner());
             let mut quick = slot().take().filter(|i| Arc::ptr_eq(&i.0, &g)).map(|i| i.1);
+            // A restart of the system has closed it
+            if quick.as_mut().is_some_and(Database::ended) { quick = None; }
             let connect = || { let i = g.sign_on(&login)?; g.using(|| Database::connect(&login, i.password_level)) };
             let files = || { let i = g.sign_on(&login)?; g.using(|| Files::connect(&login, i.password_level)) };
             let r = job(&mut quick, &connect, &files);

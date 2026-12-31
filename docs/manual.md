@@ -22,6 +22,15 @@ Click a tool under a system to open it. If it's open already, Halyard asks wheth
 
 The dot on a tab is coloured while it is connected or signed on, and grey when it isn't. Drag a tab by its name to move it. While a member or file is open in the editor, its tab is named after it; point at the name to see where it is. The **Manual** button at the top right opens this manual.
 
+### When a connection is lost
+A system closes its connections when it restarts, and may close those that sit idle. SPOOL files, Files, Source and SQL then connect again by themselves the next time you do something, usually without your noticing.
+
+If the connection goes in the middle of something, Halyard tries once more if that only reads. It never repeats a change by itself, as that could do it twice. It says to check whether it worked instead. If the system can't be reached yet, choose **Reconnect** once it's back. What you were editing stays, and **Save** connects again too.
+
+In SQL, a new connection doesn't have the SET options and QTEMP tables of the old one, and changes waiting for a commit are undone. When there were any, or may have been, Halyard says so and doesn't run your statement until you run it again. A script stops there.
+
+5250 and SSH tabs show a **Reconnect** button, as their sessions end with the connection.
+
 ## 5250 terminal
 
 ![A terminal](terminal.png)

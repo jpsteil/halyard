@@ -1585,6 +1585,67 @@ mod tests {
         assert!(r.host().editor.as_ref().unwrap().wrong().unwrap().contains("characters long") && r.host().unsaved().is_some());
     }
     #[test]
+    fn tools_connect_again_after_a_restart() {
+        for (tool, name) in [(Tool::Spool, "spool"), (Tool::Files, "files"), (Tool::Source, "source")] {
+            let mut r = Rig::tool(tool);
+            let ports = r.app.cfg.systems[0].ports.unwrap();
+            // Closed while nothing was going on, and then just as something was asked.
+            assert!(crate::demo::restart(&ports) > 0);
+            r.click("Refresh"); r.idle();
+            assert_eq!(r.host().trouble(), None, "{name}");
+            crate::demo::cut(&ports, 1);
+            r.click("Refresh"); r.idle();
+            assert_eq!(r.host().trouble(), None, "{name}");
+            // It isn't back yet, so there's a button for when it is.
+            crate::demo::cut(&ports, 2);
+            r.click("Refresh"); r.idle();
+            let (e, lost) = r.host().trouble().map(|(e, l)| (e.to_string(), l)).unwrap();
+            assert!(lost && e.contains("The system closed the connection") && !e.contains("whether this worked"), "{name}: {e}");
+            r.shot(&format!("reconnect-{name}"));
+            r.click("Reconnect"); r.idle(); r.idle();
+            assert_eq!(r.host().trouble(), None, "{name}");
+            // A list of SPOOL files says so by filling up
+            if name != "spool" { r.o.find("Connected again"); }
+        }
+    }
+    #[test]
+    fn edits_survive_a_restart() {
+        crate::demo::lasting("/home/demo/ai-restart.txt", "QRESTART/SAVED");
+        for (tool, path) in [(Tool::Files, "/home/demo/ai-restart.txt"), (Tool::Source, "DEMOLIB/QRESTART/SAVED")] {
+            let mut r = Rig::editing(tool, path);
+            let ports = r.app.cfg.systems[0].ports.unwrap();
+            r.step(vec![Event::Text("a".into())]);
+            crate::demo::restart(&ports);
+            r.save();
+            assert_eq!((r.host().unsaved(), r.host().editor.as_ref().unwrap().wrong()), (None, None), "{path}");
+            // Cut off during a save, it isn't sent again by itself. Saving again does.
+            r.host().editor.as_mut().unwrap().text().push('b');
+            crate::demo::cut(&ports, 1);
+            r.save();
+            let h = r.host();
+            let e = h.editor.as_ref().unwrap().wrong().unwrap_or_else(|| panic!("{path}: {:?} {}", h.unsaved(), h.editor.as_ref().unwrap().asks())).to_string();
+            assert!(e.contains("The system closed the connection") && r.host().unsaved().is_some(), "{path}: {e}");
+            r.save();
+            assert_eq!((r.host().unsaved(), r.host().editor.as_ref().unwrap().wrong()), (None, None), "{path}");
+        }
+    }
+    #[test]
+    fn an_ai_tool_connects_again_after_a_restart() {
+        use serde_json::json;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut r = Rig::new();
+        r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
+        r.app.cfg.systems[0].ai = vec!["DEMOLIB".into()];
+        r.sign_on(Tool::Source);
+        let ports = r.app.cfg.systems[0].ports.unwrap();
+        for _ in 0..2 {
+            let h = call(&mut r, port, "list_source", json!({ "system": "Demo", "place": "DEMOLIB/QRPGLESRC" }));
+            let (ok, t) = answer(&mut r, h);
+            assert!(ok && t.contains("ORDERS"), "{t}");
+            assert!(crate::demo::restart(&ports) > 0);
+        }
+    }
+    #[test]
     fn members_in_use_or_changed_are_safe() {
         let mut r = Rig::editing(Tool::Source, "DEMOLIB/QRPGLESRC/LOCKED");
         r.step(vec![Event::Text("x".into())]);

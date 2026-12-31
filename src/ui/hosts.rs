@@ -31,17 +31,29 @@ enum Ask { Connect(Login, Arc<Grant>), Spool(u64, String), Pages(Spooled), Act(S
     RenameSource(String, String, String), RemoveSource(String, String), /// A place, a name in it, its type if that changes, and its text.
     Describe(String, String, Option<String>, String), SaveSource(members::Member, PathBuf), Edit(Target), /// The command, more libraries to search, and whether it may replace what's there.
     Compile(members::Member, String, Vec<String>, bool), /// Save this text, even over a newer version if true.
-    Store(Box<Doc>, String, bool) }
+    Store(Box<Doc>, String, bool), Reconnect }
+impl Ask {
+    /// The same again, if it only reads, so that doing it twice changes nothing.
+    fn again(&self) -> Option<Ask> {
+        Some(match self {
+            Ask::Spool(n, u) => Ask::Spool(*n, u.clone()), Ask::Pages(f) => Ask::Pages(f.clone()), Ask::Messages(q) => Ask::Messages(q.clone()), Ask::Dir(d) => Ask::Dir(d.clone()),
+            Ask::Peek(p, n) => Ask::Peek(p.clone(), *n), Ask::Sources(p) => Ask::Sources(p.clone()), Ask::Set(v) => Ask::Set(v.clone()), Ask::Edit(t) => Ask::Edit(t.clone()),
+            _ => return None,
+        })
+    }
+}
 /// One file to send: where it is here, where it goes, and whether it may replace one there.
 struct Sending { from: PathBuf, to: String, replace: bool }
 enum Got { Compiled(members::Member, crate::host::compile::Compiled), /// Nothing was done, as this is there already.
     Exists(members::Member, String, crate::host::compile::Object), Sources(String, Vec<Item>), Opened(Box<Doc>, String), Stored(Box<Doc>), Conflict, Connected(String), Batch(u64, Vec<Spooled>), Listed(u64), Acted(Spooled, Action), Altered(Spooled, Change), Messages(Vec<Message>, Option<String>), Pages(Vec<String>, bool), Printers(Result<printing::Printers, String>), Printed(Result<String, String>), Dir(String, Vec<Entry>), Peek(Vec<u8>, bool), Note(String), Picked(Vec<PathBuf>), Progress(String), /// The folder on screen changed: what was done, what
     /// went wrong, and a path that is now another one.
-    Changed(String, Option<String>, Option<(String, String)>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String), Failed(String) }
+    Changed(String, Option<String>, Option<(String, String)>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String), /// Why, and whether there's no connection any more.
+    Failed(String, bool), Reconnected }
 
 const PEEK: usize = 256 * 1024;
 
-pub struct HostTab {
+pub struct HostTab { /// The error is that there's no connection any more.
+    lost: bool,
     pub system: System, pub kind: Kind,
     ask: Sender<Ask>, got: Receiver<Got>, tx: Sender<Got>,
     print: Option<PrintDialog>, printing: bool,
@@ -155,8 +167,11 @@ fn folder_summary(v: &[Entry], busy: bool) -> String {
     format!("{}, {}, {}", count(folders, "folder"), count(v.len() as u64 - folders, "file"), size(bytes))
 }
 
+fn unsure(e: &Error) -> String { format!("{e}, so check whether this worked") }
 /// One connection, reopened on demand after a network failure.
-struct Worker { stop: Arc<Stopper>, tx: Sender<Got>, ctx: Context, kind: Kind, login: Option<(Login, Arc<Grant>, u8)>, spool: Option<Spool>, files: Option<Files>, db: Option<Database> }
+struct Worker { stop: Arc<Stopper>, tx: Sender<Got>, ctx: Context, kind: Kind, login: Option<(Login, Arc<Grant>, u8)>, spool: Option<Spool>, files: Option<Files>, db: Option<Database>, /// The system cut off what was asked last, and part of its answer had been shown.
+    cut: bool, begun: bool, /// What's asked changes nothing.
+    reads: bool }
 impl Worker {
     fn spool(&mut self) -> Result<&mut Spool, Error> {
         if self.spool.is_none() { let (l, g, n) = self.login.as_ref().ok_or(Error::Host("Sign on first".into()))?; let s = g.using(|| Spool::connect(l, *n))?;
@@ -173,25 +188,45 @@ impl Worker {
     fn with_db<T>(&mut self, f: impl FnOnce(&mut Database) -> Result<T, Failure>) -> Result<T, Error> {
         if self.db.is_none() {
             let (l, g, n) = self.login.as_ref().ok_or(Error::Host("Sign on first".into()))?;
-            self.db = Some(g.using(|| Database::connect(l, *n)).map_err(|e| match e { Error::Io(e) => Error::Host(format!("This needs the database server, which didn't answer. {e}")), e => e })?);
+            self.db = Some(g.using(|| Database::connect(l, *n)).map_err(|e| match e { e @ Error::Io(_) => Error::Host(format!("This needs the database server, which didn't answer. {e}")), e => e })?);
         }
         f(self.db.as_mut().unwrap()).map_err(|e| match e {
             Failure::Sql(e) => Error::Host(e.to_string()),
-            Failure::Link(e) => { self.db = None; Error::Host(format!("The connection was lost, so check whether this worked. {e}")) }
+            Failure::Link(e) => { self.db = None; self.cut = e.cut(); Error::Host(match (self.cut, self.reads) { (true, true) => e.to_string(), (true, false) => unsure(&e), (_, true) => format!("The connection was lost. {e}"), _ => format!("The connection was lost, so check whether this worked. {e}") }) }
         })
     }
+    fn live(&self) -> bool { match self.kind { Kind::Spool => self.spool.is_some(), Kind::Files => self.files.is_some(), Kind::Source => self.db.is_some() } }
+    /// Do what's asked on a connection that's still there, also if the system restarted meanwhile.
+    fn answer(&mut self, a: Ask) -> Result<Got, Error> {
+        if self.spool.as_mut().is_some_and(Spool::ended) { self.spool = None; }
+        if self.files.as_mut().is_some_and(Files::ended) { self.files = None; }
+        if self.db.as_mut().is_some_and(Database::ended) { self.db = None; }
+        let (again, had) = (a.again(), self.spool.is_some() || self.files.is_some() || self.db.is_some());
+        let calls = matches!(a, Ask::Connect(..) | Ask::Reconnect);
+        (self.cut, self.begun, self.reads) = (false, false, again.is_some());
+        let mut r = self.handle(a);
+        let clear = |w: &mut Worker, r: &Result<Got, Error>| if r.as_ref().is_err_and(|e| !matches!(e, Error::Host(_))) { w.spool = None; w.files = None; };
+        clear(self, &r);
+        // Some networks only say so when something is sent
+        if let (Err(e), Some(a), true) = (&r, again, had) { if (e.cut() || self.cut) && !self.begun { r = self.handle(a); clear(self, &r); } }
+        r.map_err(|e| if e.cut() && !calls && !self.reads { Error::Host(unsure(&e)) } else { e })
+    }
+    fn open(&mut self) -> Result<(), Error> { match self.kind { Kind::Spool => { self.spool()?; } Kind::Files => { self.files()?; } Kind::Source => { self.with_db(|_| Ok(()))?; } } Ok(()) }
     fn handle(&mut self, a: Ask) -> Result<Got, Error> {
         Ok(match a {
             Ask::Connect(l, g) => {
                 (self.login, self.spool, self.files, self.db) = (None, None, None, None);
                 let info = g.sign_on(&l)?;
                 self.login = Some((l, g, info.password_level));
-                match self.kind { Kind::Spool => { self.spool()?; } Kind::Files => { self.files()?; } Kind::Source => { self.with_db(|_| Ok(()))?; } }
+                self.open()?;
                 Got::Connected(info.version)
             }
+            Ask::Reconnect => { self.open()?; Got::Reconnected }
             Ask::Spool(n, u) => {
                 let (tx, ctx, stop) = (self.tx.clone(), self.ctx.clone(), self.stop.clone());
-                let r = self.spool()?.list(&u, |b| { let ok = tx.send(Got::Batch(n, b)).is_ok(); ctx.request_repaint(); ok && !stop.flag.load(Ordering::SeqCst) });
+                let mut begun = false;
+                let r = self.spool()?.list(&u, |b| { begun = true; let ok = tx.send(Got::Batch(n, b)).is_ok(); ctx.request_repaint(); ok && !stop.flag.load(Ordering::SeqCst) });
+                self.begun = begun;
                 // A stopped list leaves replies in flight, so start afresh.
                 if self.stop.flag.swap(false, Ordering::SeqCst) || matches!(r, Ok(false)) { self.spool = None; } else { r?; }
                 Got::Listed(n)
@@ -203,6 +238,7 @@ impl Worker {
             Ask::Answer(m, text, q) => {
                 let cl = m.answer(&text).map_err(Error::Host)?;
                 self.with_db(|d| command::run(d, &cl))?;
+                self.reads = true;
                 let left = self.with_db(|d| command::messages(d, &q)).map_err(|e| Error::Host(format!("The reply was sent, but the list couldn't be read again. {e}")))?;
                 Got::Messages(left, Some(format!("Answered {} with {}", if m.id.is_empty() { "the message" } else { &m.id }, text.trim())))
             }
@@ -324,18 +360,17 @@ impl HostTab {
         let stop = Arc::new(Stopper::default());
         let stopper = stop.clone();
         std::thread::spawn(move || {
-            let mut w = Worker { stop: stopper.clone(), tx: tx.clone(), ctx: ctx.clone(), kind, login: None, spool: None, files: None, db: None };
+            let mut w = Worker { stop: stopper.clone(), tx: tx.clone(), ctx: ctx.clone(), kind, login: None, spool: None, files: None, db: None, cut: false, begun: false, reads: false };
             for a in rx {
                 // Stop was pressed just as the last list finished: its socket is closed.
                 if stopper.flag.swap(false, Ordering::SeqCst) { w.spool = None; }
                 let connecting = matches!(a, Ask::Connect(..));
-                let r = w.handle(a).unwrap_or_else(|e| {
-                    if !matches!(e, Error::Host(_)) { w.spool = None; w.files = None; }
+                let r = w.answer(a).unwrap_or_else(|e| {
                     match e {
                         Error::Untrusted { fingerprint, reason } => Got::Untrusted(fingerprint, reason),
                         Error::Weaker { was, now } => Got::Weaker(was, now),
                         e if connecting || matches!(e, Error::Refused(_)) => Got::SignOnFailed(e.to_string()),
-                        e => Got::Failed(e.to_string()),
+                        e => Got::Failed(e.to_string(), !w.live()),
                     }
                 });
                 if tx.send(r).is_err() { break; }
@@ -348,7 +383,7 @@ impl HostTab {
         let sets = if kind == Kind::Source { crate::history::Kept::<crate::history::Sets>::open(file("library-sets.json"), &system.host).unwrap_or_else(|e| { error = Some(format!("The library sets can't be read. {e}")); Default::default() }) } else { Default::default() };
         let set = sets.now.chosen.clone().filter(|s| sets.now.sets.contains_key(s));
         let start = if kind == Kind::Files { "/home" } else { "" };
-        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error, recent, passing: None, wanted: None, marked: None, compile_next: false, find: Default::default(), sets, set, set_dialog: None, note: None, untrusted: None, weaker: None, search: Search::default(),
+        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error, recent, passing: None, wanted: None, marked: None, compile_next: false, find: Default::default(), sets, set, set_dialog: None, note: None, untrusted: None, weaker: None, lost: false, search: Search::default(),
             stop, listing: 0, version: String::new(), loading: false, partial: false, sort: match kind { Kind::Spool => (CREATED, true), _ => (0, false) }, tally: Tally::default(), stale: true,
             owner: "*CURRENT".into(), spool: vec![], chosen: None, pages: vec![], page: 0, cut: false, confirm: false,
             dir: start.into(), path_edit: start.into(), items: vec![], filter: String::new(), editor: None, entries: vec![], file: None, peek: None, as_ebcdic: false, task: None, picking: false, sending: false, change: None, inbox: None }
@@ -357,6 +392,8 @@ impl HostTab {
     pub fn marked(&self) -> Option<&str> { self.marked.as_deref() }
     #[cfg(test)]
     pub fn reading(&self) -> bool { self.chosen.is_some() && !self.pages.is_empty() }
+    #[cfg(test)]
+    pub fn trouble(&self) -> Option<(&str, bool)> { self.error.as_deref().map(|e| (e, self.lost)) }
     #[cfg(test)]
     pub fn place(&self) -> &str { &self.dir }
     #[cfg(test)]
@@ -370,7 +407,7 @@ impl HostTab {
         self.error = None;
         self.system = s.clone();
     }
-    fn send(&mut self, a: Ask) { self.busy = true; self.error = None; self.note = None; let _ = self.ask.send(a); }
+    fn send(&mut self, a: Ask) { self.busy = true; self.error = None; self.lost = false; self.note = None; let _ = self.ask.send(a); }
     fn sign_on(&mut self) {
         let (l, g) = self.gate.login(&self.system);
         self.send(Ask::Connect(l, g));
@@ -491,14 +528,15 @@ impl HostTab {
                 Got::Untrusted(f, r) => self.untrusted = Some((f, r)),
                 Got::Weaker(was, now) => self.weaker = Some((was, now)),
                 Got::SignOnFailed(e) => { self.connected = false; self.wanted = None; self.sending = false; self.partial |= std::mem::take(&mut self.loading); if let Some(d) = &mut self.editor { d.failed(e.clone()); } self.error = Some(e); }
-                Got::Failed(e) => {
+                Got::Reconnected => { if self.editor.is_none() { self.refresh(); } self.note = Some("Connected again".into()); }
+                Got::Failed(e, lost) => {
                     self.compile_next = false;
                     self.sending = false;
                     self.wanted = None;
                     if std::mem::take(&mut self.loading) { self.partial = true; }
                     if let Some(d) = &mut self.editor { d.failed(e); continue; }
                     // An open dialog covers the usual place for errors.
-                    if let Some(d) = &mut self.change { (d.wrong, d.focused) = (Some(e), false); } else if let Some(b) = &mut self.inbox { (b.wrong, b.focus) = (Some(e), true); } else { self.error = Some(e); }
+                    if let Some(d) = &mut self.change { (d.wrong, d.focused) = (Some(e), false); } else if let Some(b) = &mut self.inbox { (b.wrong, b.focus) = (Some(e), true); } else { self.error = Some(e); self.lost = lost; }
                 }
             }
         }
@@ -534,7 +572,9 @@ impl HostTab {
         self.send(Ask::Edit(t));
     }
     fn messages(&mut self, ui: &mut Ui) {
-        if let Some(e) = &self.error { ui.add(Label::new(RichText::new(e).color(palette(ui.ctx()).bad)).wrap()); }
+        let Some(e) = &self.error else { return };
+        ui.add(Label::new(RichText::new(e).color(palette(ui.ctx()).bad)).wrap());
+        if self.lost && !self.busy && ui.button("Reconnect").clicked() { self.send(Ask::Reconnect); }
     }
     fn retally(&mut self) -> bool {
         let stale = std::mem::take(&mut self.stale);

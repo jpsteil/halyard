@@ -35,6 +35,8 @@ fn names(len: usize) -> Vec<u8> {
 }
 
 impl Files {
+    /// See `Stream::ended`.
+    pub fn ended(&mut self) -> bool { self.s.ended() }
     pub fn connect(l: &Login, password_level: u8) -> Result<Files> {
         let mut s = auth::start(l, FILE, l.ports.file, password_level)?;
         let mut t = vec![0, 0];
