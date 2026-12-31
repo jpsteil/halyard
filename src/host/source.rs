@@ -47,6 +47,14 @@ pub fn list(d: &mut Database, place: &str) -> Result<(String, Vec<Item>)> {
     }).collect()))
 }
 
+/// Whether a library is there, for this user.
+pub fn there(d: &mut Database, library: &str) -> Result<bool> { Ok(!select(d, &format!("SELECT SYSTEM_SCHEMA_NAME FROM QSYS2.SYSSCHEMAS WHERE SYSTEM_SCHEMA_NAME = {}", quoted(library)), 1)?.1.is_empty()) }
+/// How long the lines of a library's source files can be, or of just one.
+pub fn widths(d: &mut Database, library: &str, file: Option<&str>) -> Result<Vec<(String, usize)>> {
+    let one = file.map(|f| format!(" AND SYSTEM_TABLE_NAME = {}", quoted(f))).unwrap_or_default();
+    let sql = format!("SELECT SYSTEM_TABLE_NAME, LENGTH FROM QSYS2.SYSCOLUMNS WHERE SYSTEM_TABLE_SCHEMA = {} AND SYSTEM_COLUMN_NAME = 'SRCDTA'{one}", quoted(library));
+    Ok(select(d, &sql, 40_000)?.1.iter().filter_map(|r| Some((r.first()?.show().trim().to_string(), r.get(1)?.show().trim().parse().ok()?))).collect())
+}
 /// Why this can't be the name of something new.
 pub fn bad_name(s: &str, what: &str) -> Option<String> { name(s, what).err() }
 /// Text about something, as a command takes it.

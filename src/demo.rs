@@ -443,7 +443,7 @@ enum Plan { Refuse(i32, &'static str, String), Rows(Table), Change(u32), Results
 fn plan(sql: &str, answered: &mut Vec<String>) -> Plan {
     use crate::sql;
     if let Some(c) = sql.strip_prefix("CALL QSYS2.QCMDEXC('").and_then(|c| c.strip_suffix("')")) { return command(&c.replace("''", "'"), answered); }
-    if let Some(p) = source(sql) { return p; }
+    if let Some(p) = compiling(sql).or_else(|| source(sql)) { return p; }
     if sql.contains("QSYS2.MESSAGE_QUEUE_INFO") { return Plan::Rows(inquiries(answered)); }
     let words: Vec<String> = sql.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).map(str::to_uppercase).collect();
     let after = |w: &str| words.iter().rposition(|x| x == w).and_then(|i| words.get(i + 1)).and_then(|n| n.parse::<usize>().ok());
@@ -498,6 +498,9 @@ fn command(cl: &str, answered: &mut Vec<String>) -> Plan {
         sources().insert(name, NEW.take());
         return Plan::Change(0);
     }
+    if cl.starts_with("RMVLIBLE LIB(") { return Plan::Change(0); }
+    if let Some(l) = cl.strip_prefix("ADDLIBLE LIB(") { return if l.starts_with("GONE)") { refuse("Library GONE not found.") } else { Plan::Change(0) }; }
+    if let Some(made) = compile(cl) { return if made { Plan::Change(0) } else { refuse("Compilation stopped. Severity 30 errors found in program.") }; }
     // Renaming and deleting members and source files in DEMOLIB.
     let gone = |yes: bool| if yes { Plan::Change(0) } else { refuse("It isn't there, or the new name is taken.") };
     if let Some(f) = part("FILE").and_then(|f| f.strip_prefix("DEMOLIB/").map(String::from)) {
@@ -533,6 +536,45 @@ fn command(cl: &str, answered: &mut Vec<String>) -> Plan {
     }
 }
 
+/// What was compiled, and what was last said about each, as the compilers' events files have it.
+static MADE: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+static EVENTS: std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+fn now() -> String { let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs()); format!("{t:014}") }
+/// Pretend to compile: free-form statements must end with a semicolon. `None` if the command isn't a compile.
+fn compile(cl: &str) -> Option<bool> {
+    let made = crate::host::compile::makes(cl).ok()?;
+    let part = |k: &str| cl.split_once(&format!(" {k}(")).and_then(|c| c.1.split_once(')')).map(|c| c.0.to_string()).unwrap_or_default();
+    let (file, member) = (part("SRCFILE"), part("SRCMBR"));
+    let mut v = vec![format!("TIMESTAMP  0 {}", now()), "PROCESSOR  0 000 1".into(), format!("FILEID     0 001 000000 026 {file}({member}) 20260115093000 0")];
+    let lines = sources().get(&format!("{}/{member}", file.trim_start_matches("DEMOLIB/"))).cloned();
+    let mut good = lines.is_some();
+    let lines = lines.unwrap_or_default();
+    for (i, l) in lines.iter().enumerate().map(|(i, l)| (i + 1, l.2.trim_end())) {
+        let mut say = |id: &str, sev: &str, at: usize, text: &str| v.push(format!("ERROR      0 001 1 {i:06} {i:06} {at:03} {i:06} {at:03} {id} {sev} {:03} {text}", text.len()));
+        if !l.is_empty() && !l.starts_with("**") && !l.trim_start().starts_with("//") && !l.ends_with(';') { good = false; say("DEM0001", "S 30", l.chars().count(), "The statement doesn't end with a semicolon."); }
+        if l.starts_with("dcl-f") { say("DEM0002", "I 00", 1, "The file is described by the system."); }
+    }
+    v.push(format!("FILEEND    0 001 {:06}", lines.len()));
+    if good { MADE.lock().unwrap_or_else(|e| e.into_inner()).insert(made.to_string()); }
+    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).insert(made.to_string(), v);
+    Some(good)
+}
+/// Statements used around a compile.
+fn compiling(sql: &str) -> Option<Plan> {
+    let list = |v: Vec<String>| Plan::Rows(Table { fields: vec![("EVFEVENT", 449, 400, 0, 0, 37)], rows: v.iter().map(|s| vec![vary(s, 400)]).collect() });
+    if sql.starts_with("VALUES VARCHAR_FORMAT(CURRENT TIMESTAMP, 'YYYYMMDDHH24MISS')") { return Some(list(vec![now()])); }
+    if sql.starts_with("SELECT SYSTEM_SCHEMA_NAME FROM QSYS2.LIBRARY_LIST_INFO WHERE") { return Some(list(vec![])); }
+    if let Some(q) = sql.strip_prefix("SELECT OBJNAME FROM TABLE(QSYS2.OBJECT_STATISTICS('") {
+        let p: Vec<&str> = q.split('\'').collect();
+        return Some(list(p.get(4).filter(|n| MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&format!("{}/{n}", p[0]))).map(|n| n.to_string()).into_iter().collect()));
+    }
+    if let Some(a) = sql.strip_prefix("CREATE OR REPLACE ALIAS QTEMP.HALYARDEVF FOR ") {
+        let name = a.replace("\".\"EVFEVENT\"(\"", "/").replace(['"', ')'], "");
+        return Some(if EVENTS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&name) { ALIAS.set(name); Plan::Change(0) } else { Plan::Refuse(-204, "42704", "EVFEVENT was not found.".into()) });
+    }
+    sql.starts_with("SELECT EVFEVENT FROM QTEMP.HALYARDEVF").then(|| list(EVENTS.lock().unwrap_or_else(|e| e.into_inner()).get(&ALIAS.with_borrow(String::clone)).cloned().unwrap_or_default()))
+}
+
 /// A source line: sequence number in hundredths, date and text.
 type SourceLine = (i64, i64, String);
 type Members = std::collections::BTreeMap<String, Vec<SourceLine>>;
@@ -565,6 +607,8 @@ fn source(sql: &str) -> Option<Plan> {
     let list = |v: &[[&str; 5]]| text(&["NAME", "KIND", "TEXT", "LINES", "CHANGED"], v.iter().map(|r| r.map(String::from).to_vec()).collect());
     if sql.contains("QSYS2.LIBRARY_LIST_INFO") { return Some(list(&[["DEMOLIB", "", "Demo data", "0", ""], ["QGPL", "", "General purpose library", "0", ""]])); }
     if sql.starts_with("SELECT SYSTEM_SCHEMA_NAME, SCHEMA_TEXT") { return Some(text(&["NAME", "TEXT"], [["DEMOLIB", "Demo data"], ["DEMOTEST", "Demo programs being tested"], ["QGPL", "General purpose library"]].iter().filter(|l| sql.contains(&format!("'{}'", l[0]))).map(|l| l.map(String::from).to_vec()).collect())); }
+    if sql.starts_with("SELECT SYSTEM_SCHEMA_NAME FROM QSYS2.SYSSCHEMAS") { return Some(text(&["NAME"], ["DEMOLIB", "DEMOTEST", "QGPL"].iter().filter(|l| sql.contains(&format!("'{l}'"))).map(|l| vec![l.to_string()]).collect())); }
+    if sql.contains("SYSTEM_COLUMN_NAME = 'SRCDTA'") { return Some(text(&["NAME", "LENGTH"], if sql.contains("'DEMOLIB'") { sources().keys().filter_map(|k| k.strip_suffix('/')).filter(|f| !sql.contains(" SYSTEM_TABLE_NAME = ") || sql.ends_with(&format!("'{f}'"))).map(|f| vec![f.to_string(), "80".into()]).collect() } else { vec![] })); }
     if sql.contains("FILE_TYPE = 'S'") { return Some(text(&["NAME", "KIND", "TEXT", "LINES", "CHANGED"], if sql.contains("'DEMOLIB'") { sources().keys().filter_map(|k| k.strip_suffix('/')).map(|f| vec![f.to_string(), String::new(), said(&format!("{f}/")).1, "0".into(), String::new()]).collect() } else { vec![] })); }
     if sql.contains("QSYS2.SYSPARTITIONSTAT") {
         return Some(text(&["NAME", "KIND", "TEXT", "LINES", "CHANGED"], if let Some(f) = sql.split_once("SYSTEM_TABLE_NAME = '").and_then(|a| a.1.split_once('\'')).map(|f| format!("{}/", f.0)) { sources().iter().filter_map(|(n, l)| Some((n.strip_prefix(&f)?, l))).filter(|m| !m.0.is_empty()).map(|(n, l)| { let (kind, about) = said(&format!("{f}{n}")); vec![n.to_string(), kind, about, l.len().to_string(), "2026-01-15 09:30:00.000000".into()] }).collect() } else { vec![] }));

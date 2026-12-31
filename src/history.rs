@@ -72,7 +72,8 @@ impl Places {
 /// Libraries kept together under a name, for one system, and the set used last.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Sets { pub sets: BTreeMap<String, Vec<String>>, pub chosen: Option<String> }
+pub struct Sets { pub sets: BTreeMap<String, Vec<String>>, pub chosen: Option<String>, /// The set compiles use, or empty for the library list. `None` until one is picked.
+    pub compile: Option<String> }
 /// Something remembered for each system in a file. Without one it lasts as long as the tab.
 #[derive(Clone, Default)]
 pub struct Kept<T> { file: Option<PathBuf>, system: String, pub now: T }

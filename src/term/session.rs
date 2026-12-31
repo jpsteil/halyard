@@ -10,7 +10,8 @@ pub enum Status { /// Not started.
     Idle, Connecting, Connected, Closed(String), Untrusted { fingerprint: String, reason: String } }
 
 #[derive(Clone, Debug, Default)]
-pub struct Options { pub host: String, pub port: u16, pub tls: bool, pub pin: String, pub device: String, pub wide: bool, /// Skip the sign-on screen, if the system allows it.
+pub struct Options { pub host: String, pub port: u16, pub tls: bool, pub pin: String, pub device: String, pub wide: bool, /// One of `ebcdic::TERMINALS` by its keyboard type; empty is US English.
+    pub keyboard: String, /// Skip the sign-on screen, if the system allows it.
     pub sign_on: Option<crate::host::auth::Terminal> }
 
 pub struct Shared { pub display: Display, pub status: Status, pub system: String, pub device: String }
@@ -24,6 +25,7 @@ impl Session {
     pub fn start(o: Options, wake: impl Fn() + Send + 'static) -> Session {
         let shared = Arc::new(Mutex::new(Shared {
             display: Display::new(o.wide), status: Status::Connecting, system: String::new(), device: String::new() }));
+        lock(&shared).display.screen.page = crate::ebcdic::terminal(&o.keyboard).0;
         let (tx, rx) = mpsc::channel();
         let s = shared.clone();
         std::thread::spawn(move || {
@@ -56,6 +58,7 @@ fn run(o: &Options, s: &Mutex<Shared>, rx: &mpsc::Receiver<Vec<u8>>, wake: &impl
     c.set_read_timeout(Some(Duration::from_millis(12)))?;
     let mut t = Telnet::new(o.wide, &o.device);
     t.sign_on = o.sign_on.clone();
+    t.keyboard = o.keyboard.clone();
     let mut buf = [0u8; 16384];
     loop {
         loop {

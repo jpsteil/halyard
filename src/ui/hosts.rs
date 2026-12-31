@@ -1,10 +1,12 @@
 //! Spooled file, IFS and source member tabs. Network work runs on one worker thread per tab.
+mod compile;
 mod editor;
 mod find;
 mod recent;
 mod sets;
 mod source;
 use editor::{Doc, Editor, Target};
+pub use editor::{no_outline, set_no_outline};
 use super::icons::{self, Icon};
 use super::search::{Row, Search, Tally};
 use super::signon::{Gate, Grant};
@@ -27,11 +29,13 @@ enum Ask { Connect(Login, Arc<Grant>), Spool(u64, String), Pages(Spooled), Act(S
     MakeFile(String), MakeSource(String, String, u16, String), MakeMember(members::Member, String, String), Rename(String, String), Remove(String, bool), Sources(String), /// List these libraries.
     Set(Vec<String>), /// These work on a name in a library or source file.
     RenameSource(String, String, String), RemoveSource(String, String), /// A place, a name in it, its type if that changes, and its text.
-    Describe(String, String, Option<String>, String), SaveSource(members::Member, PathBuf), Edit(Target), /// Save this text, even over a newer version if true.
+    Describe(String, String, Option<String>, String), SaveSource(members::Member, PathBuf), Edit(Target), /// The command, more libraries to search, and whether it may replace what's there.
+    Compile(members::Member, String, Vec<String>, bool), /// Save this text, even over a newer version if true.
     Store(Box<Doc>, String, bool) }
 /// One file to send: where it is here, where it goes, and whether it may replace one there.
 struct Sending { from: PathBuf, to: String, replace: bool }
-enum Got { Sources(String, Vec<Item>), Opened(Box<Doc>, String), Stored(Box<Doc>), Conflict, Connected(String), Batch(u64, Vec<Spooled>), Listed(u64), Acted(Spooled, Action), Altered(Spooled, Change), Messages(Vec<Message>, Option<String>), Pages(Vec<String>, bool), Printers(Result<printing::Printers, String>), Printed(Result<String, String>), Dir(String, Vec<Entry>), Peek(Vec<u8>, bool), Note(String), Picked(Vec<PathBuf>), Progress(String), /// The folder on screen changed: what was done, what
+enum Got { Compiled(members::Member, crate::host::compile::Compiled), /// Nothing was done, as this is there already.
+    Exists(members::Member, String, crate::host::compile::Object), Sources(String, Vec<Item>), Opened(Box<Doc>, String), Stored(Box<Doc>), Conflict, Connected(String), Batch(u64, Vec<Spooled>), Listed(u64), Acted(Spooled, Action), Altered(Spooled, Change), Messages(Vec<Message>, Option<String>), Pages(Vec<String>, bool), Printers(Result<printing::Printers, String>), Printed(Result<String, String>), Dir(String, Vec<Entry>), Peek(Vec<u8>, bool), Note(String), Picked(Vec<PathBuf>), Progress(String), /// The folder on screen changed: what was done, what
     /// went wrong, and a path that is now another one.
     Changed(String, Option<String>, Option<(String, String)>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String), Failed(String) }
 
@@ -60,7 +64,8 @@ pub struct HostTab {
     recent: crate::history::Recent, /// A folder just added to it, dropped again if it only led to the next one.
     passing: Option<String>, /// A file to show once its folder is listed.
     wanted: Option<String>, /// The row clicked once, when opening takes two.
-    marked: Option<String>,
+    marked: Option<String>, /// Compile the member being opened.
+    compile_next: bool,
     find: find::Find,
     sets: crate::history::Kept<crate::history::Sets>, /// The one being worked with, if not the library list.
     set: Option<String>, set_dialog: Option<sets::SetDialog>,
@@ -204,6 +209,7 @@ impl Worker {
             Ask::Sources(p) => { let (p, v) = self.with_db(|d| members::list(d, &p).map_err(Failure::Link))?; Got::Sources(p, v) }
             Ask::Set(v) => Got::Sources(String::new(), self.with_db(|d| members::libraries(d, &v).map_err(Failure::Link))?),
             Ask::Edit(t) => self.fetch(t)?,
+            Ask::Compile(m, cl, libraries, replace) => match crate::host::compile::run(&mut self.alone()?, &m, &cl, &libraries, replace)? { crate::host::compile::Ran::Exists(o) => Got::Exists(m, cl, o), crate::host::compile::Ran::Done(c) => Got::Compiled(m, c) },
             Ask::Store(d, text, force) => self.store(*d, &text, force)?,
             Ask::Dir(d) => { let v = self.files()?.list(&d)?; Got::Dir(d, v) }
             Ask::Peek(p, size) => {
@@ -342,7 +348,7 @@ impl HostTab {
         let sets = if kind == Kind::Source { crate::history::Kept::<crate::history::Sets>::open(file("library-sets.json"), &system.host).unwrap_or_else(|e| { error = Some(format!("The library sets can't be read. {e}")); Default::default() }) } else { Default::default() };
         let set = sets.now.chosen.clone().filter(|s| sets.now.sets.contains_key(s));
         let start = if kind == Kind::Files { "/home" } else { "" };
-        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error, recent, passing: None, wanted: None, marked: None, find: Default::default(), sets, set, set_dialog: None, note: None, untrusted: None, weaker: None, search: Search::default(),
+        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error, recent, passing: None, wanted: None, marked: None, compile_next: false, find: Default::default(), sets, set, set_dialog: None, note: None, untrusted: None, weaker: None, search: Search::default(),
             stop, listing: 0, version: String::new(), loading: false, partial: false, sort: match kind { Kind::Spool => (CREATED, true), _ => (0, false) }, tally: Tally::default(), stale: true,
             owner: "*CURRENT".into(), spool: vec![], chosen: None, pages: vec![], page: 0, cut: false, confirm: false,
             dir: start.into(), path_edit: start.into(), items: vec![], filter: String::new(), editor: None, entries: vec![], file: None, peek: None, as_ebcdic: false, task: None, picking: false, sending: false, change: None, inbox: None }
@@ -461,8 +467,10 @@ impl HostTab {
                     self.note = said;
                 }
                 Got::Sources(d, v) => { self.arrived(&d); self.marked = None; self.path_edit = d.clone(); self.dir = d; self.items = v; self.sort_items(); }
-                Got::Opened(d, text) => { self.opened(&d); self.editor = Some(Editor::new(*d, text)); }
-                Got::Stored(d) => if let Some(e) = &mut self.editor { e.stored(*d); self.note = Some(format!("Saved {}", e.title())); },
+                Got::Opened(d, text) => { self.opened(&d); self.editor = Some(Editor::new(*d, text)); if std::mem::take(&mut self.compile_next) { self.plan_compile(); } }
+                Got::Stored(d) => if let Some(e) = &mut self.editor { e.stored(*d); self.note = Some(format!("Saved {}", e.title())); self.compile_saved(); },
+                Got::Compiled(m, c) => self.compiled(m, c),
+                Got::Exists(m, cl, o) => self.compile_exists(m, cl, o),
                 Got::Conflict => if let Some(e) = &mut self.editor { e.conflict(); },
                 Got::Batch(..) | Got::Printers(_) | Got::Printed(_) | Got::Picked(_) | Got::Progress(_) => {}
                 Got::Pages(p, cut) => { self.pages = p; self.cut = cut; self.page = 0; self.look(); }
@@ -484,6 +492,7 @@ impl HostTab {
                 Got::Weaker(was, now) => self.weaker = Some((was, now)),
                 Got::SignOnFailed(e) => { self.connected = false; self.wanted = None; self.sending = false; self.partial |= std::mem::take(&mut self.loading); if let Some(d) = &mut self.editor { d.failed(e.clone()); } self.error = Some(e); }
                 Got::Failed(e) => {
+                    self.compile_next = false;
                     self.sending = false;
                     self.wanted = None;
                     if std::mem::take(&mut self.loading) { self.partial = true; }

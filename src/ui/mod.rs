@@ -1,4 +1,5 @@
 //! Application shell: systems sidebar, tabs and the system editor.
+mod ai;
 mod grid;
 mod hosts;
 mod icons;
@@ -27,7 +28,8 @@ use terminal::Terminal;
 use theme::{palette, primary};
 
 enum View { Terminal(Box<Terminal>), Host(Box<HostTab>), Sql(Box<SqlTab>) }
-struct Tab { id: u64, view: View }
+struct Tab { id: u64, view: View, /// Opened by an AI tool.
+    ai: bool }
 impl Tab {
     fn system(&self) -> &System { match &self.view { View::Terminal(t) => &t.system, View::Host(h) => &h.system, View::Sql(q) => &q.system } }
     /// Connected, or for the tabs that reconnect by themselves, signed on.
@@ -42,7 +44,7 @@ impl Tab {
             let who = h.gate.user.trim().to_uppercase();
             return if h.gate.private && !who.is_empty() { format!("{n} - {} as {who}", h.system.title()) } else { format!("{n} - {}", h.system.title()) };
         }
-        let (system, what, gate) = match &self.view { View::Terminal(t) => return t.system.title().into(), View::Host(h) => (&h.system, match h.kind { Kind::Spool => "SPOOL", Kind::Files => "files", Kind::Source => "source" }, &h.gate), View::Sql(q) => (&q.system, "SQL", &q.gate) };
+        let (system, what, gate) = match &self.view { View::Terminal(t) => return if self.ai { format!("{} (AI)", t.system.title()) } else { t.system.title().into() }, View::Host(h) => (&h.system, match h.kind { Kind::Spool => "SPOOL", Kind::Files => "files", Kind::Source => "source" }, &h.gate), View::Sql(q) => (&q.system, "SQL", &q.gate) };
         let who = gate.user.trim().to_uppercase();
         if gate.private && !who.is_empty() { format!("{} {what} as {who}", system.title()) } else { format!("{} {what}", system.title()) }
     }
@@ -61,7 +63,8 @@ struct Leaving { exit: Exit, /// Terminals in use that this closes, until the us
 #[derive(Clone, Copy)]
 enum Tool { Spool, Files, Source, Sql }
 const TOOLS: [(Tool, &str); 4] = [(Tool::Spool, "SPOOL files"), (Tool::Files, "Files"), (Tool::Source, "Source"), (Tool::Sql, "SQL")];
-struct Editor { index: Option<usize>, draft: System, port: String, remove: bool, /// Showing how its terminals look, not how to connect.
+struct Editor { index: Option<usize>, draft: System, port: String, /// The libraries for AI tools, as typed.
+    ai: String, remove: bool, /// Showing how its terminals look, not how to connect.
     look: bool }
 
 /// Made from docs/manual.md by tools/build-manual.py.
@@ -123,7 +126,7 @@ impl App {
     }
     fn preferences(&mut self, ctx: &Context) {
         let Some(mut p) = self.prefs.take() else { return };
-        let o = p.show(ctx, &mut self.cfg, self.tabs.len(), &mut self.updates);
+        let o = p.show(ctx, &mut self.cfg, self.tabs.len(), &mut self.updates, &self.remote.ai.log);
         if o.save { self.save(); }
         if let Some(t) = o.theme { self.set_theme(ctx, t); }
         if let Some(n) = o.keep { self.keep_set(n); }
@@ -141,7 +144,7 @@ impl App {
         let t = self.cfg.theme(self.tabs.get(self.active).map(Tab::system));
         if t != self.themed { theme::apply(ctx, t); self.themed = t.into(); }
     }
-    fn add(&mut self, view: View) { self.next += 1; self.tabs.push(Tab { id: self.next, view }); self.active = self.tabs.len() - 1; }
+    fn add(&mut self, view: View) { self.next += 1; self.tabs.push(Tab { id: self.next, view, ai: false }); self.active = self.tabs.len() - 1; }
     /// Open a tool, signed on already if the system has a shared sign-on.
     fn launch(&mut self, s: &System, tool: Tool, private: bool, ctx: &Context) {
         let g = self.shared.get(s).filter(|_| !private);
@@ -278,7 +281,7 @@ impl App {
     }
     fn edit(&mut self, index: Option<usize>) {
         let draft = index.map(|i| self.cfg.systems[i].clone()).unwrap_or_default();
-        self.editor = Some(Editor { index, port: draft.port.to_string(), draft, remove: false, look: false });
+        self.editor = Some(Editor { index, port: draft.port.to_string(), ai: draft.ai.join(" "), draft, remove: false, look: false });
     }
     fn import(&mut self) {
         let found: Vec<System> = config::import().into_iter().filter(|s| !self.cfg.systems.iter().any(|x| x.host == s.host && x.port == s.port)).collect();
@@ -461,8 +464,9 @@ impl App {
         let Some(e) = &mut self.editor else { return };
         let p = palette(ctx);
         let (mut done, mut save, mut remove) = (false, false, false);
+        let ai = libraries(&e.ai);
         let port = e.port.trim().parse::<u16>().ok().filter(|n| *n > 0);
-        let valid = !e.draft.host.trim().is_empty() && port.is_some() && e.draft.user.trim().chars().count() <= 10 && e.draft.device.trim().chars().count() <= 10;
+        let valid = !e.draft.host.trim().is_empty() && port.is_some() && e.draft.user.trim().chars().count() <= 10 && e.draft.device.trim().chars().count() <= 10 && ai.is_ok();
         let m = Modal::new(Id::unique("editor")).frame(theme::dialog(ctx)).show(ctx, |ui| {
             ui.set_width(660.0);
             ui.heading(if e.index.is_some() { "System settings" } else { "Add system" });
@@ -478,7 +482,14 @@ impl App {
                     theme::field(&mut c[0], "User", &mut e.draft.user, "Optional", false);
                     theme::field(&mut c[1], "Device name", &mut e.draft.device, "Assigned by the system", false);
                 });
-                theme::field(ui, "Terminal port", &mut e.port, "992", false);
+                ui.columns(2, |c| {
+                    theme::field(&mut c[0], "Terminal port", &mut e.port, "992", false);
+                    c[1].spacing_mut().item_spacing.y = 4.0;
+                    c[1].label(RichText::new("Terminal characters").small().color(p.dim));
+                    c[1].spacing_mut().interact_size.y = 31.0;
+                    let now = crate::ebcdic::terminal(&e.draft.keyboard);
+                    ComboBox::from_id_salt("keyboard").width(c[1].available_width()).selected_text(now.1).show_ui(&mut c[1], |ui| for (n, name, k) in crate::ebcdic::TERMINALS { let k = if n == 37 { "" } else { k }; ui.selectable_value(&mut e.draft.keyboard, k.into(), name); }).response.on_hover_text("Match the system's own language, or characters such as @, # and [ come out as others");
+                });
                 if ui.checkbox(&mut e.draft.tls, "Encrypt with TLS").changed() {
                     if e.draft.tls && e.port == "23" { e.port = "992".into(); } else if !e.draft.tls && e.port == "992" { e.port = "23".into(); }
                 }
@@ -486,6 +497,11 @@ impl App {
                 ui.checkbox(&mut e.draft.wide, "Allow 27 × 132 screens");
                 ui.checkbox(&mut e.draft.sign_on, "Sign on to terminals from Halyard").on_hover_text("One sign-on opens terminals along with SPOOL files, Files, Source and SQL. The system decides whether to allow it (QRMTSIGN). Most that don't will show their own sign-on screen, but one set to *REJECT refuses the terminal: turn this off for it.");
                 ui.checkbox(&mut e.draft.production, "Production system").on_hover_text("Ask before every SQL UPDATE, DELETE, MERGE, ALTER and DROP, and start SQL tabs with Auto-commit off");
+                ui.add_space(4.0);
+                if e.draft.production { theme::dim(ui, "AI tools can't use a production system."); } else {
+                    theme::field(ui, "Libraries AI tools may change", &mut e.ai, "None, so they can't use this system", false);
+                    if let Err(w) = &ai { ui.colored_label(p.bad, w); }
+                }
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -503,6 +519,7 @@ impl App {
             let mut s = e.draft.clone();
             for v in [&mut s.host, &mut s.name, &mut s.user, &mut s.device] { *v = v.trim().to_string(); }
             s.port = port.unwrap_or(992);
+            s.ai = ai.unwrap_or_default();
             let i = e.index.unwrap_or(self.cfg.systems.len());
             // A trusted certificate and a password level belong to one host only.
             match self.cfg.systems.get(i) { Some(old) if old.host == s.host => s.level = old.level, Some(_) => { s.pin.clear(); s.level = None; } None => {} }
@@ -548,6 +565,8 @@ impl App {
         let ctx = ui.ctx().clone();
         self.wear(&ctx);
         theme::set_double(&ctx, self.cfg.double_click);
+        // Turned on and off in the editor, and kept here.
+        match hosts::no_outline(&ctx) { None => hosts::set_no_outline(&ctx, self.cfg.no_outline), Some(off) if off != self.cfg.no_outline => { self.cfg.no_outline = off; self.save(); } _ => {} }
         let p = palette(&ctx);
         // Take in background results first, so the bar and the view agree.
         for t in &mut self.tabs { match &mut t.view { View::Host(h) => h.poll(), View::Sql(q) => q.poll(), View::Terminal(v) => { v.poll(&ctx); if let Some(g) = self.shared.get(&v.system) { v.offer(&g, &ctx); } } } }
@@ -576,7 +595,14 @@ impl App {
         self.preferences(&ctx);
         self.updates.dialog(&ctx);
         self.leaving(&ctx);
+        self.questions(&ctx);
     }
+}
+/// Library names as typed, apart by blanks or commas.
+fn libraries(s: &str) -> Result<Vec<String>, String> {
+    let mut v: Vec<String> = vec![];
+    for n in s.split(|c: char| c.is_whitespace() || c == ',').filter(|n| !n.is_empty()).map(str::to_uppercase) { if let Some(e) = crate::host::source::bad_name(&n, "library") { return Err(e); } if !v.contains(&n) { v.push(n); } }
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -701,6 +727,11 @@ mod tests {
         /// Sign on to a tool.
         fn tool(tool: Tool) -> Rig {
             let mut r = Rig::new();
+            r.sign_on(tool);
+            r
+        }
+        fn sign_on(&mut self, tool: Tool) {
+            let r = self;
             let (s, ctx) = (r.app.cfg.systems[0].clone(), r.o.ctx.clone());
             r.app.launch(&s, tool, false, &ctx);
             for _ in 0..3 { r.step(vec![]); }
@@ -708,7 +739,6 @@ mod tests {
             r.key(Key::Enter);
             r.until("signed on", |a| matches!(&a.tabs[0].view, View::Host(h) if h.connected() && !h.waiting()));
             if tool as u8 == Tool::Source as u8 { r.shot("source-list"); }
-            r
         }
         fn save(&mut self) {
             for pressed in [true, false] { self.step(vec![Event::Key { key: Key::S, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND }]); }
@@ -1219,6 +1249,157 @@ mod tests {
         r.o.find("HELLO is already here");
     }
     #[test]
+    fn a_member_compiles_and_shows_its_errors() {
+        let settle = |r: &mut Rig| for _ in 0..6 { r.step(vec![]); };
+        let said = |r: &mut Rig| r.host().editor.as_ref().unwrap().said();
+        let mut r = Rig::tool(Tool::Source);
+        r.click("DEMOLIB");
+        r.idle();
+        r.click("QRPGLESRC");
+        r.idle();
+        r.click("New member");
+        r.step(vec![Event::Text("cmptest".into())]);
+        r.click("Create");
+        r.opened();
+        r.step(vec![Event::Text("**free\ndcl-f orders usage(*input);\n  total = 1\n*inlr = *on;".into())]);
+        // Not saved yet, so that comes first.
+        r.click("Compile");
+        settle(&mut r);
+        r.shot("compile-dialog");
+        r.o.find("Save and compile");
+        r.click("Save and compile");
+        r.until("compiled", |a| edits(a).is_some_and(|h| h.editor.as_ref().unwrap().said().is_some() && !h.waiting()));
+        settle(&mut r);
+        r.shot("compile-errors");
+        assert_eq!((said(&mut r), r.host().unsaved()), (Some((false, [1, 0, 1])), None));
+        // Clicking an error goes there.
+        r.click("DEM0001");
+        r.step(vec![]);
+        assert_eq!(r.host().editor.as_ref().unwrap().place(), (3, 11));
+        r.click("Show 1 note");
+        r.step(vec![]);
+        r.o.find("DEM0002");
+        *r.host().editor.as_mut().unwrap().text() = "**free\n*inlr = *on;".into();
+        r.click("Compile");
+        settle(&mut r);
+        r.click("Save and compile");
+        r.until("compiled", |a| edits(a).is_some_and(|h| h.editor.as_ref().unwrap().said().is_some_and(|s| s.0) && !h.waiting()));
+        settle(&mut r);
+        r.shot("compiled");
+        // Now there's a program to replace, which is asked once.
+        let again = |r: &mut Rig| { r.click("Compile"); settle(r); r.key(Key::Enter); r.idle(); settle(r); };
+        again(&mut r);
+        assert!(r.host().editor.as_ref().unwrap().compile_asks() && said(&mut r).is_none());
+        r.shot("compile-replace");
+        r.click("Go back");
+        assert!(!r.host().editor.as_ref().unwrap().compile_asks());
+        again(&mut r);
+        r.click("Replace it");
+        r.idle();
+        assert_eq!(said(&mut r), Some((true, [0, 0, 0])));
+        again(&mut r);
+        assert_eq!((said(&mut r), r.host().editor.as_ref().unwrap().compile_asks()), (Some((true, [0, 0, 0])), false));
+        // A production system asks every time.
+        r.host().system.production = true;
+        again(&mut r);
+        assert!(r.host().editor.as_ref().unwrap().compile_asks());
+        r.shot("compile-replace-production");
+        r.click("Go back");
+        r.click("Close");
+        r.idle();
+        // From the list, the member opens with the question ready.
+        r.right_click("CMPTEST");
+        r.click("Compile…");
+        r.opened();
+        assert!(r.host().editor.as_ref().unwrap().compile_asks());
+    }
+    #[test]
+    fn a_compile_looks_in_the_list_you_pick() {
+        let settle = |r: &mut Rig| for _ in 0..6 { r.step(vec![]); };
+        let uses = |r: &mut Rig| r.host().editor.as_ref().unwrap().compile_uses().map(String::from);
+        let mut r = Rig::editing(Tool::Source, "DEMOLIB/QRPGLESRC/ORDERS");
+        // Its type is known from the list, which this skipped.
+        r.click("Close");
+        r.idle();
+        r.click("DEMOLIB");
+        r.idle();
+        r.click("QRPGLESRC");
+        r.idle();
+        r.right_click("ORDERS");
+        r.click("Compile…");
+        r.opened();
+        settle(&mut r);
+        r.o.find("Looks in DEMOLIB, then in your own library list. Only this compile's job is affected.");
+        r.click("Your library list");
+        settle(&mut r);
+        r.click("New set…");
+        settle(&mut r);
+        r.step(vec![Event::Text("Orders app".into())]);
+        r.key(Key::Tab);
+        r.step(vec![Event::Text("qgpl demolib gone".into())]);
+        r.shot("compile-new-set");
+        // By its text, as the editor has a button of that name.
+        let pos = r.o.find("Save");
+        for pressed in [true, false] { r.step(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]); }
+        settle(&mut r);
+        // Back in the compile, with the new set picked and its order kept.
+        assert_eq!(uses(&mut r).as_deref(), Some("Orders app"));
+        r.o.find("Looks in QGPL, DEMOLIB, GONE, then in your own library list. Only this compile's job is affected.");
+        r.shot("compile-list");
+        r.key(Key::Enter);
+        r.idle();
+        // A library that isn't there stops it before anything is made.
+        assert!(r.host().editor.as_ref().unwrap().wrong().unwrap().starts_with("Nothing was run: library GONE can't be used."));
+        assert_eq!(r.host().editor.as_ref().unwrap().said(), None);
+        // The choice is kept for the next member, and Source still lists what it did.
+        r.click("Close");
+        r.idle();
+        assert_eq!(r.host().working_with().0, None);
+        assert_eq!(r.host().place(), "DEMOLIB/QRPGLESRC");
+        r.right_click("INVOICE");
+        r.click("Compile…");
+        r.opened();
+        settle(&mut r);
+        assert_eq!(uses(&mut r).as_deref(), Some("Orders app"));
+        r.click("Orders app");
+        settle(&mut r);
+        r.shot("compile-list-picker");
+        r.click("Your library list");
+        settle(&mut r);
+        assert_eq!(uses(&mut r), None);
+    }
+    #[test]
+    fn an_outline_goes_to_what_it_lists() {
+        let mut r = Rig::editing(Tool::Source, "DEMOLIB/QRPGLESRC/INVOICE");
+        let more = "dcl-c MAX 99;\ndcl-ds customer qualified;\n  name char(40);\nend-ds;\ndcl-pr sendMail extpgm('SENDMAIL');\nend-pr;\n".to_string() + &"\n// More of the program\n".repeat(60) + "\ndcl-proc showTotal;\n  dcl-s shown ind;\n  begsr tidy;\n  endsr;\nend-proc;\n";
+        r.host().editor.as_mut().unwrap().text().push_str(&format!("\n{more}"));
+        for _ in 0..4 { r.step(vec![]); }
+        r.click("showTotal");
+        for _ in 0..4 { r.step(vec![]); }
+        r.shot("outline");
+        let e = r.host().editor.as_mut().unwrap();
+        let line = e.text().lines().position(|l| l == "dcl-proc showTotal;").unwrap() + 1;
+        assert_eq!(e.place(), (line, 1));
+        // Typing goes on in the text, and the outline follows it.
+        r.step(vec![Event::Text("dcl-s newOne ind;".into())]);
+        r.step(vec![]);
+        r.o.find("newOne");
+        r.click("Outline");
+        assert!(r.app.cfg.no_outline);
+        r.shot("outline-hidden");
+        r.click("Outline");
+        assert!(!r.app.cfg.no_outline);
+        assert!(r.host().editor.as_ref().unwrap().unsaved());
+        // DDS has one of its own.
+        r.host().editor.as_mut().unwrap().retype("DSPF");
+        let row = |kind: &str, name: &str, more: &str| format!("     A          {kind} {name:<26}{more}\n");
+        *r.host().editor.as_mut().unwrap().text() = row("R", "CONTACTSFL", "SFL") + &row(" ", "OPT            1A  B  7  3", "") + &row("R", "CONTACTCTL", "SFLCTL(CONTACTSFL)") + &row(" ", "SEARCH        20A  B  4 12", "");
+        r.step(vec![]);
+        r.click("CONTACTCTL");
+        r.shot("outline-dds");
+        assert_eq!(r.host().editor.as_ref().unwrap().place(), (3, 1));
+    }
+    #[test]
     fn source_has_a_right_click_menu() {
         let mut r = Rig::tool(Tool::Source);
         r.click("DEMOLIB");
@@ -1348,12 +1529,168 @@ mod tests {
         assert!(a.host().unsaved().is_none() && b.host().unsaved().is_some() && b.host().editor.as_ref().unwrap().asks());
         b.shot("edit-conflict");
     }
+    /// Send an AI tool's call, and keep the app going until it answers or `done`.
+    fn call(r: &mut Rig, port: u16, name: &str, args: serde_json::Value) -> std::thread::JoinHandle<(bool, String)> {
+        use std::io::{Read, Write};
+        let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }).to_string();
+        let text = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer fedcba9876543210\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        r.step(vec![]);
+        std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(text.as_bytes()).unwrap();
+            let mut o = String::new();
+            s.read_to_string(&mut o).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&o[o.find("\r\n\r\n").unwrap()..]).unwrap();
+            let c = &v["result"]["content"][0];
+            (v["result"]["isError"] == false, c["text"].as_str().or(c["mimeType"].as_str()).unwrap().to_string())
+        })
+    }
+    fn answer(r: &mut Rig, h: std::thread::JoinHandle<(bool, String)>) -> (bool, String) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !h.is_finished() && Instant::now() < until { r.step(vec![]); std::thread::sleep(Duration::from_millis(5)); }
+        assert!(h.is_finished(), "no answer");
+        h.join().unwrap()
+    }
+    #[test]
+    fn an_ai_tool_writes_and_compiles() {
+        use serde_json::json;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut r = Rig::new();
+        r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
+        let ask = |r: &mut Rig, name: &str, args: serde_json::Value| { let h = call(r, port, name, args); answer(r, h) };
+        let m = |member: &str, more: serde_json::Value| { let mut v = json!({ "system": "Demo", "library": "DEMOLIB", "file": "QRPGLESRC", "member": member }); v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone()); v };
+        // Closed until libraries are named, and always if it's a production system.
+        assert!(ask(&mut r, "list_systems", json!({})).1.starts_with("No systems are open"));
+        assert!(ask(&mut r, "read_source", m("ORDERS", json!({}))).1.contains("isn't open to AI tools"));
+        r.app.cfg.systems[0].ai = vec!["DEMOLIB".into()];
+        r.app.cfg.systems[0].production = true;
+        assert!(!ask(&mut r, "read_source", m("ORDERS", json!({}))).0);
+        r.app.cfg.systems[0].production = false;
+        assert!(ask(&mut r, "read_source", m("ORDERS", json!({}))).1.contains("Nobody is signed on"));
+        r.sign_on(Tool::Source);
+        let (ok, t) = ask(&mut r, "list_systems", json!({}));
+        assert!(ok && t.contains("\"signed_on_as\":\"DEMO\"") && t.contains("DEMOLIB"), "{t}");
+        assert!(ask(&mut r, "list_source", json!({ "system": "demo", "place": "DEMOLIB/QRPGLESRC" })).1.contains("ORDERS"));
+        // An empty file and one that isn't there don't look the same.
+        assert!(ask(&mut r, "create_source_file", json!({ "system": "demo", "library": "DEMOLIB", "file": "QEMPTY" })).0);
+        for (place, says) in [("DEMOLIB/QRPGLESRC", "lines of up to 80 characters"), ("DEMOLIB", "QRPGLESRC  lines of up to 80 characters"), ("DEMOLIB/QEMPTY", "DEMOLIB/QEMPTY has no members. Its lines can have up to 80 characters"), ("DEMOLIB/NOSUCH", "DEMOLIB/NOSUCH isn't there, or isn't a source file"),
+            ("QGPL", "QGPL has no source files"), ("NOSUCH", "NOSUCH isn't there")] { let (_, t) = ask(&mut r, "list_source", json!({ "system": "demo", "place": place })); assert!(t.contains(says), "{place}: {t}"); }
+        // Only the libraries named for it can be changed.
+        let mut other = m("X", json!({ "text": "x", "type": "RPGLE" }));
+        other["library"] = "QGPL".into();
+        assert!(ask(&mut r, "write_source", other).1.starts_with("You may only change"));
+        assert!(ask(&mut r, "compile", m("ORDERS", json!({ "into": "QGPL" }))).1.starts_with("You may only change"));
+        // A member is made, and replaced only by someone who has seen it.
+        let (ok, t) = ask(&mut r, "write_source", m("AITEST", json!({ "text": "**free\noops\nreturn;\n", "type": "rpgle", "about": "Made by a test" })));
+        assert!(ok && t.starts_with("Created DEMOLIB/QRPGLESRC(AITEST)"), "{t}");
+        assert!(ask(&mut r, "write_source", m("AITEST", json!({ "text": "x" }))).1.contains("is there already"));
+        assert!(ask(&mut r, "write_source", m("AITEST", json!({ "text": "x", "version": "0" }))).1.contains("has changed since"));
+        let (ok, t) = ask(&mut r, "compile", m("AITEST", json!({})));
+        assert!(!ok && t.contains("wasn't made") && t.contains("Line 2, column") && t.contains("error"), "{t}");
+        assert!(ask(&mut r, "edit_source", m("AITEST", json!({ "edits": [{ "old": "nope", "new": "" }] }))).1.contains("appears 0 times"));
+        assert!(ask(&mut r, "edit_source", m("AITEST", json!({ "edits": [{ "old": "oops", "new": "x = 1;" }] }))).0);
+        let (ok, t) = ask(&mut r, "read_source", m("AITEST", json!({})));
+        assert!(ok && t.contains("type RPGLE") && t.contains("3 lines of up to") && t.ends_with("**free\nx = 1;\nreturn;"), "{t}");
+        let (ok, t) = ask(&mut r, "compile", m("AITEST", json!({})));
+        assert!(ok && t.contains("was made"), "{t}");
+        assert!(ask(&mut r, "compile", m("AITEST", json!({}))).1.contains("Send replace as true"));
+        assert!(ask(&mut r, "compile", m("AITEST", json!({ "replace": true }))).0);
+        r.app.prefs = Some(Prefs::new(Page::Ai));
+        r.shot("ai-preferences");
+    }
+    #[test]
+    fn a_system_says_which_characters_its_terminals_use() {
+        let mut r = Rig::new();
+        r.app.edit(Some(0));
+        for _ in 0..6 { r.step(vec![]); }
+        r.click("US English (037)");
+        for _ in 0..6 { r.step(vec![]); }
+        r.shot("characters-list");
+        r.click("German (273)");
+        for _ in 0..6 { r.step(vec![]); }
+        r.shot("characters");
+        r.click("Save");
+        r.step(vec![]);
+        assert_eq!(r.app.cfg.systems[0].keyboard, "AGB");
+        // Its next terminal reads and types that way.
+        r.terminal();
+        let View::Terminal(t) = &r.app.tabs[r.app.active].view else { panic!() };
+        assert_eq!(t.page(), 273);
+    }
+    #[test]
+    fn an_ai_tool_asks_before_it_reaches_further() {
+        use serde_json::json;
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut r = Rig::new();
+        r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
+        r.app.cfg.systems[0].ai = vec!["DEMOLIB".into()];
+        r.sign_on(Tool::Source);
+        // Wait for the question, and until it can be answered.
+        let asked = |r: &mut Rig| { let until = Instant::now() + Duration::from_millis(1000); while Instant::now() < until { r.step(vec![]); std::thread::sleep(Duration::from_millis(10)); } };
+        let h = call(&mut r, port, "run_sql", json!({ "system": "Demo", "sql": "SELECT * FROM DEMOLIB.CUSTOMERS", "rows": 2 }));
+        let (ok, t) = answer(&mut r, h);
+        assert!(ok && t.contains("\"columns\"") && t.contains("\"more\":true"), "{t}");
+        // One of its columns is very long.
+        let h = call(&mut r, port, "run_sql", json!({ "system": "Demo", "sql": "SELECT * FROM DEMOLIB.CUSTOMERS" }));
+        let (ok, t) = answer(&mut r, h);
+        assert!(ok && t.len() < 60_000 && t.contains("characters in all"), "{}", t.len());
+        let insert = json!({ "system": "Demo", "sql": "INSERT INTO DEMOLIB.LEDGER VALUES(1, 'A')" });
+        let h = call(&mut r, port, "run_sql", insert.clone());
+        asked(&mut r);
+        r.shot("ai-question");
+        // A click beside it isn't an answer.
+        let pos = pos2(1100.0, 600.0);
+        for pressed in [true, false] { r.step(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]); }
+        asked(&mut r);
+        assert!(!h.is_finished());
+        r.click("Don't allow");
+        let (ok, t) = answer(&mut r, h);
+        assert!(!ok && t.starts_with("The user didn't allow this"));
+        // Agreeing to all SQL leaves commands to be asked about.
+        let h = call(&mut r, port, "run_sql", insert.clone());
+        asked(&mut r);
+        r.click("Allow all SQL on Demo until Halyard closes");
+        r.click("Allow");
+        assert_eq!(answer(&mut r, h), (true, "1 rows changed".into()));
+        let h = call(&mut r, port, "run_sql", insert);
+        assert!(answer(&mut r, h).0);
+        let h = call(&mut r, port, "run_command", json!({ "system": "Demo", "command": "DLTLIB DEMOLIB" }));
+        asked(&mut r);
+        assert!(!h.is_finished());
+        r.key(Key::Escape);
+        assert!(!answer(&mut r, h).0);
+        // The user's own terminals are out of reach.
+        r.terminal();
+        let mine = r.app.tabs[r.app.active].id;
+        let h = call(&mut r, port, "read_screen", json!({ "terminal": mine }));
+        assert!(!answer(&mut r, h).0);
+        let h = call(&mut r, port, "open_terminal", json!({ "system": "Demo" }));
+        asked(&mut r);
+        r.shot("ai-terminal-question");
+        r.click("Allow");
+        let (ok, t) = answer(&mut r, h);
+        assert!(ok, "{t}");
+        let id = r.app.next;
+        assert_eq!(r.app.tabs.last().unwrap().label(), "Demo (AI)");
+        // It's at the sign-on screen, which is for the user.
+        let h = call(&mut r, port, "send_keys", json!({ "terminal": id, "steps": [{ "type": "x" }] }));
+        assert!(answer(&mut r, h).1.contains("hidden field"));
+        let h = call(&mut r, port, "send_keys", json!({ "terminal": id, "steps": [{ "key": "tab" }] }));
+        let (ok, t) = answer(&mut r, h);
+        assert!(ok && t.starts_with("Cursor at row"), "{t}");
+        let h = call(&mut r, port, "screenshot", json!({ "terminal": id }));
+        assert_eq!(answer(&mut r, h), (true, "image/png".into()));
+        let h = call(&mut r, port, "close_terminal", json!({ "terminal": id }));
+        assert!(answer(&mut r, h).0 && r.app.tabs.iter().all(|t| !t.ai));
+        r.app.edit(Some(0));
+        r.shot("ai-system-settings");
+    }
     #[test]
     fn the_api_runs_macros_and_takes_pictures() {
         use std::io::{Read, Write};
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let mut r = Rig::new();
-        r.app.cfg.api = config::Api { on: true, port, token: "0123456789abcdef".into() };
+        r.app.cfg.api = config::Api { on: true, port, token: "0123456789abcdef".into(), ..Default::default() };
         // Ask, and keep the app going until it answers.
         let ask = |r: &mut Rig, method: &str, path: &str, body: &str| -> (u16, Vec<u8>) {
             let text = format!("{method} /v1/{path} HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer 0123456789abcdef\r\nContent-Length: {}\r\n\r\n{body}", body.len());

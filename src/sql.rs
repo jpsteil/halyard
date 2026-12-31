@@ -103,6 +103,29 @@ pub fn may_change(s: &str) -> bool {
         _ => true,
     }
 }
+/// Whether this is one query that can't change anything, as far as can be told
+/// from its words. A function Halyard doesn't know might do anything.
+pub fn only_reads(s: &str) -> bool {
+    const KNOWN: &str = " IN AS AND OR NOT ON OVER WHERE WHEN THEN ELSE FROM SELECT VALUES UNION ALL EXCEPT INTERSECT EXISTS ANY SOME BY TABLE LATERAL JOIN HAVING BETWEEN LIKE USING CASE DISTINCT WITH GROUP SETS ROLLUP CUBE \
+CHAR VARCHAR GRAPHIC VARGRAPHIC DECIMAL DEC NUMERIC INTEGER INT BIGINT SMALLINT DOUBLE FLOAT REAL DATE TIME TIMESTAMP BINARY VARBINARY CLOB CAST DIGITS HEX COUNT SUM AVG MIN MAX STDDEV VARIANCE LISTAGG ROW_NUMBER RANK DENSE_RANK LAG LEAD FIRST_VALUE LAST_VALUE NTILE \
+COALESCE IFNULL NULLIF VALUE TRIM LTRIM RTRIM STRIP SUBSTR SUBSTRING LEFT RIGHT LENGTH UPPER LOWER UCASE LCASE REPLACE TRANSLATE LOCATE POSITION POSSTR CONCAT REPEAT SPACE LPAD RPAD REGEXP_LIKE REGEXP_SUBSTR REGEXP_REPLACE REGEXP_COUNT REGEXP_INSTR \
+ABS MOD ROUND TRUNCATE TRUNC CEIL CEILING FLOOR POWER SQRT SIGN DAY DAYS MONTH YEAR HOUR MINUTE SECOND DAYOFWEEK DAYOFYEAR WEEK QUARTER ADD_MONTHS LAST_DAY MONTHS_BETWEEN TIMESTAMPDIFF VARCHAR_FORMAT TO_CHAR TO_DATE TIMESTAMP_FORMAT EXTRACT RRN RID DECODE GREATEST LEAST ";
+    const SYSTEM: [&str; 9] = ["OBJECT_STATISTICS", "SPOOLED_FILE_INFO", "SPOOLED_FILE_DATA", "JOBLOG_INFO", "ACTIVE_JOB_INFO", "JOB_INFO", "IFS_OBJECT_STATISTICS", "SPLIT", "PROGRAM_EXPORT_IMPORT_INFO"];
+    let t = solid(s);
+    let text = |i: usize| s[t[i].1.clone()].to_ascii_uppercase();
+    if statements(s).len() != 1 || kind(s) != Kind::Query || may_change(s) { return false; }
+    (0..t.len()).all(|i| {
+        // The next number of a sequence is used up by asking for it.
+        if matches!(text(i).as_str(), "NEXT" | "NEXTVAL") { return false; }
+        if i == 0 || text(i) != "(" { return true; }
+        match t[i - 1].0 {
+            Token::Symbol | Token::Number => true,
+            Token::Word if i > 2 && matches!(text(i - 2).as_str(), "." | "/") => matches!(text(i - 3).as_str(), "QSYS2" | "SYSTOOLS") && SYSTEM.contains(&text(i - 1).as_str()),
+            Token::Word => KNOWN.contains(&format!(" {} ", text(i - 1))),
+            _ => false,
+        }
+    })
+}
 /// Whether a failure can leave part of the work done.
 pub fn many_steps(s: &str) -> bool { may_change(s) && (verb(s) == "CALL" || solid(s).iter().any(|t| s[t.1.clone()].eq_ignore_ascii_case("BEGIN")) && !matches!(verb(s).as_str(), "CREATE" | "ALTER")) }
 
@@ -340,6 +363,11 @@ mod tests {
     use super::*;
     fn split(s: &str) -> Vec<&str> { statements(s).into_iter().map(|r| &s[r]).collect() }
 
+    #[test]
+    fn plain_queries_only_read() {
+        for q in ["SELECT * FROM A.B WHERE X IN (1, 2)", "with t as (select count(*) n from a.b) select n from t", "VALUES CURRENT DATE", "SELECT TRIM(NAME) FROM LIB.T -- DELETE(1)", "SELECT * FROM TABLE(QSYS2.OBJECT_STATISTICS('L', '*PGM')) X"] { assert!(only_reads(q), "{q}"); }
+        for q in ["DELETE FROM A.B", "SELECT QSYS2.QCMDEXC('DLTLIB X') FROM SYSIBM.SYSDUMMY1", "SELECT QCMDEXC('DLTLIB X') FROM SYSIBM.SYSDUMMY1", "SELECT \"QCMDEXC\"('X') FROM A.B", "SELECT MYLIB.F(1) FROM A.B", "SELECT MYLIB.TRIM(1) FROM A.B", "SELECT F /* a */ (1) FROM A.B", "SELECT * FROM FINAL TABLE (INSERT INTO A.B VALUES(1))", "VALUES NEXT VALUE FOR A.S", "SELECT 1 FROM A.B; DELETE FROM A.B", "CALL X()", "SELECT QSYS2.HTTP_GET('http://x') FROM A.B", "SET X = 1", ""] { assert!(!only_reads(q), "{q}"); }
+    }
     #[test]
     fn splitting() {
         assert_eq!(split("select ';' from a; -- x;y\n/* ;/*;*/ */ delete from b;;\n"), ["select ';' from a", "delete from b"]);

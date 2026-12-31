@@ -1,7 +1,7 @@
 //! What the REST API can do: open terminals, read and capture their screens,
 //! and run macros. Also macros started from the command line.
 use super::{keys, macros::{self, Macro, Step}, terminal, App, Terminal, View};
-use crate::api::{Answer, Call, Server};
+use crate::api::{Answer, Call, Keys, Server};
 use crate::term::session::Status;
 use eframe::egui::Context;
 use serde_json::{json, Value};
@@ -9,16 +9,16 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 /// How long a system may take to show its first screen, and a macro to finish.
-const OPENING: Duration = Duration::from_secs(60);
-const RUNNING: Duration = Duration::from_secs(600);
+pub(super) const OPENING: Duration = Duration::from_secs(60);
+pub(super) const RUNNING: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, PartialEq)]
-enum Wait { Open, Macro }
+pub(super) enum Wait { Open, Macro }
 /// A call that is answered once a terminal gets somewhere.
-struct Pending { tab: u64, wait: Wait, until: Instant, reply: Sender<Answer> }
+pub(super) struct Pending { pub tab: u64, pub wait: Wait, pub until: Instant, pub reply: Sender<Answer> }
 #[derive(Default)]
-pub struct Remote { server: Option<Server>, /// The port and token that didn't work, so they aren't tried again.
-    failed: Option<(u16, String)>, pending: Vec<Pending> }
+pub struct Remote { server: Option<Server>, /// The port and tokens that didn't work, so they aren't tried again.
+    failed: Option<(u16, Keys)>, pub(super) pending: Vec<Pending>, pub ai: super::ai::Ai }
 
 fn no<T>(code: u16, why: impl Into<String>) -> Result<T, Answer> { Err(Answer::error(code, why)) }
 
@@ -38,25 +38,30 @@ impl App {
     /// This also keeps macros going in terminals that aren't on show.
     pub fn serve(&mut self, ctx: &Context) {
         let a = &self.cfg.api;
-        if self.remote.server.as_ref().is_some_and(|s| !a.on || s.port != a.port || s.token != a.token) { self.remote.server = None; self.remote.pending.clear(); }
-        if a.on && self.remote.server.is_none() && self.remote.failed.as_ref() != Some(&(a.port, a.token.clone())) {
+        let keys = Keys { api: a.on.then(|| a.token.clone()), ai: a.ai.then(|| a.ai_token.clone()) };
+        let on = keys != Keys::default();
+        if self.remote.server.as_ref().is_some_and(|s| s.port != a.port || s.keys != keys) { self.remote.server = None; self.remote.pending.clear(); }
+        if on && self.remote.server.is_none() && self.remote.failed.as_ref() != Some(&(a.port, keys.clone())) {
             let wake = ctx.clone();
-            match Server::start(a.port, &a.token, move || wake.request_repaint()) { Ok(s) => self.remote.server = Some(s), Err(e) => { self.message = Some(e); self.remote.failed = Some((a.port, a.token.clone())); } }
+            match Server::start(a.port, &keys, move || wake.request_repaint()) { Ok(s) => self.remote.server = Some(s), Err(e) => { self.message = Some(e); self.remote.failed = Some((a.port, keys)); } }
         }
-        if !a.on { self.remote.failed = None; }
+        if !on { self.remote.failed = None; }
         let calls: Vec<Call> = self.remote.server.iter().flat_map(|s| s.calls.try_iter()).collect();
         for c in calls {
             let reply = c.reply.clone();
+            if c.path == "/mcp" { if let Some(a) = self.mcp(c, ctx) { let _ = reply.send(a); } continue; }
             match self.call(c, ctx) { Ok(Some(a)) | Err(a) => { let _ = reply.send(a); } Ok(None) => {} }
         }
         for t in &mut self.tabs { if let View::Terminal(v) = &mut t.view { v.tick(ctx); } }
         self.settle(ctx);
+        self.rest();
     }
-    fn terminal(&mut self, id: u64) -> Option<&mut Terminal> { self.tabs.iter_mut().find(|t| t.id == id).and_then(|t| match &mut t.view { View::Terminal(v) => Some(&mut **v), _ => None }) }
+    pub(super) fn terminal(&mut self, id: u64) -> Option<&mut Terminal> { self.tabs.iter_mut().find(|t| t.id == id).and_then(|t| match &mut t.view { View::Terminal(v) => Some(&mut **v), _ => None }) }
     /// Take the API's settings from the command line instead.
     pub fn serve_only(&mut self, port: Option<u16>, token: Option<String>) -> Result<(), String> {
         let a = &mut self.cfg.api;
-        a.on = true;
+        // AI tools need someone to sign on and to ask.
+        (a.on, a.ai) = (true, false);
         if let Some(p) = port { a.port = p; }
         if let Some(t) = token.filter(|t| !t.is_empty()) { a.token = t; }
         if a.token.is_empty() { Err("The API needs a token. Turn it on in Halyard's Preferences, or set HALYARD_TOKEN.".into()) } else { Ok(()) }
@@ -87,7 +92,7 @@ impl App {
             match answer { Some(a) => { let _ = p.reply.send(a); } None => { ctx.request_repaint_after(Duration::from_millis(100)); self.remote.pending.push(p); } }
         }
     }
-    fn forget(&mut self, id: u64) { if let Some(i) = self.tabs.iter().position(|t| t.id == id) { self.tabs.remove(i); if self.active > i || self.active >= self.tabs.len() { self.active = self.active.saturating_sub(1); } } }
+    pub(super) fn forget(&mut self, id: u64) { if let Some(i) = self.tabs.iter().position(|t| t.id == id) { self.tabs.remove(i); if self.active > i || self.active >= self.tabs.len() { self.active = self.active.saturating_sub(1); } } }
 
     /// Open a terminal for the API, without taking the user away from the tab they're in.
     pub fn open_remote(&mut self, name: &str, ctx: &Context) -> Result<u64, String> {
@@ -182,7 +187,7 @@ fn describe(id: u64, t: &Terminal) -> Value {
     json!({ "id": id, "system": t.system.title(), "device": t.device(), "status": status })
 }
 /// The text on a terminal's screen. Hidden input is left out, and places count from 1.
-fn screen(t: &Terminal) -> Value {
+pub(super) fn screen(t: &Terminal) -> Value {
     let s = t.screen();
     let (r, c) = s.row_col(s.cursor);
     json!({ "rows": s.rows, "columns": s.cols, "cursor": { "row": r + 1, "column": c + 1 }, "locked": s.locked, "heading": macros::heading(&s), "text": t.text().split('\n').collect::<Vec<_>>() })

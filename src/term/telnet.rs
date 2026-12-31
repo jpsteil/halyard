@@ -23,6 +23,7 @@ pub struct Telnet {
     sub: Vec<u8>,
     pub wide: bool,
     pub device: String,
+    pub keyboard: String,
     attempts: u32,
     started: bool,
     /// Sign on this way, if the system offers a seed.
@@ -93,7 +94,8 @@ impl Telnet {
                 }
                 let mut var = |name: &str, value: &str| { v.push(3); v.extend(name.bytes()); v.push(1); v.extend(value.bytes()); };
                 if !self.device.is_empty() { var("DEVNAME", &self.device_name()); }
-                var("KBDTYPE", "USB"); var("CODEPAGE", "37"); var("CHARSET", "697"); var("IBMSENDCONFREC", "YES");
+                let (page, _, keyboard) = ebcdic::terminal(&self.keyboard);
+                var("KBDTYPE", keyboard); var("CODEPAGE", &page.to_string()); var("CHARSET", "697"); var("IBMSENDCONFREC", "YES");
                 v.extend([IAC, SE]);
                 self.attempts += 1;
                 out.push(Event::Send(v));
@@ -163,8 +165,11 @@ mod tests {
         assert_eq!(t.feed(&[IAC, DO, 1]), [Event::Send(vec![IAC, WONT, 1])]);
         let Event::Send(e) = t.feed(&[IAC, SB, NEW_ENVIRON, 1, IAC, SE]).remove(0) else { panic!() };
         assert!(e.windows(12).any(|w| w == b"DEVNAME\x01DESK"));
+        assert!(e.windows(37).any(|w| w == b"\x03KBDTYPE\x01USB\x03CODEPAGE\x0137\x03CHARSET\x01697\x03"));
+        t.keyboard = "AGB".into();
         let Event::Send(e) = t.feed(&[IAC, SB, NEW_ENVIRON, 1, IAC, SE]).remove(0) else { panic!() };
         assert!(e.windows(13).any(|w| w == b"DEVNAME\x01DESK1"));
+        assert!(e.windows(38).any(|w| w == b"\x03KBDTYPE\x01AGB\x03CODEPAGE\x01273\x03CHARSET\x01697\x03"));
         assert_eq!(t.feed(&frame(&[1, IAC, 2])), [Event::Record(vec![1, IAC, 2])]);
     }
     #[test]

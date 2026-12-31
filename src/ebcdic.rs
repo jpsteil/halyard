@@ -76,6 +76,16 @@ pub fn decode_ccsid(bytes: &[u8], ccsid: u16) -> String {
     bytes.iter().map(|b| v.2.iter().position(|x| x == b).map_or_else(|| if *b == 0 { ' ' } else { to_char(*b) }, |i| chars[i])).collect()
 }
 
+/// What terminals can be set to: the code page, what it's called, and the keyboard
+/// type that goes with it, from IBM's table in "IBM i globalization". All use character set 697.
+pub const TERMINALS: [(u16, &str, &str); 11] = [(37, "US English (037)", "USB"), (273, "German (273)", "AGB"), (277, "Danish (277)", "DMB"), (277, "Norwegian (277)", "NWB"), (278, "Finnish and Swedish (278)", "FNB"),
+    (280, "Italian (280)", "ITB"), (284, "Spanish (284)", "SPB"), (285, "UK English (285)", "UKB"), (297, "French (297)", "FAB"), (500, "International (500)", "INB"), (871, "Icelandic (871)", "ICB")];
+/// The one a keyboard type means. An empty one, or one that isn't known, is US English.
+pub fn terminal(keyboard: &str) -> (u16, &'static str, &'static str) { *TERMINALS.iter().find(|t| t.2 == keyboard).unwrap_or(&TERMINALS[0]) }
+/// One character of a terminal's code page.
+pub fn char_in(b: u8, ccsid: u16) -> char { variant(ccsid).filter(|v| v.0 != 37).and_then(|v| v.3.chars().nth(v.2.iter().position(|x| *x == b)?)).map_or_else(|| to_char(b), |c| if c == '€' && ccsid < 1000 { '¤' } else { c }) }
+pub fn byte_in(c: char, ccsid: u16) -> Option<u8> { if matches!(ccsid, 0 | 37) { from_char(c) } else { (0x40..=0xFE).find(|&b| char_in(b, ccsid) == c) } }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +94,15 @@ mod tests {
         for v in VARIANTS { assert_eq!(v.2.len(), v.3.chars().count(), "{}", v.0); }
         assert_eq!((decode_ccsid(&[0x4A, 0xC1, 0x9F], 500), decode_ccsid(&[0x9F], 1140), decode_ccsid(&[0x9F], 37)), ("[A¤".into(), "€".into(), "¤".into()));
         assert_eq!(decode_ccsid(&[0xC0, 0xFC, 0x7C], 273), "ä]§");
+    }
+    #[test]
+    fn terminals_read_and_type_their_own_characters() {
+        for (n, name, k) in TERMINALS {
+            assert_eq!((terminal(k).1, known(n)), (name, true));
+            for b in 0x40..=0xFEu8 { let c = char_in(b, n); assert_eq!((byte_in(c, n), c.to_string()), (Some(b), decode_ccsid(&[b], n)), "{n} {b:02x}"); }
+        }
+        assert_eq!((char_in(0xB5, 273), byte_in('@', 273), byte_in('ß', 273), byte_in('@', 37), byte_in('€', 273)), ('@', Some(0xB5), Some(0xA1), Some(0x7C), None));
+        assert_eq!((terminal("").2, terminal("XYZ").2), ("USB", "USB"));
     }
     #[test]
     fn table_is_a_bijection() {

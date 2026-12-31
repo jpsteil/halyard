@@ -50,6 +50,11 @@ To record one, choose **Keys, Record macro**, do the work, then choose **Stop re
 
 A macro checks that each screen is the one it was recorded on, by its title, and stops if it isn't. Hidden input, such as a password, is never recorded: the macro waits while you type it and press Enter. Esc or Reset stops a macro.
 
+### Characters
+If characters such as @, # or [ come out as others, or programs don't recognise them when you type them, the terminal's characters don't match the system's. Open the system's **Settings** and choose **Terminal characters**. PUB400, for example, is German. It takes effect the next time a terminal connects.
+
+To find out what a system uses, look at its system value QCHRID with DSPSYSVAL: the second number is the code page, such as 273 for German. Halyard has the Western European ones, without the euro sign.
+
 ### Colours, cursor and text size
 Each system has its own. Open its **Settings** in the sidebar and choose **Terminal colours**. The colour of its tab dot is there too.
 
@@ -85,7 +90,7 @@ New files are UTF-8. Files up to 2 MB can be edited, and keep their encoding and
 
 Starts with your library list. Type a library, or LIBRARY/FILE, in the box to go straight there. Click a source file to see its members, and a member to edit it.
 
-The list at the top left chooses which libraries you start with: your library list, or a library set of your own, such as the libraries of one project. **New set…** makes one. So does right-clicking a library and choosing **Add to set**. **Edit this set…** renames, changes or deletes the set you're using. Each system has its own sets, and Source opens with the one you used last there. They only decide what's listed: your library list on the system never changes.
+The list at the top left chooses which libraries you start with: your library list, or a library set of your own, such as the libraries of one project. **New set…** makes one. So does right-clicking a library and choosing **Add to set**. **Edit this set…** renames, changes or deletes the set you're using. Each system has its own sets, and Source opens with the one you used last there. A compile can use a set too. Your library list on the system never changes.
 
 The **Recent** button, a clock, lists the last 20 members and the last 20 source files you opened on this system. Choosing a member opens it in the editor.
 
@@ -96,7 +101,31 @@ The buttons at the top make a new source file or member. Right-click one that's 
 - delete it, though a source file only once it has no members
 - download a member as a text file
 
-A deleted member can't be brought back. Halyard doesn't compile members.
+A deleted member can't be brought back.
+
+### Compiling
+**Compile** (Ctrl+E) in the editor, or on a member's right-click menu, makes a program or file from the member. Halyard picks the command from the member's type:
+
+| Type | Command |
+| --- | --- |
+| RPGLE, SQLRPGLE | CRTBNDRPG, CRTSQLRPGI |
+| CLLE, CLP | CRTBNDCL |
+| CBLLE, SQLCBLLE | CRTBNDCBL, CRTSQLCBLI |
+| C | CRTBNDC |
+| DSPF, PRTF, PF, LF | CRTDSPF, CRTPRTF, CRTPF, CRTLF |
+| CMD, PNLGRP | CRTCMD, CRTPNLGRP |
+
+You can choose the library it goes into and change the command before it runs, such as to CRTRPGMOD for a module. Only commands that compile are accepted.
+
+What the compiler said is listed below the text. Click an error or warning to go to its line. Notes are hidden until you tick the box above the list. After you add or remove lines, the numbers are those of the last compile.
+
+If there's already an object with that name, Halyard asks before replacing it: once while the member is open, or every time on a system marked as production. It never replaces a PF or LF, which would mean deleting it and its data.
+
+**Library list** chooses where the compile looks for files and copied members: your own library list, or one of your library sets. A set is searched first, in the order its libraries are written, and then your own list. If the set lacks the object's library or the member's, they go in front. The dialog shows the order before you compile. You can make or edit a set from there too, and each system remembers your choice.
+
+An SQLRPGLE compile can leave a source file named EVFTEMPF01 or EVFTEMPF02 in the object's library, beside EVFEVENT, which holds the compiler's messages. The system makes them, and other development tools may use them, so Halyard leaves them alone.
+
+Each compile runs in a job of its own, so the list applies only to that compile. If a library in it can't be used, nothing is compiled.
 
 ### How members are saved
 Lines you didn't change keep their dates and sequence numbers. If new lines don't fit between the numbers, all of them are numbered again.
@@ -112,6 +141,7 @@ Files and members open in the same editor. It colours common languages by file t
 | --- | --- |
 | Ctrl+S / Ctrl+W | Save / close |
 | Ctrl+F, F3 / Shift+F3 | Find, next / previous match |
+| Ctrl+E | Compile, for a member |
 | Ctrl+H | Replace |
 | Ctrl+G | Go to a line |
 | Tab / Shift+Tab | Indent / unindent |
@@ -121,6 +151,11 @@ Files and members open in the same editor. It colours common languages by file t
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 
 Those from Tab down work in the SQL editor too.
+
+### The outline
+The outline is beside RPG and DDS source. For RPG it lists the files, constants, data structures, variables, prototypes, procedures and subroutines the source declares. Click one to go to its line. What belongs to a procedure has the procedure's name after it, and the one the cursor is in or just past is marked. It follows the text as you type, and reads free source, source in columns, a mix of both, and RPG III. It doesn't look inside /COPY members. For DDS it lists the record formats, their fields and any keys.
+
+Click a heading to fold it away, drag the edge to make the outline wider, or use the Outline button to hide it.
 
 ## SQL
 
@@ -166,7 +201,7 @@ When Halyard starts, and once a day while it's open, it asks GitHub whether ther
 Versions before 0.1.6 don't have this, so install a newer one over them by hand.
 
 ## What it doesn't do
-Data transfer to IBM i tables, printer sessions, Visual Explain, double-byte languages, code pages other than 037, enhanced 5250 windows, field resequencing, AFP preview, and uploading or deleting whole folder trees.
+Data transfer to IBM i tables, printer sessions, Visual Explain, double-byte languages, terminals in code pages outside Western Europe, enhanced 5250 windows, field resequencing, AFP preview, and uploading or deleting whole folder trees.
 
 ## Other programs: the REST API
 The API lets other programs on this computer open terminals, read and capture their screens, and run macros. Turn it on in **Preferences, API**. It only answers this computer, on port 8652 unless you change it, and every request needs the token shown there. Whoever has the token can work in your open terminals, so keep it like a password.
@@ -200,6 +235,31 @@ A macro is either a saved one, `{"name": "Show orders"}`, or sent as steps:
 
 A screen step waits for that title. Each hidden step takes the next value from the hidden list, and only types it where the screen hides it. The key names are those `GET /v1/macros` shows, such as `enter`, `f3`, `page-down` and `field-exit`.
 
+## AI tools
+An AI tool on this computer, such as Claude Code, can write and compile programs through Halyard. It uses MCP, the usual way for such tools to reach other programs. It works with the sign-on you have open, and never sees your password.
+
+### Setting it up
+1. In the system's **Settings**, name the **Libraries AI tools may change**. Without any, AI tools can't use the system at all.
+2. In **Preferences, AI tools**, turn on **Let AI tools use Halyard**.
+3. Press **Copy command for Claude Code** and run it once in a terminal. Other tools need the address and token shown there.
+4. Sign on to the system, by opening **Source** for example, and leave Halyard open while the tool works.
+
+Then ask for what you want: "Using Halyard, write an RPG program in MYLIB that lists the open orders, and compile it."
+
+### What it can do
+| | |
+| --- | --- |
+| Without asking | List and read source, run queries that only read, and write and compile source in the libraries you named |
+| Only if you allow it | Change data with SQL, run commands and programs, use a compile command of its own, and open a 5250 session |
+| Never | Use a production system, see your own 5250 sessions, or type on a screen that asks for a password |
+
+When it needs you to allow something, Halyard shows exactly what it wants to run. You can allow it once, or allow everything of that kind on that system until Halyard closes. A 5250 session it opens has **(AI)** on its tab, so you can watch. **Preferences, AI tools** lists its recent requests.
+
+### Staying safe
+Reading isn't limited to the libraries you named: it can read any source or data your user profile can, and what it reads goes to the AI service you use. Once you allow a program or a 5250 session, that can do anything your profile can. So the real protection is a separate user profile with authority only to what it needs: add the system to Halyard a second time under another name, sign on there with that profile, and name libraries only on that one.
+
+The token is like a password. AI tools have their own, which doesn't work for the REST API. A tool that can read the files on this computer could find the REST API's token in Halyard's settings, so leave the REST API off if you don't use it. Also check that the system's owner allows AI tools.
+
 ## Without a window
 For scheduled jobs and servers with no screen. This serves the same API without a window:
 
@@ -207,7 +267,7 @@ For scheduled jobs and servers with no screen. This serves the same API without 
 halyard --headless
 ```
 
-It uses the saved settings without changing them. `HALYARD_TOKEN` and `--port` replace the token and port. This plays one macro, saves a picture of the last screen and stops:
+It uses the saved settings without changing them. AI tools can't use it, as nobody is there to ask. `HALYARD_TOKEN` and `--port` replace the token and port. This plays one macro, saves a picture of the last screen and stops:
 
 ```
 halyard --headless --system PROD --macro "Show orders" \

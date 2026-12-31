@@ -72,7 +72,7 @@ impl Terminal {
     /// Start the session, signed on if there's a sign-on to use.
     fn connect(&mut self, sign_on: Option<Arc<Grant>>, ctx: &Context) {
         let s = &self.system;
-        let o = Options { host: s.host.clone(), port: s.port, tls: s.tls, pin: s.pin.clone(), device: s.device.clone(), wide: s.wide, sign_on: sign_on.and_then(|g| g.terminal()) };
+        let o = Options { host: s.host.clone(), port: s.port, tls: s.tls, pin: s.pin.clone(), device: s.device.clone(), wide: s.wide, keyboard: s.keyboard.clone(), sign_on: sign_on.and_then(|g| g.terminal()) };
         let ctx = ctx.clone();
         self.tls = o.tls;
         self.session = Session::start(o, move || ctx.request_repaint());
@@ -80,6 +80,8 @@ impl Terminal {
     }
     /// The sign-on this tab uses or is asking for, if it isn't left to the system's own screen.
     pub fn gate(&mut self) -> Option<(&System, &mut Gate)> { self.system.sign_on.then_some((&self.system, &mut self.entry.gate)) }
+    #[cfg(test)]
+    pub fn page(&self) -> u16 { self.session.lock().display.screen.page }
     fn idle(&self) -> bool { self.session.lock().status == Status::Idle }
     /// Use the system's shared sign-on, if this tab is waiting for one.
     pub fn offer(&mut self, g: &Arc<Grant>, ctx: &Context) {

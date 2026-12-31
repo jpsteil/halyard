@@ -254,7 +254,7 @@ impl Display {
                 0x11 => at = self.address(c, false)? as usize,
                 _ => {
                     if at < self.screen.size() { self.screen.cells[at] = b; at += 1; }
-                    text.push(if b < 0x40 { ' ' } else { ebcdic::to_char(b) });
+                    text.push(if b < 0x40 { ' ' } else { ebcdic::char_in(b, self.screen.page) });
                 }
             }
         }
@@ -408,6 +408,18 @@ mod tests {
         let out = d.receive(&record(0, 4, &[ESC, 2].repeat(8000)));
         assert_eq!(out.len(), MOST_REPLIES + 1); // and the error
         assert_eq!(d.receive(&record(0, 4, &[ESC, 2])).len(), 1);
+    }
+    #[test]
+    fn another_code_page_reads_and_types_right() {
+        let mut d = Display::new(true);
+        d.screen.page = 273;
+        // Clearing the screen keeps the page.
+        d.receive(&record(0, 3, &[ESC, 0x40, ESC, 0x11, 0, 0, 0x11, 1, 2, 0x7C, 0xB5, 0xC0, 0x11, 2, 1, 0x1D, 0x40, 0x20, 0x24, 0, 10, ESC, 0x52, 0, 0]));
+        assert_eq!(d.screen.row_text(0).trim(), "§@ä");
+        d.screen.cursor = d.screen.home_position();
+        for c in "a@ßü".chars() { d.screen.type_char(c).unwrap(); }
+        let at = d.screen.fields[0].start;
+        assert_eq!(d.screen.cells[at..at + 4], [0xC1, 0xB5, 0xA1, 0x5A]);
     }
     #[test]
     fn save_then_restore_is_lossless() {

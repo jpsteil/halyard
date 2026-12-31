@@ -1,6 +1,6 @@
 //! Editing an IFS file or a source member, in place of its tab's list.
 use super::{super::{icons::Style, typing::{self, byte_at}}, *};
-use crate::{host::source::{Member, Source}, syntax::{self, Part}, term::screen::Color, text::{encoding_name, FileText, ENCODINGS}};
+use crate::{host::source::{Member, Source}, outline::{self, SECTIONS}, syntax::{self, Part}, term::screen::Color, text::{encoding_name, FileText, ENCODINGS}};
 
 /// The largest file to edit. Bigger ones can still be downloaded.
 const MOST: u64 = 2 << 20;
@@ -13,23 +13,29 @@ impl Doc { fn title(&self) -> String { match self { Doc::File(p, _) => leaf(p).i
 
 #[derive(PartialEq)]
 enum Question { Leave, Conflict }
-pub struct Editor { doc: Doc, text: String, saved: String, /// Waiting for the system.
+pub struct Editor { pub(super) doc: Doc, text: String, saved: String, /// Waiting for the system.
     saving: bool, wrong: Option<String>, question: Option<Question>, find: String, swap: String, /// The row for replacing is open.
     replacing: bool, /// A line number being typed, to go there.
     line: Option<String>, said: Option<String>, /// What's selected, and the match last found, in characters.
     sel: (usize, usize), hit: Option<(usize, usize)>, /// Select this and scroll to it.
-    jump: Option<(usize, usize)>, at: usize, focus: bool, /// The text as last coloured, and with what.
-    painted: Option<(theme::Palette, std::sync::Arc<text::LayoutJob>)> }
+    jump: Option<(usize, usize)>, /// Scroll it to the top, not just into view.
+    high: bool, at: usize, pub(super) focus: bool, pub(super) compile: super::compile::Compiling, /// The text as last coloured, and with what.
+    painted: Option<(theme::Palette, std::sync::Arc<text::LayoutJob>)>, /// The outline, and the text it's of.
+    outline: Option<(String, Vec<outline::Entry>)> }
+fn hidden() -> Id { Id::unique("no-outline") }
+/// Whether the outline is turned off, for every editor.
+pub fn no_outline(ctx: &Context) -> Option<bool> { ctx.data(|d| d.get_temp(hidden())) }
+pub fn set_no_outline(ctx: &Context, off: bool) { ctx.data_mut(|d| d.insert_temp(hidden(), off)); }
 impl Editor {
-    pub fn new(doc: Doc, text: String) -> Editor { Editor { doc, saved: text.clone(), text, saving: false, wrong: None, question: None, find: String::new(), swap: String::new(), replacing: false, line: None, said: None, sel: (0, 0), hit: None, jump: Some((0, 0)), at: 0, focus: true, painted: None } }
+    pub fn new(doc: Doc, text: String) -> Editor { Editor { doc, saved: text.clone(), text, saving: false, wrong: None, question: None, find: String::new(), swap: String::new(), replacing: false, line: None, said: None, sel: (0, 0), hit: None, jump: Some((0, 0)), high: false, at: 0, focus: true, compile: Default::default(), painted: None, outline: None } }
     pub fn title(&self) -> String { self.doc.title() }
     /// Only the name, and where it is as well.
     pub fn short(&self) -> String { match &self.doc { Doc::File(p, _) => leaf(p).into(), Doc::Member(s) => s.member.member.clone() } }
     pub fn full(&self) -> String { match &self.doc { Doc::File(p, _) => p.clone(), Doc::Member(s) => s.member.title() } }
     pub fn unsaved(&self) -> bool { self.text != self.saved }
-    pub fn failed(&mut self, e: String) { self.saving = false; self.wrong = Some(e); }
+    pub fn failed(&mut self, e: String) { self.saving = false; self.compile.failed(); self.wrong = Some(e); }
     pub fn stored(&mut self, doc: Doc) { self.doc = doc; self.saved.clone_from(&self.text); self.saving = false; }
-    pub fn conflict(&mut self) { self.saving = false; self.question = Some(Question::Conflict); }
+    pub fn conflict(&mut self) { self.saving = false; self.compile.failed(); self.question = Some(Question::Conflict); }
     /// Line and column of the cursor, from 1.
     pub fn place(&self) -> (usize, usize) { let (mut l, mut c) = (1, 1); for ch in self.text.chars().take(self.at) { if ch == '\n' { l += 1; c = 1; } else { c += 1; } } (l, c) }
     /// Where the text looked for is, ignoring upper and lower case.
@@ -71,6 +77,46 @@ impl Editor {
     }
     /// Go to the start of a line, from 1.
     fn go_to(&mut self, line: usize) { let c = self.text.split_inclusive('\n').take(line.max(1) - 1).map(|l| l.chars().count()).sum(); (self.jump, self.sel, self.focus) = (Some((c, c)), (c, c), true); }
+    pub(super) fn go_to_column(&mut self, line: usize, column: usize) {
+        self.go_to(line);
+        let long = self.text.split('\n').nth(line.max(1) - 1).map_or(0, |l| l.chars().count());
+        let c = self.sel.0 + column.saturating_sub(1).min(long);
+        (self.jump, self.sel) = (Some((c, c)), (c, c));
+    }
+    /// What the member declares, beside its text. A click goes there.
+    fn outline(&mut self, ui: &mut Ui, layout: outline::Layout) {
+        if self.outline.as_ref().is_none_or(|o| o.0 != self.text) { self.outline = Some((self.text.clone(), outline::of(&self.text, layout))); }
+        let p = palette(ui.ctx());
+        let here = self.place().0;
+        let mut to = None;
+        let most = (ui.available_width() * 0.45).max(140.0);
+        Panel::right(ui.scope_id().with("outline")).default_size(240.0).min_size(140.0).max_size(most).frame(Frame::new().fill(p.side).inner_margin(12)).show(ui, |ui| {
+            let list = self.outline.as_ref().map_or(&[][..], |o| &o.1);
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if list.is_empty() { theme::dim(ui, "Nothing is declared here yet"); }
+                // Where the cursor is: the last thing declared before it.
+                let at = list.iter().rposition(|e| e.line <= here);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for (section, title) in SECTIONS {
+                    let n = list.iter().filter(|e| e.section == section).count();
+                    if n == 0 { continue; }
+                    CollapsingHeader::new(RichText::new(format!("{title} ({n})")).color(p.dim)).id_salt(title).default_open(true).show(ui, |ui| {
+                        for (i, e) in list.iter().enumerate().filter(|e| e.1.section == section) {
+                            let mut job = text::LayoutJob::default();
+                            let font = FontId::monospace(13.0);
+                            job.append(&e.name, 0.0, TextFormat::simple(font.clone(), p.text));
+                            if let Some(w) = &e.within { job.append(&format!("  {w}"), 0.0, TextFormat::simple(font, p.dim)); }
+                            let r = ui.add(Button::selectable(at == Some(i), job).truncate()).on_hover_text(match &e.within { Some(w) => format!("{} in {w}, line {}", e.name, e.line), None => format!("{}, line {}", e.name, e.line) });
+                            if r.clicked() { to = Some(e.line); }
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(l) = to { self.go_to(l); self.high = true; self.hit = None; }
+    }
+    #[cfg(test)]
+    pub fn retype(&mut self, kind: &str) { if let Doc::Member(s) = &mut self.doc { s.member.kind = kind.into(); } }
     #[cfg(test)]
     pub fn text(&mut self) -> &mut String { &mut self.text }
     #[cfg(test)]
@@ -142,29 +188,37 @@ impl Worker {
 impl HostTab {
     /// The name of something edited here but not saved.
     pub fn unsaved(&self) -> Option<String> { self.editor.as_ref().filter(|e| e.unsaved()).map(Editor::title) }
-    fn store(&mut self, force: bool) {
-        let Some(e) = &mut self.editor else { return };
+    pub(super) fn store(&mut self, force: bool) {
+        let Some(e) = &mut self.editor.as_mut().filter(|e| !e.compile.running) else { return };
         (e.saving, e.wrong, e.question) = (true, None, None);
         let a = Ask::Store(Box::new(e.doc.clone()), e.text.clone(), force);
         self.send(a);
     }
     fn close_editor(&mut self) { self.editor = None; self.refresh(); }
     pub(super) fn editor_view(&mut self, ui: &mut Ui) {
+        self.set_dialog(ui.ctx());
+        self.compile_dialogs(ui.ctx());
+        // The list, which usually shows these, is hidden.
+        if let (Some(e), Some(w)) = (&mut self.editor, self.error.take()) { e.wrong = Some(w); }
+        let (busy, naming) = (self.busy, self.set_dialog.is_some());
         let Some(e) = &mut self.editor else { return };
         let p = palette(ui.ctx());
         let id = ui.scope_id().with("editor");
-        let (mut save, mut close) = (false, false);
+        let (mut save, mut close, mut build) = (false, false, false);
         let (find, swap) = (ui.scope_id().with("find"), ui.scope_id().with("replace"));
         let kind = match &e.doc { Doc::File(path, _) => syntax::of_file(leaf(path), &e.text), Doc::Member(s) => syntax::of_member(&s.member.kind, &s.member.file) };
-        let ready = e.question.is_none() && e.line.is_none() && !e.saving;
+        let ready = e.question.is_none() && e.line.is_none() && !e.saving && !e.compile.asking() && !naming;
+        let builds = matches!(&e.doc, Doc::Member(s) if super::compile::can(&s.member));
+        let free = !e.saving && !e.compile.running;
         let (mut next, mut back) = (false, false);
         if ready {
             let (mut look, mut change) = (false, false);
             ui.input_mut(|i| {
-                save = i.consume_key(Modifiers::COMMAND, Key::S) && e.unsaved();
+                save = i.consume_key(Modifiers::COMMAND, Key::S) && e.unsaved() && free;
                 close = i.consume_key(Modifiers::COMMAND, Key::W);
                 look = i.consume_key(Modifiers::COMMAND, Key::F);
                 change = i.consume_key(Modifiers::COMMAND, Key::H);
+                build = i.consume_key(Modifiers::COMMAND, Key::E) && builds && free && !busy;
                 back = i.consume_key(Modifiers::SHIFT, Key::F3);
                 next = i.consume_key(Modifiers::NONE, Key::F3);
                 if i.consume_key(Modifiers::COMMAND, Key::G) { e.line = Some(String::new()); }
@@ -180,15 +234,20 @@ impl HostTab {
             let remark = syntax::remark(&e.text, kind);
             if let Some(r) = typing::keys(ui, id, &mut e.text, tab, remark) { let r = (typing::char_at(&e.text, r.start), typing::char_at(&e.text, r.end)); (e.jump, e.sel, e.hit, e.focus) = (Some(r), r, None, true); }
         }
+        e.compile_result(ui);
+        let layout = kind.layout(match &e.doc { Doc::Member(s) => &s.member.kind, Doc::File(p, _) => p.rsplit('.').next().unwrap_or_default() });
+        let outlined = layout.is_some() && !no_outline(ui.ctx()).unwrap_or(false);
+        if let Some(l) = layout.filter(|_| outlined) { e.outline(ui, l); }
         CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(16)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(e.title());
-                if e.saving { ui.spinner(); theme::dim(ui, "Saving"); } else if e.unsaved() { theme::dim(ui, "Not saved"); }
+                if e.saving { ui.spinner(); theme::dim(ui, "Saving"); } else if e.compile.running { ui.spinner(); theme::dim(ui, "Compiling"); } else if e.unsaved() { theme::dim(ui, "Not saved"); }
             });
             let key = |k: &str| if cfg!(target_os = "macos") { k.replace("Ctrl", "Cmd") } else { k.into() };
             ui.horizontal_wrapped(|ui| {
-                save |= icons::styled(ui, !e.saving && e.unsaved(), Icon::Save, "Save", &key("Ctrl+S"), Style::Main).clicked();
+                save |= icons::styled(ui, free && e.unsaved(), Icon::Save, "Save", &key("Ctrl+S"), Style::Main).clicked();
                 close |= icons::hinted(ui, !e.saving, Icon::Close, "Close", &key("Ctrl+W")).clicked();
+                if matches!(e.doc, Doc::Member(_)) { build |= icons::hinted(ui, builds && free && !busy, Icon::Compile, "Compile", &key("Ctrl+E")).on_disabled_hover_text(if builds { "Wait for the system to answer" } else { "Halyard can't compile this type of member" }).clicked(); }
                 ui.add_space(8.0);
                 let r = ui.add(TextEdit::singleline(&mut e.find).id(find).hint_text("Find").desired_width(180.0).margin(vec2(10.0, 7.0)));
                 if r.changed() { (e.said, e.hit) = (None, None); }
@@ -214,8 +273,9 @@ impl HostTab {
                         if c > s.width + 1 { ui.colored_label(p.bad, format!("Past column {}, where this member's lines end", s.width)); }
                     }
                 }
+                if layout.is_some() && icons::styled(ui, true, Icon::Outline, "Outline", if outlined { "Hide what this declares" } else { "Show what this declares" }, if outlined { Style::On } else { Style::Usual }).clicked() { set_no_outline(ui.ctx(), outlined); }
                 let r = icons::button(ui, true, Icon::Keyboard, "Keyboard shortcuts");
-                Popup::menu(&r).show(|ui| typing::list(ui, &[("Ctrl+S", "Save"), ("Ctrl+W", "Close"), ("Ctrl+F", "Find"), ("F3 / Shift+F3", "Next / previous match"), ("Ctrl+H", "Replace"), ("Ctrl+G", "Go to a line")]));
+                Popup::menu(&r).show(|ui| typing::list(ui, &[("Ctrl+S", "Save"), ("Ctrl+W", "Close"), ("Ctrl+E", "Compile"), ("Ctrl+F", "Find"), ("F3 / Shift+F3", "Next / previous match"), ("Ctrl+H", "Replace"), ("Ctrl+G", "Go to a line")]));
             });
             if e.replacing {
                 ui.horizontal_wrapped(|ui| {
@@ -245,7 +305,7 @@ impl HostTab {
                         s.store(ui.ctx(), id);
                     }
                     let out = TextEdit::multiline(&mut e.text).id(id).frame(Frame::NONE).font(font.clone()).desired_width(f32::INFINITY).min_size(room).lock_focus(true).interactive(ready).layouter(&mut lay).show(ui);
-                    if let Some((a, _)) = e.jump.take() { let r = out.galley.pos_from_cursor(text::CCursor::new(a)).translate(out.galley_pos.to_vec2()); ui.scroll_to_rect(r.expand(40.0), None); }
+                    if let Some((a, _)) = e.jump.take() { let r = out.galley.pos_from_cursor(text::CCursor::new(a)).translate(out.galley_pos.to_vec2()); ui.scroll_to_rect(r.expand(40.0), std::mem::take(&mut e.high).then_some(Align::TOP)); }
                     if std::mem::take(&mut e.focus) { out.response.response.request_focus(); }
                     if let Some(c) = out.cursor_range { e.at = c.primary.index.0; let r = c.as_sorted_char_range(); e.sel = (r.start.0, r.end.0); }
                     if out.response.response.changed() { (e.hit, e.said) = (None, None); }
@@ -270,6 +330,7 @@ impl HostTab {
             match n.trim().parse() { Ok(l) if go => e.go_to(l), _ if no || go || m.should_close() => e.focus = true, _ => e.line = Some(n) }
         }
         if save { return self.store(false); }
+        if build { return self.plan_compile(); }
         if close { if e.unsaved() { e.question = Some(Question::Leave); } else { return self.close_editor(); } }
         let Some(q) = &e.question else { return };
         let (mut yes, mut again, mut no) = (false, false, false);

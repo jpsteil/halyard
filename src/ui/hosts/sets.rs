@@ -15,13 +15,15 @@ fn typed(s: &str) -> Result<Vec<String>, String> {
     Ok(v)
 }
 const USUAL: &str = "Library list";
+/// The same, in a compile.
+pub(super) const MINE: &str = "Your library list";
 
 impl HostTab {
     /// What to ask for to list a place. The top level is the chosen set, if there is one.
     pub(super) fn sources(&self, place: String) -> Ask {
         match self.set.as_ref().and_then(|s| self.sets.now.sets.get(s)).filter(|_| place.trim().trim_matches('/').is_empty()) { Some(v) => Ask::Set(v.clone()), None => Ask::Sources(place) }
     }
-    fn keep_sets(&mut self, f: impl FnOnce(&mut crate::history::Sets)) -> bool {
+    pub(super) fn keep_sets(&mut self, f: impl FnOnce(&mut crate::history::Sets)) -> bool {
         let r = self.sets.change(f);
         if let Err(e) = &r { self.error = Some(format!("The library sets couldn't be saved. {e}")); }
         r.is_ok()
@@ -54,7 +56,7 @@ impl HostTab {
         if let Some(s) = pick { self.choose_set(s); }
         if let Some(s) = open { self.open_set(s, ""); }
     }
-    fn open_set(&mut self, was: Option<String>, libraries: &str) {
+    pub(super) fn open_set(&mut self, was: Option<String>, libraries: &str) {
         let libraries = was.as_ref().and_then(|n| self.sets.now.sets.get(n)).map_or(libraries.into(), |v| v.join("\n"));
         self.set_dialog = Some(SetDialog { name: was.clone().unwrap_or_default(), was, libraries, focused: false });
     }
@@ -87,14 +89,14 @@ impl HostTab {
         let m = Modal::new(Id::unique("library-set")).frame(theme::dialog(ctx)).show(ctx, |ui| {
             ui.set_width(400.0);
             ui.heading(if d.was.is_some() { "Edit library set" } else { "New library set" });
-            theme::dim(ui, "Lists these libraries in Source. Your library list on the system stays as it is.");
+            theme::dim(ui, "Source can list these libraries, and a compile can look in them, in this order. Your library list on the system stays as it is.");
             let r = theme::field(ui, "Name", &mut d.name, "Such as Payroll", false);
             if !std::mem::replace(&mut d.focused, true) { r.request_focus(); }
             let l = ui.label(RichText::new("Libraries").small().color(p.dim));
             ScrollArea::vertical().max_height(220.0).show(ui, |ui| ui.add(TextEdit::multiline(&mut d.libraries).hint_text("One on each line, or with spaces between").desired_rows(6).desired_width(f32::INFINITY).margin(vec2(10.0, 7.0))).labelled_by(l.id));
             let name = d.name.trim();
             let taken = |n: &String| n.to_lowercase() == name.to_lowercase() && Some(n) != d.was.as_ref();
-            let wrong = if name.to_lowercase() == USUAL.to_lowercase() || self.sets.now.sets.keys().any(taken) { Some("That name is already used".to_string()) } else { libraries.as_ref().err().cloned() };
+            let wrong = if [USUAL, MINE].iter().any(|u| u.to_lowercase() == name.to_lowercase()) || self.sets.now.sets.keys().any(taken) { Some("That name is already used".to_string()) } else { libraries.as_ref().err().cloned() };
             if let Some(w) = &wrong { ui.colored_label(p.bad, w); }
             let ready = wrong.is_none() && !name.is_empty() && libraries.as_ref().is_ok_and(|v| !v.is_empty());
             ui.add_space(4.0);
@@ -104,12 +106,22 @@ impl HostTab {
                 if d.was.is_some() { delete = ui.add(Button::new(RichText::new("Delete set").color(p.bad))).on_hover_text("The libraries themselves stay on the system").clicked(); }
             });
         });
+        // Opened from a compile, which goes on afterwards. What Source lists only follows a new name.
+        let compiling = self.editor.is_some();
+        let (mut kept, mut to) = (false, None);
         if save {
             let (name, v) = (d.name.trim().to_string(), libraries.unwrap_or_default());
-            if self.keep_sets(|s| { if let Some(w) = &d.was { s.sets.remove(w); } s.sets.insert(name.clone(), v); }) { self.choose_set(Some(name)); }
-        } else if delete {
-            if self.keep_sets(|s| if let Some(w) = &d.was { s.sets.remove(w); }) { self.choose_set(None); }
-        } else if !close && !m.should_close() { self.set_dialog = Some(d); }
+            kept = self.keep_sets(|s| {
+                if let Some(w) = &d.was { s.sets.remove(w); if s.compile.as_ref() == Some(w) { s.compile = Some(name.clone()); } }
+                if compiling { s.compile = Some(name.clone()); }
+                s.sets.insert(name.clone(), v);
+            });
+            to = Some(name);
+        } else if delete { kept = self.keep_sets(|s| if let Some(w) = &d.was { s.sets.remove(w); if s.compile.as_ref() == Some(w) { s.compile = None; } }); }
+        else if !close && !m.should_close() { self.set_dialog = Some(d); return; }
+        if !compiling { if kept { self.choose_set(to); } return; }
+        if kept && d.was.is_some() && self.set == d.was { self.set = to; }
+        self.plan_compile();
     }
 }
 

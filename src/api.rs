@@ -1,5 +1,6 @@
-//! The REST API's web server. It only listens on this computer, and every
-//! request must carry the token from Preferences.
+//! The web server for the REST API and for AI tools. It only listens on this
+//! computer, and every request must carry the token from Preferences. Each has its
+//! own, as the REST API reaches terminals that AI tools mustn't.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -14,18 +15,22 @@ const MOST_CALLS: usize = 16;
 /// Longer than anything the app lets a call take.
 const PATIENCE: Duration = Duration::from_secs(660);
 
-pub enum Answer { Json(u16, Value), Png(Vec<u8>) }
+pub enum Answer { Json(u16, Value), Png(Vec<u8>), Text(String), Empty(u16) }
 impl Answer {
     pub fn error(code: u16, why: impl Into<String>) -> Answer { Answer::Json(code, json!({ "error": why.into() })) }
 }
 /// A request waiting for the app. Dropping it unanswered says so to the caller.
-pub struct Call { pub method: String, pub path: String, pub body: Value, pub reply: mpsc::Sender<Answer> }
+pub struct Call { pub method: String, pub path: String, pub body: Value, /// MCP-Protocol-Version, Mcp-Method and Mcp-Name, if sent.
+    pub mcp: [Option<String>; 3], pub reply: mpsc::Sender<Answer> }
+/// The tokens for the REST API and for AI tools, whichever are on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keys { pub api: Option<String>, pub ai: Option<String> }
 
-pub struct Server { pub port: u16, pub token: String, stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>>, pub calls: mpsc::Receiver<Call> }
+pub struct Server { pub port: u16, pub keys: Keys, stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>>, pub calls: mpsc::Receiver<Call> }
 impl Server {
     /// `wake` runs whenever a call arrives.
-    pub fn start(port: u16, token: &str, wake: impl Fn() + Send + Sync + 'static) -> Result<Server, String> {
-        if token.len() < 16 { return Err("The API needs a token of at least 16 characters".into()); }
+    pub fn start(port: u16, keys: &Keys, wake: impl Fn() + Send + Sync + 'static) -> Result<Server, String> {
+        if keys.api.iter().chain(&keys.ai).any(|t| t.len() < 16) { return Err("The API needs a token of at least 16 characters".into()); }
         // A Mac can hold on to a port for a moment after the server that had it stops.
         let mut tries = 0;
         let l = loop {
@@ -36,7 +41,7 @@ impl Server {
         }.map_err(|e| format!("The API couldn't use port {port}. {e}"))?;
         let port = l.local_addr().map_err(|e| e.to_string())?.port();
         let ((tx, calls), stop) = (mpsc::channel(), Arc::new(AtomicBool::new(false)));
-        let (ended, key, wake, open) = (stop.clone(), token.to_string(), Arc::new(wake), Arc::new(AtomicUsize::new(0)));
+        let (ended, key, wake, open) = (stop.clone(), keys.clone(), Arc::new(wake), Arc::new(AtomicUsize::new(0)));
         let thread = std::thread::spawn(move || for s in l.incoming() {
             if ended.load(Ordering::SeqCst) { return; }
             let Ok(s) = s else { std::thread::sleep(Duration::from_millis(50)); continue };
@@ -47,9 +52,9 @@ impl Server {
                 let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
                 let a = match request(&s, &key, port) {
                     Err(a) => a,
-                    Ok((method, path, body)) => {
+                    Ok((method, path, body, mcp)) => {
                         let (reply, answer) = mpsc::channel();
-                        let _ = tx.send(Call { method, path, body, reply });
+                        let _ = tx.send(Call { method, path, body, mcp, reply });
                         wake();
                         answer.recv_timeout(PATIENCE).unwrap_or_else(|_| Answer::error(503, "Halyard stopped before answering"))
                     }
@@ -58,7 +63,7 @@ impl Server {
                 open.fetch_sub(1, Ordering::SeqCst);
             });
         });
-        Ok(Server { port, token: token.into(), stop, thread: Some(thread), calls })
+        Ok(Server { port, keys: keys.clone(), stop, thread: Some(thread), calls })
     }
 }
 impl Drop for Server {
@@ -80,7 +85,8 @@ pub fn token() -> Result<String, String> {
 /// Compare without giving away how much matched.
 fn same(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |n, (a, b)| n | (a ^ b)) == 0 }
 
-fn request(s: &TcpStream, token: &str, port: u16) -> Result<(String, String, Value), Answer> {
+type Request = (String, String, Value, [Option<String>; 3]);
+fn request(s: &TcpStream, keys: &Keys, port: u16) -> Result<Request, Answer> {
     let bad = |why: &str| Answer::error(400, why);
     let mut r = BufReader::new(s.take(MOST_HEAD));
     let mut line = || { let mut l = String::new(); match r.read_line(&mut l) { Ok(n) if n > 0 && l.ends_with('\n') => Ok(l.trim_end().to_string()), _ => Err(bad("The request couldn't be read")) } };
@@ -88,6 +94,7 @@ fn request(s: &TcpStream, token: &str, port: u16) -> Result<(String, String, Val
     let mut parts = first.split(' ');
     let (Some(method), Some(path), Some("HTTP/1.1" | "HTTP/1.0")) = (parts.next(), parts.next(), parts.next()) else { return Err(bad("This isn't an HTTP request")) };
     let (mut auth, mut host, mut length, mut browser) = (String::new(), String::new(), 0usize, false);
+    let mut mcp = [None, None, None];
     loop {
         let l = line()?;
         if l.is_empty() { break; }
@@ -96,6 +103,9 @@ fn request(s: &TcpStream, token: &str, port: u16) -> Result<(String, String, Val
             "authorization" => auth = v.trim().into(),
             "host" => host = v.trim().into(),
             "origin" => browser = true,
+            "mcp-protocol-version" => mcp[0] = Some(v.trim().into()),
+            "mcp-method" => mcp[1] = Some(v.trim().into()),
+            "mcp-name" => mcp[2] = Some(v.trim().into()),
             "content-length" => length = v.trim().parse().map_err(|_| bad("Content-Length isn't a number"))?,
             "transfer-encoding" => return Err(bad("Send the body with a Content-Length")),
             _ => {}
@@ -103,17 +113,19 @@ fn request(s: &TcpStream, token: &str, port: u16) -> Result<(String, String, Val
     }
     // Web pages have no business here, even ones that reach this computer by another name.
     if browser || ![format!("127.0.0.1:{port}"), format!("localhost:{port}")].contains(&host) { return Err(Answer::error(403, "Only programs on this computer can use the API")); }
+    let path = path.trim_end_matches('/');
+    let Some(token) = (if path == "/mcp" { &keys.ai } else { &keys.api }) else { return Err(Answer::error(404, "This is turned off in Halyard's preferences")) };
     if !auth.split_once(' ').is_some_and(|(k, t)| k.eq_ignore_ascii_case("bearer") && same(t.trim(), token)) { return Err(Answer::error(401, "Send the token from Halyard's preferences, as Authorization: Bearer <token>")); }
     if length > MOST_BODY { return Err(Answer::error(413, "The body is larger than 1 MB")); }
     r.get_mut().set_limit(length as u64);
     let mut body = vec![0u8; length];
     r.read_exact(&mut body).map_err(|_| bad("The body is shorter than its Content-Length"))?;
     let body = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).map_err(|e| bad(&format!("The body isn't valid JSON: {e}")))? };
-    Ok((method.into(), path.trim_end_matches('/').into(), body))
+    Ok((method.into(), path.into(), body, mcp))
 }
 fn respond(mut s: &TcpStream, a: Answer) -> std::io::Result<()> {
-    let (code, kind, body) = match a { Answer::Json(c, v) => (c, "application/json", format!("{v}\n").into_bytes()), Answer::Png(b) => (200, "image/png", b) };
-    let word = match code { 200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Content Too Large", 504 => "Gateway Timeout", _ => "Error" };
+    let (code, kind, body) = match a { Answer::Json(c, v) => (c, "application/json", format!("{v}\n").into_bytes()), Answer::Png(b) => (200, "image/png", b), Answer::Text(t) => (200, "text/plain; charset=utf-8", t.into_bytes()), Answer::Empty(c) => (c, "text/plain", vec![]) };
+    let word = match code { 200 => "OK", 201 => "Created", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Content Too Large", 504 => "Gateway Timeout", _ => "Error" };
     write!(s, "HTTP/1.1 {code} {word}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", body.len())?;
     s.write_all(&body)?;
     s.flush()
@@ -126,8 +138,9 @@ mod tests {
     #[test]
     fn only_lets_in_programs_with_the_token() {
         let t = token().unwrap();
-        assert!(t.len() == 48 && Server::start(0, "short", || {}).is_err());
-        let s = Server::start(0, &t, || {}).unwrap();
+        let keys = |t: &str| Keys { api: Some(t.into()), ai: None };
+        assert!(t.len() == 48 && Server::start(0, &keys("short"), || {}).is_err());
+        let s = Server::start(0, &keys(&t), || {}).unwrap();
         let p = s.port;
         let get = |extra: &str| ask(p, &format!("GET /v1/x HTTP/1.1\r\n{extra}\r\n"));
         let host = format!("Host: localhost:{p}\r\n");
@@ -146,7 +159,16 @@ mod tests {
         // It can start again on the same port at once, as it does for a new token.
         // Below the ports the system hands out, so nothing else takes it in between.
         drop(s);
-        let (p, mut s) = (20_000..30_000).find_map(|p| Some((p, Server::start(p, &token().unwrap(), || {}).ok()?))).unwrap();
-        for _ in 0..20 { drop(s); s = Server::start(p, &token().unwrap(), || {}).unwrap(); }
+        let (p, mut s) = (20_000..30_000).find_map(|p| Some((p, Server::start(p, &keys(&token().unwrap()), || {}).ok()?))).unwrap();
+        for _ in 0..20 { drop(s); s = Server::start(p, &keys(&token().unwrap()), || {}).unwrap(); }
+    }
+    #[test]
+    fn each_token_opens_one_door() {
+        let (api, ai) = (token().unwrap(), token().unwrap());
+        let code = |s: &Server, path: &str, t: &str| ask(s.port, &format!("GET {path} HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {t}\r\n\r\n", s.port))[9..12].to_string();
+        let s = Server::start(0, &Keys { api: Some(api.clone()), ai: Some(ai.clone()) }, || {}).unwrap();
+        assert_eq!([code(&s, "/v1/sessions", &ai), code(&s, "/mcp", &api), code(&s, "/mcp/", &api), code(&s, "//mcp", &ai)], ["401"; 4]);
+        let s = Server::start(0, &Keys { api: None, ai: Some(ai.clone()) }, || {}).unwrap();
+        assert_eq!([code(&s, "/v1/sessions", &ai), code(&s, "/v1/sessions", &api)], ["404"; 2]);
     }
 }

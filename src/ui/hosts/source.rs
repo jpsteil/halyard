@@ -48,6 +48,7 @@ impl HostTab {
                     ui.add_enabled_ui(!self.busy, |ui| {
                         if let Some(m) = &member {
                             if ui.button("Edit").clicked() { self.send(Ask::Edit(Target::Member(m.clone()))); }
+                            if super::compile::can(m) && ui.button("Compile…").clicked() { self.compile_next = true; self.send(Ask::Edit(Target::Member(m.clone()))); }
                             let kind = if i.kind.is_empty() { "txt".into() } else { i.kind.to_lowercase() };
                             if ui.button("Download").clicked() { self.send(Ask::SaveSource(m.clone(), downloads(&format!("{}.{kind}", i.name)))); }
                         } else if ui.button("Open").clicked() { go = Some(place.clone()); }

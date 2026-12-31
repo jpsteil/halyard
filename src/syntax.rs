@@ -1,6 +1,6 @@
 //! Colouring for the editor: enough of each language to tell comments,
 //! strings, numbers, names and keywords apart, by the kind of file.
-use crate::{lines::Remark, sql};
+use crate::{lines::Remark, outline::Layout, sql};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +71,14 @@ pub fn of_type(kind: &str) -> Syntax {
         "cbl" | "cob" | "cobol" | "cblle" | "sqlcbl" | "sqlcblle" | "cpy" => &COBOL,
         _ => return Syntax::Plain,
     })
+}
+
+impl Syntax {
+    /// How to read an outline from this, given a member's or file's type.
+    pub fn layout(self, kind: &str) -> Option<Layout> {
+        let Syntax::Code(l) = self else { return None };
+        match l.flavour { Flavour::Rpg => Some(if matches!(kind.trim().to_lowercase().as_str(), "rpg" | "sqlrpg" | "rpg38") { Layout::OldRpg } else { Layout::Rpg }), Flavour::Dds => Some(Layout::Dds), _ => None }
+    }
 }
 
 /// From a source member's type, or without one, what its file usually holds.

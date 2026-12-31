@@ -5,9 +5,10 @@ use super::theme::{self, medium, palette, primary, DISPLAY, SCREENS, THEMES};
 use crate::config::{Config, Cursor, Look, System};
 use crate::term::screen::Color;
 use eframe::egui::*;
+use std::{collections::VecDeque, time::Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Page { Look, Keys, Macros, Sets, Api, Updates }
+pub enum Page { Look, Keys, Macros, Sets, Api, Ai, Updates }
 pub struct Prefs { page: Page, /// The system whose theme is being changed, if only one.
     system: Option<usize>, find: String, /// The command waiting for a key press.
     waiting: Option<String>, held: Option<Key>, said: Option<String>, name: String, /// A macro or set about to go: its page and place.
@@ -22,18 +23,18 @@ impl Prefs {
 
     #[cfg(test)]
     pub fn choose(&mut self, system: usize) { self.system = Some(system); }
-    pub fn show(&mut self, ctx: &Context, cfg: &mut Config, tabs: usize, updates: &mut Updates) -> Outcome {
+    pub fn show(&mut self, ctx: &Context, cfg: &mut Config, tabs: usize, updates: &mut Updates, log: &VecDeque<(Instant, String)>) -> Outcome {
         let mut out = Outcome::default();
         if self.waiting.is_some() { self.capture(ctx, cfg, &mut out); }
         let m = Modal::new(Id::unique("preferences")).frame(theme::dialog(ctx)).show(ctx, |ui| {
             ui.set_width(660.0);
             ui.heading("Preferences");
             ui.add_space(4.0);
-            if theme::tabs(ui, &mut self.page, &[(Page::Look, "Appearance"), (Page::Keys, "Terminal keys"), (Page::Macros, "Macros"), (Page::Sets, "Session sets"), (Page::Api, "API"), (Page::Updates, "Updates")]) { self.remove = None; self.rename = None; self.waiting = None; self.said = None; }
+            if theme::tabs(ui, &mut self.page, &[(Page::Look, "Appearance"), (Page::Keys, "Terminal keys"), (Page::Macros, "Macros"), (Page::Sets, "Session sets"), (Page::Api, "API"), (Page::Ai, "AI tools"), (Page::Updates, "Updates")]) { self.remove = None; self.rename = None; self.waiting = None; self.said = None; }
             ui.add_space(8.0);
             ui.allocate_ui_with_layout(vec2(660.0, 450.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_min_size(vec2(660.0, 450.0));
-                match self.page { Page::Look => look(ui, cfg, &mut self.system, &mut out), Page::Keys => self.keys(ui, cfg, &mut out), Page::Macros => self.macros(ui, cfg, &mut out), Page::Sets => self.sets(ui, cfg, tabs, &mut out), Page::Api => self.api(ui, cfg, &mut out), Page::Updates => { out.save |= updates.page(ui, cfg); out.close |= updates.show; } }
+                match self.page { Page::Look => look(ui, cfg, &mut self.system, &mut out), Page::Keys => self.keys(ui, cfg, &mut out), Page::Macros => self.macros(ui, cfg, &mut out), Page::Sets => self.sets(ui, cfg, tabs, &mut out), Page::Api => self.api(ui, cfg, &mut out), Page::Ai => self.ai(ui, cfg, log, &mut out), Page::Updates => { out.save |= updates.page(ui, cfg); out.close |= updates.show; } }
             });
             ui.add_space(8.0);
             if primary(ui, "Done").clicked() { out.close = true; }
@@ -70,6 +71,39 @@ impl Prefs {
             theme::dim(ui, "To try it, list your systems:");
             ui.add(Label::new(RichText::new(format!("curl -H \"Authorization: Bearer $TOKEN\" http://127.0.0.1:{}/v1/systems", a.port)).monospace()).wrap());
         }
+    }
+
+    fn ai(&mut self, ui: &mut Ui, cfg: &mut Config, log: &VecDeque<(Instant, String)>, out: &mut Outcome) {
+        ui.label("AI tools on this computer, such as Claude Code, can write and compile source through Halyard, with the sign-on you have open.");
+        theme::dim(ui, "They can write and compile only in the libraries you name in a system's settings. Halyard asks you before they change data, run a command or open a 5250 session. They're safest with a user profile that can't do much else.");
+        ui.add_space(6.0);
+        let a = &mut cfg.api;
+        let mut new = false;
+        if ui.checkbox(&mut a.ai, "Let AI tools use Halyard").changed() { new = a.ai && a.ai_token.is_empty(); out.save = true; }
+        if a.ai && !a.ai_token.is_empty() {
+            ui.horizontal(|ui| {
+                if ui.button("Copy command for Claude Code").on_hover_text("Run it once in a terminal. It holds the token").clicked() { ui.ctx().copy_text(format!("claude mcp add --scope user --transport http halyard http://127.0.0.1:{}/mcp --header \"Authorization: Bearer {}\"", a.port, a.ai_token)); self.said = Some("Command copied".into()); }
+                if ui.button("Copy token").clicked() { ui.ctx().copy_text(a.ai_token.clone()); self.said = Some("Token copied".into()); }
+                new |= ui.button("New token").on_hover_text("Tools using the old one stop working").clicked();
+            });
+            theme::dim(ui, format!("Other tools need the address http://127.0.0.1:{}/mcp and the token as a Bearer token.", a.port));
+        }
+        if new { match crate::api::token() { Ok(t) => { a.ai_token = t; self.said = None; } Err(e) => { a.ai = false; self.said = Some(e); } } out.save = true; }
+        if let Some(s) = &self.said { theme::dim(ui, s.as_str()); }
+        if !cfg.api.ai { return; }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Systems they can use").family(medium()));
+        let open: Vec<_> = cfg.systems.iter().filter(|s| !s.production && !s.ai.is_empty()).collect();
+        if open.is_empty() { theme::dim(ui, "None yet. Name some libraries in a system's settings."); }
+        for s in open { ui.label(format!("{}: {}", s.title(), s.ai.join(", "))); }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Recent requests").family(medium()));
+        if log.is_empty() { theme::dim(ui, "Nothing yet"); }
+        ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| for (t, s) in log {
+            let m = t.elapsed().as_secs() / 60;
+            let r = ui.add(Label::new(format!("{}  {s}", if m == 0 { "Just now".into() } else if m < 60 { format!("{m} min ago") } else { format!("{} h ago", m / 60) })).truncate());
+            r.on_hover_text(s);
+        });
     }
 
     fn capture(&mut self, ctx: &Context, cfg: &mut Config, out: &mut Outcome) {

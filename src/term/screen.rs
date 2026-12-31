@@ -88,6 +88,8 @@ pub struct Screen {
     pub cols: usize,
     /// Raw buffer: EBCDIC, with attribute bytes in place.
     pub cells: Vec<u8>,
+    /// The code page of its characters; 0 is 037.
+    pub page: u16,
     pub fields: Vec<Field>,
     pub cursor: usize,
     pub home: Option<usize>,
@@ -105,16 +107,16 @@ impl Default for Screen { fn default() -> Self { Self::new(24, 80) } }
 
 impl Screen {
     pub fn new(rows: usize, cols: usize) -> Self {
-        Screen { rows, cols, cells: vec![0; rows * cols], fields: vec![], cursor: 0, home: None, locked: true,
+        Screen { rows, cols, cells: vec![0; rows * cols], page: 0, fields: vec![], cursor: 0, home: None, locked: true,
             insert: false, message_waiting: false, alarm: false, error_row: rows - 1, error: None, header: vec![] }
     }
     pub fn size(&self) -> usize { self.rows * self.cols }
     pub fn row_col(&self, p: usize) -> (usize, usize) { (p / self.cols, p % self.cols) }
 
     pub fn clear(&mut self, rows: usize, cols: usize) {
-        let light = self.message_waiting;
+        let (light, page) = (self.message_waiting, self.page);
         *self = Screen::new(rows, cols);
-        self.message_waiting = light;
+        (self.message_waiting, self.page) = (light, page);
     }
     pub fn clear_format(&mut self) {
         self.fields.clear();
@@ -145,7 +147,7 @@ impl Screen {
         }).collect()
     }
     /// Displayable character; attributes, nulls and controls show as blanks.
-    pub fn glyph(&self, p: usize) -> char { if self.cells[p] < 0x40 { ' ' } else { ebcdic::to_char(self.cells[p]) } }
+    pub fn glyph(&self, p: usize) -> char { if self.cells[p] < 0x40 { ' ' } else { ebcdic::char_in(self.cells[p], self.page) } }
     /// Row text as the operator sees it: hidden cells are blank.
     pub fn row_text(&self, row: usize) -> String {
         let st = self.styles();
@@ -165,7 +167,7 @@ impl Screen {
     pub fn type_char(&mut self, c: char) -> Result<bool, KeyError> {
         let i = self.input_at(self.cursor)?;
         let f = self.fields[i].clone();
-        let c = if f.monocase() { c.to_uppercase().next().unwrap_or(c) } else { c };
+        let c = if f.monocase() { { let mut u = c.to_uppercase(); if u.len() == 1 { u.next().unwrap_or(c) } else { c } } } else { c };
         match f.shift() {
             Shift::AlphaOnly if !(c.is_alphabetic() || matches!(c, ' ' | ',' | '.' | '-')) => return Err(KeyError::AlphaOnly),
             Shift::NumericOnly if !(c.is_ascii_digit() || matches!(c, ' ' | ',' | '.' | '-' | '+')) => return Err(KeyError::NumericOnly),
@@ -173,7 +175,7 @@ impl Screen {
             Shift::SignedNumeric if !c.is_ascii_digit() && c != ' ' => return Err(KeyError::NumericOnly),
             _ => {}
         }
-        let b = ebcdic::from_char(c).filter(|&b| b >= 0x40).ok_or(KeyError::NotInCodePage)?;
+        let b = ebcdic::byte_in(c, self.page).filter(|&b| b >= 0x40).ok_or(KeyError::NotInCodePage)?;
         let last = f.start + f.typable();
         if self.cursor >= last { return Err(KeyError::Protected); }
         if self.insert {

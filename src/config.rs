@@ -7,6 +7,8 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct System {
     pub name: String, pub host: String, pub port: u16, pub tls: bool, pub user: String, pub device: String, pub wide: bool,
+    /// The keyboard type its terminals say they have, which decides their characters; empty is US English.
+    pub keyboard: String,
     /// Sign terminals on with the sign-on the other tabs share.
     pub sign_on: bool,
     /// Ask before running SQL that changes data.
@@ -21,11 +23,13 @@ pub struct System {
     pub look: Option<Look>,
     /// The colour of the dot on its connected tabs, if not the theme's green.
     pub dot: Option<u32>,
+    /// Libraries AI tools may change. They can't use the system at all if there are none.
+    pub ai: Vec<String>,
     #[serde(skip)]
     pub ports: Option<Ports>,
 }
 impl Default for System {
-    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, sign_on: false, production: false, pin: String::new(), level: None, theme: String::new(), look: None, dot: None, ports: None } }
+    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, keyboard: String::new(), sign_on: false, production: false, pin: String::new(), level: None, theme: String::new(), look: None, dot: None, ai: vec![], ports: None } }
 }
 impl System {
     pub fn title(&self) -> &str { if self.name.is_empty() { &self.host } else { &self.name } }
@@ -77,13 +81,15 @@ pub struct Config { pub systems: Vec<System>, /// One of `theme::THEMES`.
     pub light: bool, pub terminal: TerminalSettings, pub sets: Vec<SessionSet>, pub api: Api, /// Never look for a newer version.
     pub skip_updates: bool, /// Open tabs, folders, files and members with two clicks, not one.
     pub double_click: bool, /// Close 5250 sessions that are in use without asking.
-    pub close_unasked: bool, #[serde(skip)] pub temporary: bool }
+    pub close_unasked: bool, /// Don't show the outline beside RPG and DDS source.
+    pub no_outline: bool, #[serde(skip)] pub temporary: bool }
 
 /// The REST API, for other programs on this computer.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Api { pub on: bool, pub port: u16, pub token: String }
-impl Default for Api { fn default() -> Self { Api { on: false, port: crate::api::PORT, token: String::new() } } }
+pub struct Api { pub on: bool, pub port: u16, pub token: String, /// Let AI tools in, by a token of their own.
+    pub ai: bool, pub ai_token: String }
+impl Default for Api { fn default() -> Self { Api { on: false, port: crate::api::PORT, token: String::new(), ai: false, ai_token: String::new() } } }
 
 pub use crate::system::settings_folder as folder;
 pub fn file() -> Option<PathBuf> { folder().map(|d| d.join("config.json")) }

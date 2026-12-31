@@ -1,6 +1,8 @@
 //! IBM i host servers: sign-on, database (SQL), file (IFS) and network print (spooled files).
+pub mod assist;
 pub mod auth;
 pub mod command;
+pub mod compile;
 pub mod database;
 pub mod files;
 pub mod packet;
