@@ -437,6 +437,7 @@ impl App {
                 if ui.button("Manual").on_hover_text("Open the manual, a PDF").clicked() { self.manual(ui.ctx()); }
                 self.updates.button(ui);
                 if let Some(Tab { view: View::Terminal(t), .. }) = self.tabs.get_mut(self.active) { ui.menu_button("Keys", |ui| t.menu(ui)); if t.recording() && primary(ui, "Stop recording").clicked() { t.stop_recording(); } }
+                if let Some(Tab { view: View::Ssh(t), .. }) = self.tabs.get_mut(self.active) && t.live() && ui.button("Ports").on_hover_text("Reach a program on the system, such as a web server, from this computer").clicked() { t.show_ports(); }
             });
         });
         // A dragged tab takes the place of each one whose middle it passes.
@@ -649,8 +650,10 @@ impl App {
             let View::Ssh(v) = &mut self.tabs[i].view else { continue };
             let (Some(l), at) = (v.learned.take(), v.system.clone()) else { continue };
             for s in self.cfg.systems.iter_mut() {
-                match &l { Learned::Key(k) if s.host.eq_ignore_ascii_case(&at.host) && s.ssh() == at.ssh() => s.ssh_key = k.clone(), Learned::Keep if s.same_entry(&at) => s.keep_password = true, _ => {} }
+                match &l { Learned::Key(k) if s.host.eq_ignore_ascii_case(&at.host) && s.ssh() == at.ssh() => s.ssh_key = k.clone(), Learned::Keep if s.same_entry(&at) => s.keep_password = true, Learned::Ports(v) if s.same_entry(&at) => s.forwards = v.clone(), _ => {} }
             }
+            // Its other tabs have the same ports, so none holds on to one that was removed.
+            if let Learned::Ports(list) = &l { for (j, t) in self.tabs.iter_mut().enumerate() { if j != i && let View::Ssh(v) = &mut t.view && v.system.same_entry(&at) { v.forward(list); } } }
             self.save();
         }
         self.editor(&ctx);
@@ -1751,6 +1754,53 @@ mod tests {
         let log: Vec<&str> = r.app.remote.ai.log.iter().map(|l| l.1.as_str()).collect();
         assert!(log[1].ends_with("Not allowed: rm -rf ~ In your home folder") && log.iter().any(|l| l.contains("Demo: Copy 3 files (8 bytes) from ")), "{log:?}");
         assert!(!crate::demo::leftovers());
+    }
+    #[test]
+    fn ports_are_added_and_kept() {
+        let tab = |a: &App, i: usize| match &a.tabs[i].view { View::Ssh(t) => (t.live(), t.open_ports()), _ => panic!("not SSH") };
+        let mut r = Rig::new();
+        let ctx = r.o.ctx.clone();
+        r.step(vec![]);
+        r.click("SSH");
+        for _ in 0..3 { r.step(vec![]); }
+        r.click("Password");
+        r.step(vec![Event::Text("secret".into())]);
+        r.key(Key::Enter);
+        r.until("asks about the key", |a| matches!(&a.tabs[0].view, View::Ssh(t) if t.asking()));
+        r.step(vec![]);
+        r.click("Trust this key");
+        r.until("a shell", |a| tab(a, 0).0);
+        r.click("Ports");
+        for _ in 0..6 { r.step(vec![]); }
+        // The first field has the keyboard, and what's typed doesn't reach the shell.
+        let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        r.step(vec![Event::Text("4000".into())]);
+        r.key(Key::Tab);
+        r.step(vec![Event::Text(here.to_string())]);
+        r.key(Key::Enter);
+        r.until("the port", |a| tab(a, 0).1 == 1);
+        assert_eq!(r.app.cfg.systems[0].forwards, [config::Forward { here, there: 4000 }]);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", here)).unwrap();
+        r.until("trouble", |a| matches!(&a.tabs[0].view, View::Ssh(t) if t.port_trouble()));
+        r.click("Port on the system");
+        r.step(vec![Event::Text("zz".into())]);
+        r.click("Add");
+        for _ in 0..3 { r.step(vec![]); }
+        r.shot("ssh-ports");
+        assert_eq!(r.app.cfg.systems[0].forwards.len(), 1);
+        // Another tab has them too, and loses the one that's removed here.
+        let s = r.app.cfg.systems[0].clone();
+        r.app.launch(&s, Tool::Ssh, false, &ctx);
+        r.until("a second shell", |a| tab(a, 1).0);
+        r.app.active = 0;
+        for _ in 0..3 { r.step(vec![]); }
+        r.click("Remove");
+        r.step(vec![]);
+        assert!(r.app.cfg.systems[0].forwards.is_empty() && r.app.tabs[1].system().forwards.is_empty());
+        r.key(Key::Escape);
+        r.step(vec![Event::Text("size".into())]);
+        r.key(Key::Enter);
+        r.until("the shell has the keyboard", |a| matches!(&a.tabs[0].view, View::Ssh(t) if t.text().contains(" columns")));
     }
     #[test]
     fn a_tool_that_is_open_can_be_gone_back_to() {

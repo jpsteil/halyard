@@ -1,22 +1,29 @@
-//! A shell over SSH: the connection, and the screen its output is drawn on.
+//! A shell over SSH: the connection, the screen its output is drawn on, and
+//! ports of the system that can be reached from this computer.
 //! The server's key is checked before the password goes anywhere.
+use crate::config::Forward;
 use crate::host::secret::Secret;
 use crate::net::{self, Error, Result, Stream};
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse as Asked};
 use russh::keys::{Algorithm, HashAlg};
-use russh::{keys::PublicKeyOrCertificate, ChannelMsg, Disconnect, MethodKind, MethodSet, Preferred};
+use russh::{keys::PublicKeyOrCertificate, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, MethodSet, Preferred};
+use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::watch;
 
 /// How many lines that have scrolled away can be looked at again.
 const KEPT: usize = 5_000;
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How long until a port that's in use is tried again.
+const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 3 });
 
 pub struct Options { pub host: String, pub port: u16, pub user: String, pub password: Arc<Secret>, /// The key this server had before, as `describe` gives it; empty the first time.
     pub key: String, /// Keep the password once it has been used.
-    pub keep: bool, pub size: (u16, u16) }
+    pub keep: bool, pub size: (u16, u16), pub forwards: Vec<Forward> }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status { Connecting, /// Not the key that was expected, or none was.
     Key(String), Connected, Closed(String) }
@@ -39,7 +46,11 @@ impl vt100::Callbacks for Replies {
         }
     }
 }
-pub struct State { pub status: Status, pub parser: vt100::Parser<Replies> }
+/// How a forwarded port is doing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Port { pub at: Forward, /// It can be connected to here.
+    pub open: bool, pub trouble: Option<String> }
+pub struct State { pub status: Status, pub parser: vt100::Parser<Replies>, pub ports: Vec<Port> }
 impl State {
     /// Whether the bell has rung since last asked.
     pub fn rang(&mut self) -> bool { std::mem::take(&mut self.parser.callbacks_mut().bell) }
@@ -47,23 +58,28 @@ impl State {
 fn some(n: u16) -> NonZeroU16 { NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN) }
 
 /// Dropping it ends the connection.
-pub struct Session { state: Arc<Mutex<State>>, tx: UnboundedSender<Do> }
+pub struct Session { state: Arc<Mutex<State>>, tx: UnboundedSender<Do>, forwards: watch::Sender<Vec<Forward>> }
 impl Session {
     pub fn start(o: Options, repaint: impl Fn() + Send + 'static) -> Session {
         let parser = vt100::Parser::new_with_callbacks(some(o.size.0), some(o.size.1), KEPT, Replies::default());
-        let state = Arc::new(Mutex::new(State { status: Status::Connecting, parser }));
+        let state = Arc::new(Mutex::new(State { status: Status::Connecting, parser, ports: vec![] }));
         let ((tx, rx), shared) = (unbounded_channel(), state.clone());
         let weak = tx.downgrade();
+        let (forwards, wanted) = watch::channel(o.forwards.clone());
         std::thread::spawn(move || {
-            let r = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io).and_then(|rt| rt.block_on(run(&o, &shared, rx, weak, &repaint)));
+            let r = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io).and_then(|rt| rt.block_on(run(&o, &shared, rx, weak, wanted, &repaint)));
             let status = match r { Ok(why) => Status::Closed(why), Err(Error::Untrusted { fingerprint, .. }) => Status::Key(fingerprint), Err(e) => Status::Closed(e.to_string()) };
-            shared.lock().unwrap_or_else(|e| e.into_inner()).status = status;
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            (g.status, g.ports) = (status, vec![]);
+            drop(g);
             repaint();
         });
-        Session { state, tx }
+        Session { state, tx, forwards }
     }
     pub fn lock(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
     pub fn send(&self, b: impl Into<Vec<u8>>) { let _ = self.tx.send(Do::Send(b.into())); }
+    /// Have these ports forwarded from now on, and no others.
+    pub fn forward(&self, v: &[Forward]) { self.forwards.send_replace(v.to_vec()); }
     pub fn resize(&self, rows: u16, cols: u16) {
         let mut g = self.lock();
         if g.parser.screen().size() == (some(rows), some(cols)) { return; }
@@ -95,7 +111,7 @@ async fn soon<T>(f: impl Future<Output = std::result::Result<T, russh::Error>>) 
     tokio::time::timeout(PATIENCE, f).await.map_err(|_| Error::Host("The system stopped answering".into()))?.map_err(odd)
 }
 
-async fn run(o: &Options, state: &Mutex<State>, mut rx: tokio::sync::mpsc::UnboundedReceiver<Do>, me: tokio::sync::mpsc::WeakUnboundedSender<Do>, repaint: &(impl Fn() + Send)) -> Result<String> {
+async fn run(o: &Options, state: &Mutex<State>, mut rx: tokio::sync::mpsc::UnboundedReceiver<Do>, me: tokio::sync::mpsc::WeakUnboundedSender<Do>, mut wanted: watch::Receiver<Vec<Forward>>, repaint: &(impl Fn() + Send)) -> Result<String> {
     let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
     let Stream::Plain(sock) = net::connect(&o.host, o.port, None)? else { return Err(Error::Protocol("not a plain connection".into())) };
     sock.set_nonblocking(true)?;
@@ -130,8 +146,26 @@ async fn run(o: &Options, state: &Mutex<State>, mut rx: tokio::sync::mpsc::Unbou
         let _ = to.close().await;
     });
     let mut code = None;
+    let h = Arc::new(h);
+    let (tell, mut news) = unbounded_channel::<Port>();
+    let mut open: Vec<(Forward, tokio::task::JoinHandle<()>)> = vec![];
+    wanted.mark_changed();
     loop {
-        let m = tokio::select! { m = from.wait() => m, _ = &mut writer => None };
+        let m = tokio::select! {
+            m = from.wait() => m,
+            _ = &mut writer => None,
+            Ok(()) = wanted.changed() => {
+                let list = wanted.borrow_and_update().clone();
+                open.retain(|(f, t)| { let keep = list.contains(f); if !keep { t.abort(); } keep });
+                for f in &list { if !open.iter().any(|o| o.0 == *f) { open.push((*f, tokio::spawn(forward(h.clone(), *f, tell.clone())))); } }
+                let mut g = lock();
+                g.ports = list.iter().map(|f| g.ports.iter().find(|p| p.at == *f).cloned().unwrap_or(Port { at: *f, open: false, trouble: None })).collect();
+                drop(g);
+                repaint();
+                continue;
+            }
+            Some(p) = news.recv() => { if let Some(x) = lock().ports.iter_mut().find(|x| x.at == p.at) { *x = p; } repaint(); continue; }
+        };
         match m {
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                 let out = { let mut g = lock(); g.parser.process(&data); std::mem::take(&mut g.parser.callbacks_mut().out) };
@@ -145,9 +179,52 @@ async fn run(o: &Options, state: &Mutex<State>, mut rx: tokio::sync::mpsc::Unbou
         }
     }
     writer.abort();
+    for (_, t) in open { t.abort(); }
     let lost = h.is_closed() && code.is_none();
     let _ = tokio::time::timeout(Duration::from_secs(2), h.disconnect(Disconnect::ByApplication, "", "")).await;
     Ok(match code { Some(0) => "The shell ended.".into(), Some(n) => format!("The shell ended with exit code {n}."), None if lost => "The connection was lost.".into(), None => "The system ended the session.".into() })
+}
+
+/// Pass on what connects to a port here. Ending it ends those connections too.
+async fn forward(h: Arc<client::Handle<Check>>, at: Forward, tell: UnboundedSender<Port>) {
+    let mut said = false;
+    let listen = loop {
+        // Only this computer can connect.
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, at.here)).await {
+            Ok(l) => break l,
+            Err(e) if !said => {
+                let why = match e.kind() {
+                    std::io::ErrorKind::AddrInUse => "In use on this computer, perhaps by another SSH tab. Halyard keeps trying".into(),
+                    std::io::ErrorKind::PermissionDenied => "This computer doesn't let Halyard use that port. Try another above 1023".into(),
+                    _ => format!("This port can't be used here. {e}"),
+                };
+                let _ = tell.send(Port { at, open: false, trouble: Some(why) });
+                said = true;
+            }
+            Err(_) => {}
+        }
+        // Another tab may let go of it.
+        tokio::time::sleep(AGAIN).await;
+    };
+    let _ = tell.send(Port { at, open: true, trouble: None });
+    let mut busy = tokio::task::JoinSet::new();
+    loop {
+        let r = tokio::select! { r = listen.accept() => r, Some(_) = busy.join_next() => continue };
+        let Ok((mut s, from)) = r else { tokio::time::sleep(Duration::from_millis(200)).await; continue };
+        let (h, tell) = (h.clone(), tell.clone());
+        busy.spawn(async move {
+            let _ = s.set_nodelay(true);
+            let r = h.channel_open_direct_tcpip("localhost", at.there.into(), "127.0.0.1", from.port().into()).await;
+            let trouble = match &r {
+                Ok(_) => None,
+                Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed)) => Some(format!("Nothing answered on port {} of the system. Is the program running?", at.there)),
+                Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited)) => Some("The system's SSH server doesn't allow this".into()),
+                Err(e) => Some(format!("The system couldn't connect to it. {e}")),
+            };
+            let _ = tell.send(Port { at, open: true, trouble });
+            if let Ok(c) = r { let _ = tokio::io::copy_bidirectional(&mut s, &mut c.into_stream()).await; }
+        });
+    }
 }
 
 fn listed(m: &MethodSet) -> String { m.iter().map(|k| match k { MethodKind::PublicKey => "a key file".to_string(), MethodKind::HostBased => "the computer's own identity".into(), k => <&str>::from(k).to_string() }).collect::<Vec<_>>().join(" or ") }
@@ -191,7 +268,7 @@ mod tests {
     fn wait(s: &Session, f: impl Fn(&State) -> bool) { for _ in 0..500 { if f(&s.lock()) { return; } std::thread::sleep(Duration::from_millis(10)); } let g = s.lock(); panic!("{:?}\n{}", g.status, g.parser.screen().contents()); }
     fn go(port: u16, user: &str, password: &str, key: &str, keep: bool) -> (Session, Arc<Secret>) {
         let p = Arc::new(Secret::typed(password.to_string()).keeping());
-        (Session::start(Options { host: "127.0.0.1".into(), port, user: user.into(), password: p.clone(), key: key.into(), keep, size: (24, 80) }, || {}), p)
+        (Session::start(Options { host: "127.0.0.1".into(), port, user: user.into(), password: p.clone(), key: key.into(), keep, size: (24, 80), forwards: vec![] }, || {}), p)
     }
     fn key(port: u16) -> String {
         let (s, p) = go(port, "jim", "x", "", true);
@@ -224,6 +301,73 @@ mod tests {
         s.send("exit 3\r");
         wait(&s, |s| s.status == Status::Closed("The shell ended with exit code 3.".into()));
     }
+    fn free() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() }
+    fn ports_say(s: &Session, open: bool, what: &str) { wait(s, |s| s.ports.first().is_some_and(|p| p.open == open && p.trouble.as_deref().unwrap_or_default().contains(what) && p.trouble.is_none() == what.is_empty())); }
+    fn dial(port: u16) -> std::net::TcpStream { let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(); s.set_read_timeout(Some(Duration::from_secs(10))).unwrap(); s }
+    #[test]
+    fn ports_of_the_system_reached_from_here() {
+        use std::io::{Read, Write};
+        let port = crate::demo::start().unwrap().ssh;
+        let (s, _) = go(port, "jim", "x", &key(port), true);
+        wait(&s, |s| s.parser.screen().contents().contains('$'));
+        let (web, echo, endless) = (Forward { here: free(), there: 3000 }, Forward { here: free(), there: 7 }, Forward { here: free(), there: 19 });
+        s.forward(&[web, echo, endless]);
+        wait(&s, |s| s.ports.len() == 3 && s.ports.iter().all(|p| p.open));
+        // The page ends when the system closes it.
+        let mut c = dial(web.here);
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut page = String::new();
+        c.read_to_string(&mut page).unwrap();
+        assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("Hello from the demo"), "{page}");
+        // One that isn't being read holds up neither the shell nor another.
+        let mut stuck = dial(endless.here);
+        stuck.write_all(b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        s.send("size\r");
+        wait(&s, |s| s.parser.screen().contents().contains("24 rows, 80 columns"));
+        // Much goes both ways at once, and all of it is back after this end stops sending.
+        let sent: Vec<u8> = (0..5_000_000u32).map(|n| (n % 251) as u8).collect();
+        let (c, mut back, part) = (dial(echo.here), vec![], sent.clone());
+        let mut to = c.try_clone().unwrap();
+        let t = std::thread::spawn(move || { to.write_all(&part).unwrap(); to.shutdown(std::net::Shutdown::Write).unwrap(); });
+        (&c).read_to_end(&mut back).unwrap();
+        t.join().unwrap();
+        assert!(back == sent, "{} came back", back.len());
+        // Taken off the list, it ends along with what it carried, and the others stay.
+        s.forward(&[echo]);
+        wait(&s, |s| s.ports.len() == 1 && s.ports[0].open);
+        let mut rest = vec![];
+        let _ = stuck.read_to_end(&mut rest);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", endless.here)).is_err());
+        dial(echo.here).write_all(b"still").unwrap();
+        // The end of the shell is the end of the ports.
+        s.send("exit\r");
+        wait(&s, |s| matches!(s.status, Status::Closed(_)) && s.ports.is_empty());
+        assert!(std::net::TcpStream::connect(("127.0.0.1", echo.here)).is_err());
+    }
+    #[test]
+    fn ports_that_dont_work_say_why() {
+        use std::io::Read;
+        let port = crate::demo::start().unwrap().ssh;
+        let k = key(port);
+        let (a, _) = go(port, "jim", "x", &k, true);
+        for (there, why) in [(4000, "Nothing answered on port 4000"), (22, "doesn't allow")] {
+            let f = Forward { here: free(), there };
+            a.forward(&[f]);
+            ports_say(&a, true, "");
+            assert_eq!(dial(f.here).read(&mut [0; 9]).unwrap_or(0), 0);
+            ports_say(&a, true, why);
+        }
+        // Two tabs with the same one: the second gets it once the first is gone.
+        let f = Forward { here: free(), there: 3000 };
+        a.forward(&[f]);
+        ports_say(&a, true, "");
+        let (b, _) = go(port, "jim", "x", &k, true);
+        b.forward(&[f]);
+        ports_say(&b, false, "In use on this computer");
+        drop(a);
+        ports_say(&b, true, "");
+    }
     #[test]
     fn another_key_stops_it_before_the_password() {
         let port = crate::demo::start().unwrap().ssh;
@@ -238,7 +382,7 @@ mod tests {
         let at = std::env::var("HALYARD_SSH").unwrap();
         let (host, rest) = at.split_once(':').unwrap();
         let (port, kind) = rest.split_once(' ').unwrap();
-        let s = Session::start(Options { host: host.into(), port: port.parse().unwrap(), user: "x".into(), password: Arc::new(Secret::typed(String::new())), key: format!("{kind} SHA256:x"), keep: true, size: (24, 80) }, || {});
+        let s = Session::start(Options { host: host.into(), port: port.parse().unwrap(), user: "x".into(), password: Arc::new(Secret::typed(String::new())), key: format!("{kind} SHA256:x"), keep: true, size: (24, 80), forwards: vec![] }, || {});
         for _ in 0..300 { if s.lock().status != Status::Connecting { break; } std::thread::sleep(Duration::from_millis(100)); }
         let status = s.lock().status.clone();
         println!("{status:?}");

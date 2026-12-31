@@ -10,7 +10,7 @@ The user manual is `docs/manual.pdf`, which the Manual button at the top right o
 ## What it does
 - **Terminal**: TN5250E over TCP or TLS, 24x80 and 27x132, ten Western European code pages, type-ahead, block copy and paste, clickable function keys. Keys, text size, the cursor's shape and every colour can be changed for each system, and macros recorded. Closing a session that looks signed on asks first; Preferences turns that off.
 - **SPOOL files**: list, search, group, preview \*SCS output and find text in it, save as text or PDF, print, hold, release, delete. Change the output queue, copies, form type or order, and answer printer messages.
-- **SSH**: a shell in a tab, with the same sign-on as the rest. The server's key is checked before the password is sent, and a changed key stops the connection. Passwords only, no key files.
+- **SSH**: a shell in a tab, with the same sign-on as the rest. The server's key is checked before the password is sent, and a changed key stops the connection. Passwords only, no key files. **Ports** forwards ports of the system to 127.0.0.1 on this computer while the tab is connected, to reach a web server there, for example.
 - **Files**: browse the IFS, preview as UTF-8 or EBCDIC, download to `~/Downloads`, upload (or drop files on the window), make folders, rename and delete. Create text files, and edit those up to 2 MB in place. The editor colours common languages by file type, RPG, CL, DDS, COBOL and SQL among them, here and in Source. RPG and DDS get an outline of what they declare, to jump to.
 - **Source**: browse libraries, source files and members, create source files and members, and edit and compile a member, with its errors listed below it. Library sets, kept in `library-sets.json`, list the libraries you name instead of the library list, which they never change.
 - **Recent**: in Source and Files, a button lists the last 20 members, source files, IFS files and folders opened on that system. They are kept in `recent.json` in the settings folder.
@@ -141,7 +141,7 @@ The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's ve
 
 ## Releases
 
-GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.9`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.10`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
 
 Halyard's own update check finds a release once it's published, pre-releases included. It goes by the tag and the installers' names, so keep both in the form they have now. `cargo test --lib asks_github -- --ignored` tries the check for real.
 

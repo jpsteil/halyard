@@ -6,18 +6,18 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-type Wait<T> = Option<Receiver<Result<T, String>>>;
+pub type Wait<T> = Option<Receiver<Result<T, String>>>;
 #[derive(Default)]
 pub struct Updates { pub found: Option<Release>, asked: Option<Instant>, asking: Wait<Option<Release>>, /// The user pressed Check now, so say how it went.
     by_hand: bool, said: Option<String>, saving: Wait<PathBuf>, saved: Option<PathBuf>, opening: Wait<()>, trouble: Option<String>, pub show: bool }
 
 /// Do something slow without holding up the window.
-fn away<T: Send + 'static>(ctx: &Context, f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Wait<T> {
+pub fn away<T: Send + 'static>(ctx: &Context, f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Wait<T> {
     let ((tx, rx), ctx) = (channel(), ctx.clone());
     std::thread::spawn(move || { let _ = tx.send(f()); ctx.request_repaint(); });
     Some(rx)
 }
-fn done<T>(w: &mut Wait<T>) -> Option<Result<T, String>> { let r = w.as_ref()?.try_recv().ok()?; *w = None; Some(r) }
+pub fn done<T>(w: &mut Wait<T>) -> Option<Result<T, String>> { let r = w.as_ref()?.try_recv().ok()?; *w = None; Some(r) }
 
 impl Updates {
     /// Look for a newer version at the start and then daily, if `on`, and take in what came back.

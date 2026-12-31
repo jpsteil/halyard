@@ -24,7 +24,8 @@ pub fn start() -> std::io::Result<Demo> {
 
 /// A shell with a few commands of its own. Nothing is really run.
 struct Shell { user: String, line: String, size: (u32, u32), /// Letters typed that weren't kept.
-    long: usize }
+    long: usize, /// Channels that carry a port rather than the shell.
+    ports: std::collections::HashSet<ChannelId> }
 /// The same for as long as the demo is open.
 fn host_key() -> Option<russh::keys::PrivateKey> {
     static SEED: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
@@ -36,7 +37,7 @@ fn shell(s: TcpStream) -> Option<()> {
     let mut config = russh::server::Config::default();
     (config.keys, config.auth_rejection_time) = (vec![host_key()?], std::time::Duration::ZERO);
     tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?.block_on(async {
-        let h = Shell { user: String::new(), line: String::new(), size: (0, 0), long: 0 };
+        let h = Shell { user: String::new(), line: String::new(), size: (0, 0), long: 0, ports: Default::default() };
         russh::server::run_stream(std::sync::Arc::new(config), tokio::net::TcpStream::from_std(s).ok()?, h).await.ok()?.await.ok()
     })
 }
@@ -75,6 +76,28 @@ impl russh::server::Handler for Shell {
         Ok(if r.next().is_some_and(|b| b.as_ref() == b"wrong") { reject(self.way()) } else { Auth::Accept })
     }
     async fn channel_open_session(&mut self, _: Channel<Msg>, reply: russh::server::ChannelOpenHandle, _: &mut Session) -> Went<()> { reply.accept().await; Ok(()) }
+    /// Pretend programs: a web page, and the old echo and character generator services.
+    async fn channel_open_direct_tcpip(&mut self, c: Channel<Msg>, _: &str, port: u32, _: &str, _: u32, reply: russh::server::ChannelOpenHandle, _: &mut Session) -> Went<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if port == 22 { reply.reject(russh::ChannelOpenFailure::AdministrativelyProhibited).await; return Ok(()); }
+        if !matches!(port, 3000 | 7 | 19) { reply.reject(russh::ChannelOpenFailure::ConnectFailed).await; return Ok(()); }
+        self.ports.insert(c.id());
+        reply.accept().await;
+        tokio::spawn(async move {
+            let (mut from, mut to) = tokio::io::split(c.into_stream());
+            match port {
+                7 => { tokio::io::copy(&mut from, &mut to).await?; }
+                19 => while to.write_all(&[b'x'; 4096]).await.is_ok() {},
+                _ => {
+                    let _ = from.read(&mut [0; 4096]).await?;
+                    let page = "<!doctype html><title>Halyard demo</title><body style='font:20px sans-serif;margin:3em'><h1>Hello from the demo</h1><p>This page came through SSH.";
+                    to.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()).as_bytes()).await?;
+                }
+            }
+            to.shutdown().await
+        });
+        Ok(())
+    }
     async fn pty_request(&mut self, _: ChannelId, _: &str, cols: u32, rows: u32, _: u32, _: u32, _: &[(Pty, u32)], _: &mut Session) -> Went<()> { self.size = (rows, cols); Ok(()) }
     async fn window_change_request(&mut self, _: ChannelId, cols: u32, rows: u32, _: u32, _: u32, _: &mut Session) -> Went<()> { self.size = (rows, cols); Ok(()) }
     async fn shell_request(&mut self, c: ChannelId, s: &mut Session) -> Went<()> {
@@ -82,6 +105,7 @@ impl russh::server::Handler for Shell {
         s.data(c, b"Welcome to the demo. Type help to see what it can do.\r\n$ ".to_vec())
     }
     async fn data(&mut self, c: ChannelId, b: &[u8], s: &mut Session) -> Went<()> {
+        if self.ports.contains(&c) { return Ok(()); }
         // The answer to "where".
         if b.starts_with(b"\x1b[") && b.ends_with(b"R") { return s.data(c, format!("cursor at {}\r\n$ ", String::from_utf8_lossy(&b[1..])).into_bytes()); }
         let mut out = String::new();

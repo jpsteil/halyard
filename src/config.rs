@@ -33,11 +33,13 @@ pub struct System {
     pub ssh_key: String,
     /// Hold on to the password in memory while signed on, as SSH can't use the scrambled form.
     pub keep_password: bool,
+    /// Ports of the system that SSH brings to this computer.
+    pub forwards: Vec<Forward>,
     #[serde(skip)]
     pub ports: Option<Ports>,
 }
 impl Default for System {
-    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, keyboard: String::new(), sign_on: false, production: false, pin: String::new(), level: None, theme: String::new(), look: None, dot: None, ai: vec![], ai_folders: vec![], ssh_port: 0, ssh_key: String::new(), keep_password: false, ports: None } }
+    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, keyboard: String::new(), sign_on: false, production: false, pin: String::new(), level: None, theme: String::new(), look: None, dot: None, ai: vec![], ai_folders: vec![], ssh_port: 0, ssh_key: String::new(), keep_password: false, forwards: vec![], ports: None } }
 }
 impl System {
     pub fn title(&self) -> &str { if self.name.is_empty() { &self.host } else { &self.name } }
@@ -48,6 +50,16 @@ impl System {
     /// Whether an open tab was started from this saved system.
     pub fn same_entry(&self, o: &System) -> bool { (&self.name, &self.host, self.port) == (&o.name, &o.host, o.port) }
     pub fn host_ports(&self) -> Ports { self.ports.unwrap_or_else(|| Ports::standard(self.tls)) }
+}
+
+/// A port on this computer that leads to one on the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forward { pub here: u16, pub there: u16 }
+impl Forward {
+    /// Where a browser finds it. By number, as the name `localhost` can also lead to another program.
+    pub fn address(&self) -> String { format!("{}://127.0.0.1:{}", if self.there % 1000 == 443 { "https" } else { "http" }, self.here) }
+    /// The port to use here if none is given. The low ones aren't for everyone to use.
+    pub fn usual(there: u16) -> u16 { if there < 1024 { there + 8000 } else { there } }
 }
 
 /// The shape of the terminal's cursor.

@@ -86,6 +86,17 @@ It uses the system's terminal colours and cursor, and its text size if you set o
 
 If accented characters look wrong, the shell isn't using UTF-8. Put `export LANG=EN_US.UTF-8` in the `.profile` file in your home folder.
 
+### Reaching a program on the system
+If a program on the system has a web page or other service, such as a Node.js server on port 3000, SSH can bring its port to this computer. This also works when the network only lets SSH through.
+
+1. In a connected SSH tab, click **Ports** at the top right.
+2. Type the port the program uses on the system. **Port on this computer** can stay empty to use the same number, or 8000 more for ports below 1024. Then click **Add**.
+3. Click **Open in browser**, or **Copy address** to use it in another program.
+
+The list is kept with the system, so its ports open whenever an SSH tab for it connects. They work until that tab closes or the shell ends. If two tabs are open, one has the ports and the other takes over when it's gone. A port in red has a problem, and the list says what it is.
+
+Only programs on this computer can connect, but that includes those of anyone else signed on to it. What passes through is encrypted between here and the system. The program must still be running there, and the system's SSH server must allow port forwarding.
+
 ## SPOOL files
 
 ![SPOOL files](spool.png)

@@ -2,8 +2,9 @@
 use super::signon::Grant;
 use super::terminal::{centered, Entry};
 use super::theme::{self, mix, palette, primary, Tube};
-use crate::config::{Cursor, Look, System};
-use crate::ssh::{Options, Session, Status};
+use super::updates::{away, done, Wait};
+use crate::config::{Cursor, Forward, Look, System};
+use crate::ssh::{Options, Port, Session, Status};
 use crate::term::screen::Color as Shown;
 use eframe::egui::*;
 use std::sync::Arc;
@@ -12,10 +13,15 @@ use vt100::Color;
 pub struct SshTab { pub system: System, pub entry: Entry, private: bool, grant: Option<Arc<Grant>>, session: Option<Session>, /// Rows and columns that fit.
     size: (u16, u16), select: Option<((u16, u16), (u16, u16))>, /// Part of a line the wheel has turned.
     wheel: f32, want_focus: bool, /// Something to keep in the system's settings.
-    pub learned: Option<Learned> }
+    pub learned: Option<Learned>, /// The list of forwarded ports, while it's shown.
+    ports: Option<Ports> }
+#[derive(Default)]
+struct Ports { there: String, here: String, trouble: Option<String>, opening: Wait<()>, /// It has been drawn once.
+    drawn: bool }
 pub enum Learned { /// The server's key was accepted.
     Key(String), /// Hold on to the password from now on.
-    Keep }
+    Keep, /// Forward these ports.
+    Ports(Vec<Forward>) }
 
 /// What a key sends. `None` leaves it to the text it types.
 fn sends(k: Key, m: Modifiers, app: bool) -> Option<Vec<u8>> {
@@ -60,16 +66,29 @@ fn color(c: Color, t: &Tube, otherwise: Color32) -> Color32 {
     }
 }
 
+fn number(s: &str) -> Option<u16> { s.trim().parse().ok().filter(|n| *n > 0) }
+/// The ports as typed, if they can be added to the others.
+fn added(list: &[Forward], there: &str, here: &str) -> Result<Forward, String> {
+    let there = number(there).ok_or("Type the program's port on the system, from 1 to 65535")?;
+    let here = if here.trim().is_empty() { Forward::usual(there) } else { number(here).ok_or("The port on this computer must be from 1 to 65535")? };
+    if list.iter().any(|f| f.here == here) { return Err(format!("Port {here} on this computer is already in the list. Type another one for it")); }
+    Ok(Forward { here, there })
+}
+
 impl SshTab {
     pub fn open(system: System, private: bool) -> SshTab {
         let mut entry = Entry::new(&system, private);
         if !system.keep_password { entry.gate.keep = Some(true); }
-        SshTab { entry, system, private, grant: None, session: None, size: (24, 80), select: None, wheel: 0.0, want_focus: true, learned: None }
+        SshTab { entry, system, private, grant: None, session: None, size: (24, 80), select: None, wheel: 0.0, want_focus: true, learned: None, ports: None }
     }
     fn status(&self) -> Option<Status> { self.session.as_ref().map(|s| s.lock().status.clone()) }
     pub fn live(&self) -> bool { self.status() == Some(Status::Connected) }
     #[cfg(test)]
     pub fn asking(&self) -> bool { matches!(self.status(), Some(Status::Key(_))) }
+    #[cfg(test)]
+    pub fn open_ports(&self) -> usize { self.session.as_ref().map_or(0, |s| s.lock().ports.iter().filter(|p| p.open).count()) }
+    #[cfg(test)]
+    pub fn port_trouble(&self) -> bool { self.session.as_ref().is_some_and(|s| s.lock().ports.iter().any(|p| p.trouble.is_some())) }
     pub fn focus(&mut self) { self.want_focus = true; }
     /// What's on the screen.
     #[cfg(test)]
@@ -92,10 +111,13 @@ impl SshTab {
     fn connect(&mut self, g: Arc<Grant>, ctx: &Context) {
         let ctx = ctx.clone();
         // A Unix name, as people type it.
-        let o = Options { host: self.system.host.clone(), port: self.system.ssh(), user: g.user.to_lowercase(), password: g.secret(), key: self.system.ssh_key.clone(), keep: self.system.keep_password, size: self.size };
+        let o = Options { host: self.system.host.clone(), port: self.system.ssh(), user: g.user.to_lowercase(), password: g.secret(), key: self.system.ssh_key.clone(), keep: self.system.keep_password, size: self.size, forwards: self.system.forwards.clone() };
         self.session = Some(Session::start(o, move || ctx.request_repaint()));
         self.want_focus = true;
     }
+    /// The system's list of ports was changed, here or in another tab.
+    pub fn forward(&mut self, v: &[Forward]) { self.system.forwards = v.to_vec(); if let Some(s) = &self.session { s.forward(v); } }
+    pub fn show_ports(&mut self) { self.ports = Some(Ports::default()); }
     /// Start again, asking for the password only if it's gone. The next frame offers the shared sign-on, if there is one.
     fn reopen(&mut self, ctx: &Context) {
         if let Some(g) = self.grant.clone().filter(|g| g.plain()) { return self.connect(g, ctx); }
@@ -121,7 +143,50 @@ impl SshTab {
                 if primary(ui, "Reconnect").clicked() { let ctx = ui.ctx().clone(); self.reopen(&ctx); }
             }),
         });
+        self.port_list(ui.ctx());
         pin
+    }
+    fn port_list(&mut self, ctx: &Context) {
+        let (true, Some(mut d)) = (self.live(), self.ports.take()) else { self.ports = None; return };
+        if let Some(Err(e)) = done(&mut d.opening) { d.trouble = Some(format!("That couldn't be opened. {e}")); }
+        let p = palette(ctx);
+        let list: Vec<Port> = self.session.as_ref().map(|s| s.lock().ports.clone()).unwrap_or_default();
+        let (mut add, mut remove, mut close) = (false, None, false);
+        let r = Modal::new(Id::unique("ports")).frame(theme::dialog(ctx)).show(ctx, |ui| {
+            ui.set_width(650.0);
+            ui.heading(format!("Ports on {}", self.system.title()));
+            theme::dim(ui, "Reach a program that's running on the system, such as a web server, from this computer. Ports work while this tab is connected, and come back when it connects again.");
+            ScrollArea::vertical().max_height(260.0).show(ui, |ui| for x in &list {
+                ui.push_id(x.at.here, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Remove").clicked() { remove = Some(x.at); }
+                            if ui.add_enabled(x.open, Button::new("Open in browser")).clicked() { let u = x.at.address(); d.trouble = None; d.opening = away(ctx, move || crate::system::open(std::path::Path::new(&u)).map_err(|e| e.to_string())); }
+                            if ui.button("Copy address").clicked() { ctx.copy_text(x.at.address()); }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(Label::new(format!("Port {} there is 127.0.0.1:{} here", x.at.there, x.at.here)).truncate()));
+                        });
+                    });
+                    let (text, k) = match &x.trouble { Some(t) => (t.as_str(), p.bad), None if x.open => ("Open", p.good), None => ("Opening", p.dim) };
+                    ui.label(RichText::new(text).small().color(k));
+                });
+            });
+            ui.columns(2, |c| {
+                let first = theme::field(&mut c[0], "Port on the system", &mut d.there, "3000", false);
+                if !std::mem::replace(&mut d.drawn, true) { first.request_focus(); }
+                let usual = number(&d.there).map_or("The same".into(), |n| Forward::usual(n).to_string());
+                let second = theme::field(&mut c[1], "Port on this computer", &mut d.here, &usual, false);
+                add = (first.lost_focus() || second.lost_focus()) && ctx.input(|i| i.key_pressed(Key::Enter));
+            });
+            if let Some(e) = &d.trouble { ui.label(RichText::new(e).color(p.bad)); }
+            ui.horizontal(|ui| { add |= primary(ui, "Add").clicked(); close = ui.button("Close").clicked(); });
+        });
+        let mut list = self.system.forwards.clone();
+        if let Some(f) = remove { list.retain(|x| *x != f); d.trouble = None; }
+        if add {
+            match added(&list, &d.there, &d.here) { Ok(f) => { list.push(f); (d.there, d.here, d.trouble) = (String::new(), String::new(), None); } Err(e) => d.trouble = Some(e) }
+        }
+        if list != self.system.forwards { self.forward(&list); self.learned = Some(Learned::Ports(list)); }
+        if close || r.should_close() { self.want_focus = true; } else { self.ports = Some(d); }
     }
     /// Ask about a server key that isn't the one expected. The password hasn't been sent.
     fn key(&mut self, ui: &mut Ui, k: &str) {
@@ -218,6 +283,12 @@ impl SshTab {
         if !self.live() { return; }
         let p = palette(ui.ctx());
         theme::status(ui, &format!("{} × {}", self.size.0, self.size.1), p.dim).on_hover_text("Screen size");
+        let ports = self.session.as_ref().map(|s| s.lock().ports.clone()).unwrap_or_default();
+        if !ports.is_empty() {
+            let bad = ports.iter().any(|p| p.trouble.is_some());
+            theme::status(ui, &if ports.len() == 1 { "1 port".into() } else { format!("{} ports", ports.len()) }, if bad { p.bad } else { p.dim })
+                .on_hover_text(ports.iter().map(|x| format!("Port {} there is 127.0.0.1:{} here{}", x.at.there, x.at.here, x.trouble.as_ref().map_or(String::new(), |t| format!(". {t}")))).collect::<Vec<_>>().join("\n"));
+        }
         theme::status(ui, "Encrypted", p.dim).on_hover_text(&self.system.ssh_key);
         theme::status(ui, &self.entry.gate.user.to_uppercase(), p.dim);
     }
@@ -271,6 +342,15 @@ mod tests {
         for (key, m, app, want) in [(Key::ArrowUp, none, false, "\x1b[A"), (Key::ArrowUp, none, true, "\x1bOA"), (Key::ArrowLeft, ctrl, true, "\x1b[1;5D"), (Key::Delete, none, false, "\x1b[3~"), (Key::F1, none, false, "\x1bOP"), (Key::F4, shift, false, "\x1b[1;2S"), (Key::F12, none, false, "\x1b[24~"),
             (Key::Backspace, none, false, "\x7f"), (Key::Backspace, alt, false, "\x1b\x7f"), (Key::Tab, shift, false, "\x1b[Z"), (Key::D, ctrl, false, "\x04"), (Key::Z, ctrl, false, "\x1a"), (Key::Space, ctrl, false, "\0")] { assert_eq!(k(key, m, app).as_deref(), Some(want), "{key:?}"); }
         for (key, m) in [(Key::D, none), (Key::D, ctrl | alt), (Key::Num1, ctrl), (Key::Space, none)] { assert_eq!(k(key, m, false), None); }
+    }
+    #[test]
+    fn ports_as_typed() {
+        let list = [Forward { here: 3000, there: 3000 }];
+        assert_eq!(added(&list, " 3001 ", ""), Ok(Forward { here: 3001, there: 3001 }));
+        assert_eq!(added(&list, "80", ""), Ok(Forward { here: 8080, there: 80 }));
+        assert_eq!(added(&list, "3000", "5000"), Ok(Forward { here: 5000, there: 3000 }));
+        assert_eq!(added(&list, "443", "").unwrap().address(), "https://127.0.0.1:8443");
+        for (there, here) in [("", ""), ("0", ""), ("70000", ""), ("web", ""), ("80", "x"), ("3000", ""), ("80", "3000")] { assert!(added(&list, there, here).is_err(), "{there} {here}"); }
     }
     #[test]
     fn a_paste_is_only_text() {
