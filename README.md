@@ -142,7 +142,7 @@ The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's ve
 
 ## Releases
 
-GitHub builds the installers for all three systems and the Windows zip, and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.12`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+GitHub builds the installers for all three systems and the Windows zip, and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.13`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
 
 Halyard's own update check finds a release once it's published, pre-releases included. It goes by the tag and the names of the installers and the zip, so keep them in the form they have now. On Windows it offers the zip to a copy without the installer's `uninstall.exe` beside it. `cargo test --lib asks_github -- --ignored` tries the check for real.
 

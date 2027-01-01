@@ -2,7 +2,7 @@
 use eframe::egui::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Icon { Up, Refresh, Stop, Upload, Download, Folder, NewFolder, NewFile, Edit, Rename, Delete, Close, Messages, Print, Hold, Release, Change, Previous, Next, Save, Find, Replace, Keyboard, RunAll, Format, Schemas, Saved, Copy, Recent, Compile, Outline }
+pub enum Icon { Up, Refresh, Stop, Upload, Download, Folder, NewFolder, NewFile, Edit, Rename, Delete, Close, Messages, Print, Hold, Release, Change, Previous, Next, Save, Find, Replace, Keyboard, RunAll, Format, Schemas, Saved, Copy, Recent, Compile, Outline, Shell }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Style { Usual, /// The one to press next.
     Main, /// Something switched on.
@@ -55,6 +55,8 @@ fn lines(i: Icon) -> Vec<(Vec<(f32, f32)>, bool)> {
         Icon::Compile => vec![shut(&[(4.0, 4.5), (15.5, 4.5), (20.0, 9.5), (4.0, 9.5)]), shut(&[(8.5, 9.5), (12.5, 9.5), (12.5, 20.5), (8.5, 20.5)])],
         // Lines set in under others.
         Icon::Outline => vec![open(&[(4.0, 5.5), (15.0, 5.5)]), open(&[(9.0, 10.0), (20.0, 10.0)]), open(&[(9.0, 14.5), (20.0, 14.5)]), open(&[(4.0, 19.0), (15.0, 19.0)])],
+        // A prompt in a window.
+        Icon::Shell => vec![shut(&[(3.0, 4.5), (21.0, 4.5), (21.0, 19.5), (3.0, 19.5)]), open(&[(7.0, 9.0), (10.5, 12.0), (7.0, 15.0)]), open(&[(12.5, 15.0), (17.0, 15.0)])],
         // A clock.
         Icon::Recent => vec![((0..24).map(|n| { let a = (n as f32 * 15.0).to_radians(); (12.0 + 8.5 * a.cos(), 12.0 + 8.5 * a.sin()) }).collect(), true), open(&[(12.0, 7.0), (12.0, 12.0), (15.5, 14.0)])],
         Icon::Next => vec![open(&[(9.5, 5.5), (15.5, 12.0), (9.5, 18.5)])],
@@ -95,7 +97,7 @@ mod tests {
     use crate::{paint::Offscreen, ui::theme};
     #[test]
     fn icons_fit_their_grid() {
-        const ALL: [Icon; 31] = [Icon::Compile, Icon::Recent, Icon::Up, Icon::Refresh, Icon::Stop, Icon::Upload, Icon::Download, Icon::Folder, Icon::NewFolder, Icon::NewFile, Icon::Edit, Icon::Rename, Icon::Delete, Icon::Close, Icon::Messages, Icon::Print, Icon::Hold, Icon::Release, Icon::Change, Icon::Previous, Icon::Save, Icon::Find, Icon::Replace, Icon::Keyboard, Icon::RunAll, Icon::Format, Icon::Outline, Icon::Schemas, Icon::Saved, Icon::Copy, Icon::Next];
+        const ALL: [Icon; 32] = [Icon::Shell, Icon::Compile, Icon::Recent, Icon::Up, Icon::Refresh, Icon::Stop, Icon::Upload, Icon::Download, Icon::Folder, Icon::NewFolder, Icon::NewFile, Icon::Edit, Icon::Rename, Icon::Delete, Icon::Close, Icon::Messages, Icon::Print, Icon::Hold, Icon::Release, Icon::Change, Icon::Previous, Icon::Save, Icon::Find, Icon::Replace, Icon::Keyboard, Icon::RunAll, Icon::Format, Icon::Outline, Icon::Schemas, Icon::Saved, Icon::Copy, Icon::Next];
         for i in ALL { for (v, _) in lines(i) { assert!(v.len() > 1 && v.iter().all(|p| (2.0..=22.0).contains(&p.0) && (2.0..=22.0).contains(&p.1)), "{i:?}"); } }
         let mut o = Offscreen::new(vec2(400.0, 100.0), 3.0);
         theme::apply(&o.ctx, "Mocha");

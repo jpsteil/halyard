@@ -82,7 +82,9 @@ SSH needs your password itself, and Halyard normally keeps only a scrambled form
 The first time, Halyard shows the server's key and asks whether to trust it. After that it stops, before sending your password, if the key is ever different. That can mean something is posing as your system, or only that SSH was set up again there, so ask before you trust the new key.
 
 ### Using it
-Keys work as in other terminals, and full-screen programs such as `vi` do too.
+Keys work as in other terminals, and full-screen programs such as `vi` and Midnight Commander do too.
+
+To start in a particular folder, choose **Open SSH here** in Files.
 
 | To | Do this |
 | --- | --- |
@@ -123,6 +125,8 @@ Changes and replies run CL commands (CHGSPLFA, SNDRPY) through the database serv
 ![Files](files.png)
 
 Browses the IFS. Click a folder to open it or a file to preview it, as UTF-8 or EBCDIC. Right-click for everything else: edit, download, rename, delete and copy the path. Downloads go to your Downloads folder.
+
+**Open SSH here**, the button with a prompt in a window, opens a new SSH tab that starts in the folder on show. Right-click a folder to start in that one instead. See SSH, above.
 
 The **Recent** button, a clock, lists the last 20 files you previewed or edited and the last 20 folders. Choosing a file shows it in its folder.
 

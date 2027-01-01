@@ -646,6 +646,14 @@ impl App {
             list.sort_by_key(|m| m.name.to_lowercase());
             self.save();
         }
+        let shell = self.tabs.iter_mut().find_map(|t| match &mut t.view { View::Host(h) => h.shell.take().map(|f| (h.system.clone(), h.gate.private, h.gate.user.trim().to_string(), f)), _ => None });
+        if let Some((s, private, user, folder)) = shell {
+            // The tab's own copy may be from before the key was trusted.
+            let s = self.cfg.systems.iter().find(|x| x.same_entry(&s)).cloned().unwrap_or(s);
+            let mut t = SshTab::at(s.clone(), private, &user, folder);
+            if let Some(g) = self.shared.get(&s) { t.offer(&g, &ctx); }
+            self.add(View::Ssh(Box::new(t)));
+        }
         for i in 0..self.tabs.len() {
             let View::Ssh(v) = &mut self.tabs[i].view else { continue };
             let (Some(l), at) = (v.learned.take(), v.system.clone()) else { continue };
@@ -1981,6 +1989,47 @@ mod tests {
         r.app.cfg.double_click = true;
         r.app.pick(&s, Some(Tool::Sql), &ctx);
         assert!(r.app.another.is_none() && r.app.tabs.len() == 7);
+    }
+    #[test]
+    fn ssh_starts_in_a_folder_of_files() {
+        let text = |a: &App, i: usize| match &a.tabs[i].view { View::Ssh(t) => t.text(), _ => panic!("not SSH") };
+        let mut r = Rig::new();
+        r.sign_on(Tool::Files);
+        r.host().shell = Some("/home/demo/it's here".into());
+        r.step(vec![]);
+        r.step(vec![]);
+        // The sign-on that's asked for the first time comes before it.
+        r.click("Password");
+        r.step(vec![Event::Text("secret".into())]);
+        r.key(Key::Enter);
+        r.until("asks about the key", |a| matches!(&a.tabs[1].view, View::Ssh(t) if t.asking()));
+        r.step(vec![]);
+        r.click("Trust this key");
+        r.until("the folder", |a| text(a, 1).contains(r"$ cd '/home/demo/it'\''s here'"));
+        r.step(vec![Event::Text("pwd".into())]);
+        r.key(Key::Enter);
+        r.until("where it is", |a| text(a, 1).contains("\n/home/demo/it's here\n"));
+        // Boxes as Midnight Commander draws them.
+        r.step(vec![Event::Text("box".into())]);
+        r.key(Key::Enter);
+        r.until("a box", |a| text(a, 1).contains("├──────────┼──────────┤"));
+        r.shot("ssh-box");
+        // The button is for the folder on show, and the menu for one in the list. Both open another tab without asking.
+        r.app.active = 0;
+        r.host().browse("/home/demo");
+        r.until("the folder", |a| matches!(&a.tabs[0].view, View::Host(h) if h.holds("exports")));
+        r.step(vec![]);
+        r.shot("files-shell");
+        r.click("Open SSH here");
+        r.until("the folder on show", |a| a.tabs.len() == 3 && text(a, 2).contains("$ cd '/home/demo'"));
+        r.app.active = 0;
+        r.step(vec![]);
+        r.o.ctx.data_mut(|d| d.remove::<Pos2>(icons::place("Open SSH here")));
+        r.right_click("exports/");
+        r.shot("files-shell-menu");
+        let pos = r.o.find("Open SSH here");
+        for pressed in [true, false] { r.step(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]); }
+        r.until("the folder in the list", |a| a.tabs.len() == 4 && text(a, 3).contains("$ cd '/home/demo/exports'"));
     }
     #[test]
     fn ssh_opens_a_shell_in_a_tab() {

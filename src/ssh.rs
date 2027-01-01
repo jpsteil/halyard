@@ -23,7 +23,8 @@ const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 3 });
 
 pub struct Options { pub host: String, pub port: u16, pub user: String, pub password: Arc<Secret>, /// The key this server had before, as `describe` gives it; empty the first time.
     pub key: String, /// Keep the password once it has been used.
-    pub keep: bool, pub size: (u16, u16), pub forwards: Vec<Forward> }
+    pub keep: bool, pub size: (u16, u16), pub forwards: Vec<Forward>, /// A folder to go to once the shell is there.
+    pub folder: Option<String> }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status { Connecting, /// Not the key that was expected, or none was.
     Key(String), Connected, Closed(String) }
@@ -44,6 +45,46 @@ impl vt100::Callbacks for Replies {
             (Some(b'>'), 'c', 0) => self.out.extend(b"\x1b[>0;0;0c"),
             _ => {}
         }
+    }
+}
+/// What the letters from ` to ~ stand for in a VT100's line-drawing set. Lines at heights no font has are near enough.
+const DRAWN: [&str; 31] = ["◆", "▒", "␉", "␌", "␍", "␊", "°", "±", "␤", "␋", "┘", "┐", "┌", "└", "┼", "▔", "─", "─", "─", "▁", "├", "┤", "┴", "┬", "│", "≤", "≥", "π", "≠", "£", "·"];
+/// Where in the output this is: text, or some part of a code.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum At { #[default] Text, Escape, /// Choosing one of the two character sets.
+    Set(usize), Skip, Params, /// Words for the terminal itself, such as a title.
+    Words }
+/// Programs such as Midnight Commander switch to line drawing and then send
+/// letters. vt100 leaves that out, so this puts the lines in their place.
+#[derive(Default)]
+struct Lines { at: At, /// Whether each set is line drawing, and whether the second is in use.
+    now: ([bool; 2], bool), saved: ([bool; 2], bool) }
+impl Lines {
+    fn drawn(&mut self, b: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(b.len());
+        for &x in b {
+            if self.at == At::Text && self.now.0[self.now.1 as usize] && matches!(x, b'`'..=b'~') { out.extend(DRAWN[(x - b'`') as usize].bytes()); continue; }
+            out.push(x);
+            self.at = match (self.at, x) {
+                (_, 0x1b) => At::Escape,
+                (_, 0x18 | 0x1a) => At::Text,
+                (At::Words, 7) => At::Text,
+                (At::Words, _) => At::Words,
+                (at, 0x0e | 0x0f) => { self.now.1 = x == 0x0e; at }
+                (At::Escape, b'[') => At::Params,
+                (At::Escape, b']' | b'P' | b'X' | b'^' | b'_') => At::Words,
+                (At::Escape, b'(') => At::Set(0),
+                (At::Escape, b')') => At::Set(1),
+                (At::Escape, b' '..=b'/') => At::Skip,
+                (At::Escape, b'7') => { self.saved = self.now; At::Text }
+                (At::Escape, b'8') => { self.now = self.saved; At::Text }
+                (At::Escape, b'c') => { *self = Lines::default(); At::Text }
+                (At::Set(n), b'0'..=b'~') => { self.now.0[n] = x == b'0'; At::Text }
+                (At::Escape | At::Skip, b'0'..=b'~') | (At::Params, b'@'..=b'~') => At::Text,
+                (at, _) => at,
+            };
+        }
+        out
     }
 }
 /// How a forwarded port is doing.
@@ -145,7 +186,7 @@ async fn run(o: &Options, state: &Mutex<State>, mut rx: tokio::sync::mpsc::Unbou
         }
         let _ = to.close().await;
     });
-    let mut code = None;
+    let (mut code, mut lines, mut folder) = (None, Lines::default(), o.folder.clone());
     let h = Arc::new(h);
     let (tell, mut news) = unbounded_channel::<Port>();
     let mut open: Vec<(Forward, tokio::task::JoinHandle<()>)> = vec![];
@@ -168,8 +209,13 @@ async fn run(o: &Options, state: &Mutex<State>, mut rx: tokio::sync::mpsc::Unbou
         };
         match m {
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
-                let out = { let mut g = lock(); g.parser.process(&data); std::mem::take(&mut g.parser.callbacks_mut().out) };
+                let out = { let mut g = lock(); g.parser.process(&lines.drawn(&data)); std::mem::take(&mut g.parser.callbacks_mut().out) };
                 if !out.is_empty() && let Some(tx) = me.upgrade() { let _ = tx.send(Do::Send(out)); }
+                // Typed, as people do it, since any shell takes that. Waiting until it has started keeps the typing from showing twice.
+                if let Some(f) = folder.take() {
+                    let me = me.clone();
+                    tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(300)).await; if let Some(tx) = me.upgrade() { let _ = tx.send(Do::Send(format!("cd {}\r", crate::host::ifs::word(&f)).into_bytes())); } });
+                }
                 repaint();
             }
             Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
@@ -268,7 +314,7 @@ mod tests {
     fn wait(s: &Session, f: impl Fn(&State) -> bool) { for _ in 0..500 { if f(&s.lock()) { return; } std::thread::sleep(Duration::from_millis(10)); } let g = s.lock(); panic!("{:?}\n{}", g.status, g.parser.screen().contents()); }
     fn go(port: u16, user: &str, password: &str, key: &str, keep: bool) -> (Session, Arc<Secret>) {
         let p = Arc::new(Secret::typed(password.to_string()).keeping());
-        (Session::start(Options { host: "127.0.0.1".into(), port, user: user.into(), password: p.clone(), key: key.into(), keep, size: (24, 80), forwards: vec![] }, || {}), p)
+        (Session::start(Options { host: "127.0.0.1".into(), port, user: user.into(), password: p.clone(), key: key.into(), keep, size: (24, 80), forwards: vec![], folder: None }, || {}), p)
     }
     fn key(port: u16) -> String {
         let (s, p) = go(port, "jim", "x", "", true);
@@ -300,6 +346,26 @@ mod tests {
         wait(&s, |s| s.parser.screen().contents().contains("300000 letters"));
         s.send("exit 3\r");
         wait(&s, |s| s.status == Status::Closed("The shell ended with exit code 3.".into()));
+    }
+    #[test]
+    fn line_drawing_as_a_vt100_does_it() {
+        // Whole and a byte at a time, as it may arrive in any pieces.
+        let see = |s: &str| {
+            let all = String::from_utf8(Lines::default().drawn(s.as_bytes())).unwrap();
+            let mut l = Lines::default();
+            assert_eq!(s.bytes().flat_map(|b| l.drawn(&[b])).collect::<Vec<_>>(), all.as_bytes());
+            let mut p = vt100::Parser::new(some(4), some(20), 0);
+            p.process(all.as_bytes());
+            p.screen().contents()
+        };
+        assert_eq!(see("\x1b(0lqwqk\x1b(B\r\n\x1b(0x\x1b(B q \x1b(0x\x1b(B\r\n\x1b(0mqvqj\x1b(B done"), "┌─┬─┐\n│ q │\n└─┴─┘ done");
+        // The second set, which two control characters switch to and from.
+        assert_eq!(see("q\x1b)0q\x0eqqx\x0fqx"), "qq──│qx");
+        // Colours, titles and other codes inside it are still codes, and accents are still text.
+        assert_eq!(see("\x1b(0q\x1b[1;31mq\x1b]0;quick\x07q\x1b]0;xx\x1b\\q\x1b[Kq\x1b=qé"), "──────é");
+        // Kept with the cursor, and ended by a reset or another set.
+        assert_eq!(see("\x1b7\x1b(0\x1b8q\x1b(0\x1b(Aq\x1b(0\x1bcq"), "q");
+        assert_eq!(see("\x1b(0`afg~"), "◆▒°±·");
     }
     fn free() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() }
     fn ports_say(s: &Session, open: bool, what: &str) { wait(s, |s| s.ports.first().is_some_and(|p| p.open == open && p.trouble.as_deref().unwrap_or_default().contains(what) && p.trouble.is_none() == what.is_empty())); }
@@ -382,7 +448,7 @@ mod tests {
         let at = std::env::var("HALYARD_SSH").unwrap();
         let (host, rest) = at.split_once(':').unwrap();
         let (port, kind) = rest.split_once(' ').unwrap();
-        let s = Session::start(Options { host: host.into(), port: port.parse().unwrap(), user: "x".into(), password: Arc::new(Secret::typed(String::new())), key: format!("{kind} SHA256:x"), keep: true, size: (24, 80), forwards: vec![] }, || {});
+        let s = Session::start(Options { host: host.into(), port: port.parse().unwrap(), user: "x".into(), password: Arc::new(Secret::typed(String::new())), key: format!("{kind} SHA256:x"), keep: true, size: (24, 80), forwards: vec![], folder: None }, || {});
         for _ in 0..300 { if s.lock().status != Status::Connecting { break; } std::thread::sleep(Duration::from_millis(100)); }
         let status = s.lock().status.clone();
         println!("{status:?}");

@@ -12,7 +12,8 @@ use vt100::Color;
 
 pub struct SshTab { pub system: System, pub entry: Entry, private: bool, grant: Option<Arc<Grant>>, session: Option<Session>, /// Rows and columns that fit.
     size: (u16, u16), select: Option<((u16, u16), (u16, u16))>, /// Part of a line the wheel has turned.
-    wheel: f32, want_focus: bool, /// Something to keep in the system's settings.
+    wheel: f32, /// Where the shell starts, if not at home.
+    folder: Option<String>, want_focus: bool, /// Something to keep in the system's settings.
     pub learned: Option<Learned>, /// The list of forwarded ports, while it's shown.
     ports: Option<Ports> }
 #[derive(Default)]
@@ -79,7 +80,13 @@ impl SshTab {
     pub fn open(system: System, private: bool) -> SshTab {
         let mut entry = Entry::new(&system, private);
         if !system.keep_password { entry.gate.keep = Some(true); }
-        SshTab { entry, system, private, grant: None, session: None, size: (24, 80), select: None, wheel: 0.0, want_focus: true, learned: None, ports: None }
+        SshTab { entry, system, private, grant: None, session: None, size: (24, 80), select: None, wheel: 0.0, folder: None, want_focus: true, learned: None, ports: None }
+    }
+    /// One that starts in this folder, for the user of the tab it came from.
+    pub fn at(system: System, private: bool, user: &str, folder: String) -> SshTab {
+        let mut t = SshTab { folder: Some(folder), ..SshTab::open(system, private) };
+        if private { t.entry.gate.user = user.into(); }
+        t
     }
     fn status(&self) -> Option<Status> { self.session.as_ref().map(|s| s.lock().status.clone()) }
     pub fn live(&self) -> bool { self.status() == Some(Status::Connected) }
@@ -111,7 +118,7 @@ impl SshTab {
     fn connect(&mut self, g: Arc<Grant>, ctx: &Context) {
         let ctx = ctx.clone();
         // A Unix name, as people type it.
-        let o = Options { host: self.system.host.clone(), port: self.system.ssh(), user: g.user.to_lowercase(), password: g.secret(), key: self.system.ssh_key.clone(), keep: self.system.keep_password, size: self.size, forwards: self.system.forwards.clone() };
+        let o = Options { host: self.system.host.clone(), port: self.system.ssh(), user: g.user.to_lowercase(), password: g.secret(), key: self.system.ssh_key.clone(), keep: self.system.keep_password, size: self.size, forwards: self.system.forwards.clone(), folder: self.folder.clone() };
         self.session = Some(Session::start(o, move || ctx.request_repaint()));
         self.want_focus = true;
     }
@@ -121,7 +128,7 @@ impl SshTab {
     /// Start again, asking for the password only if it's gone. The next frame offers the shared sign-on, if there is one.
     fn reopen(&mut self, ctx: &Context) {
         if let Some(g) = self.grant.clone().filter(|g| g.plain()) { return self.connect(g, ctx); }
-        let size = self.size; *self = SshTab { size, learned: self.learned.take(), ..SshTab::open(self.system.clone(), self.private) };
+        let size = self.size; *self = SshTab { size, folder: self.folder.take(), learned: self.learned.take(), ..SshTab::open(self.system.clone(), self.private) };
     }
 
     /// Returns a certificate the user accepted while signing on.
@@ -294,6 +301,11 @@ impl SshTab {
     }
 }
 
+/// Which ways a line goes from the middle of its cell: up, down, left and right.
+fn arms(s: &str) -> Option<[bool; 4]> {
+    let (_, a) = [("─", "lr"), ("│", "ud"), ("┌", "dr"), ("┐", "dl"), ("└", "ur"), ("┘", "ul"), ("├", "udr"), ("┤", "udl"), ("┬", "dlr"), ("┴", "ulr"), ("┼", "udlr")].into_iter().find(|x| x.0 == s)?;
+    Some(['u', 'd', 'l', 'r'].map(|c| a.contains(c)))
+}
 #[allow(clippy::too_many_arguments)]
 fn draw(paint: &Painter, origin: Pos2, cell: Vec2, font: &FontId, s: &vt100::Screen, t: &Tube, shape: Cursor, focused: bool, select: Option<((u16, u16), (u16, u16))>) {
     let (rows, cols) = (s.size().0.get(), s.size().1.get());
@@ -320,6 +332,15 @@ fn draw(paint: &Painter, origin: Pos2, cell: Vec2, font: &FontId, s: &vt100::Scr
             if x.underline() { paint.line_segment([place.left_bottom() - vec2(0.0, 1.5), place.right_bottom() - vec2(0.0, 1.5)], Stroke::new(1.0, fg)); }
             let text = if x.has_contents() { x.contents() } else { " " };
             // Others may come from a font with another width, so each keeps to its own cell.
+            if let Some([up, down, left, right]) = arms(text) {
+                // Drawn to the cell's edges, where a font's own would leave gaps between rows.
+                flush(&mut run);
+                let w = (cell.y / 14.0).round().max(1.0);
+                let m = pos2((place.center().x - w / 2.0).round(), (place.center().y - w / 2.0).round());
+                if up || down { paint.rect_filled(Rect::from_min_max(pos2(m.x, if up { place.top() } else { m.y }), pos2(m.x + w, if down { place.bottom() } else { m.y + w })), 0, fg); }
+                if left || right { paint.rect_filled(Rect::from_min_max(pos2(if left { place.left() } else { m.x }, m.y), pos2(if right { place.right() } else { m.x + w }, m.y + w)), 0, fg); }
+                continue;
+            }
             if !text.is_ascii() { flush(&mut run); paint.text(place.left_center(), Align2::LEFT_CENTER, text, font.clone(), fg); continue; }
             match &mut run { Some((start, n, had, k)) if *k == fg && *start as usize + *n == c as usize => { had.push_str(text); *n += 1; } _ => { flush(&mut run); run = Some((c, 1, text.into(), fg)); } }
         }

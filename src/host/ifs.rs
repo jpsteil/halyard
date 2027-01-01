@@ -241,7 +241,7 @@ pub(super) fn under(f: &mut Files, from: &str, folders: &[String]) -> Result<(Ve
 pub(super) fn still(f: &mut Files, path: &str, folders: &[String]) -> Result<()> { match walk(f, folders).find(path)? { Some(e) if !e.directory => Ok(()), _ => no("it isn't there any more") } }
 
 /// Text as one word of a shell command.
-fn word(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+pub fn word(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 /// What starts the user's command: it finds a shell and a folder, and keeps the output and exit code.
 fn script(at: &str, folder: Option<&str>) -> String {
     let to = folder.map_or("\"$HOME\"".into(), word);

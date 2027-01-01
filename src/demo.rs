@@ -51,7 +51,7 @@ pub fn start() -> std::io::Result<Demo> {
 // ---- SSH ------------------------------------------------------------------
 
 /// A shell with a few commands of its own. Nothing is really run.
-struct Shell { user: String, line: String, size: (u32, u32), /// Letters typed that weren't kept.
+struct Shell { user: String, line: String, folder: String, size: (u32, u32), /// Letters typed that weren't kept.
     long: usize, /// Channels that carry a port rather than the shell.
     ports: std::collections::HashSet<ChannelId> }
 /// The same for as long as the demo is open.
@@ -65,7 +65,7 @@ fn shell(s: TcpStream) -> Option<()> {
     let mut config = russh::server::Config::default();
     (config.keys, config.auth_rejection_time) = (vec![host_key()?], std::time::Duration::ZERO);
     tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?.block_on(async {
-        let h = Shell { user: String::new(), line: String::new(), size: (0, 0), long: 0, ports: Default::default() };
+        let h = Shell { user: String::new(), line: String::new(), folder: "/home/demo".into(), size: (0, 0), long: 0, ports: Default::default() };
         russh::server::run_stream(std::sync::Arc::new(config), tokio::net::TcpStream::from_std(s).ok()?, h).await.ok()?.await.ok()
     })
 }
@@ -83,9 +83,13 @@ impl Shell {
             "size" => format!("{} rows, {} columns\r\n", self.size.0, self.size.1),
             "where" => "\x1b[6n".into(),
             "ls" => "\x1b[1;34mbin\x1b[0m  \x1b[1;34mweb\x1b[0m  \x1b[32mstart.sh\x1b[0m  notes.txt  \x1b[31mold.tar.gz\x1b[0m\r\n".into(),
+            "pwd" => format!("{}\r\n", self.folder),
+            x if x.starts_with("cd ") => { self.folder = x[3..].replace(r"'\''", "\0").replace('\'', "").replace('\0', "'"); String::new() }
+            // The old way, with letters for lines.
+            "box" => "\x1b(0lqqqqqqqqqqwqqqqqqqqqqk\x1b(B\r\n\x1b(0x\x1b(B\x1b[33m Name     \x1b[0m\x1b(0x\x1b(B\x1b[33m Size     \x1b[0m\x1b(0x\x1b(B\r\n\x1b(0tqqqqqqqqqqnqqqqqqqqqqu\x1b(B\r\n\x1b(0x\x1b(B /..      \x1b(0x\x1b(B UP--DIR  \x1b(0x\x1b(B\r\n\x1b(0mqqqqqqqqqqvqqqqqqqqqqj\x1b(B\r\n".into(),
             "lines" => (1..=200).map(|n| format!("line {n}\r\n")).collect(),
             "full" => "\x1b[?1049h\x1b[2J\x1b[H\x1b[7m A full-screen program \x1b[0m".into(),
-            "help" => "This is a pretend shell. It knows ls, size, lines, full and exit.\r\n".into(),
+            "help" => "This is a pretend shell. It knows ls, cd, pwd, size, lines, box, full and exit.\r\n".into(),
             x if x == "exit" || x.starts_with("exit ") => return ("logout\r\n".into(), Some(x[4..].trim().parse().unwrap_or(0))),
             x => format!("{}: not found. Try help.\r\n", x.split(' ').next().unwrap_or(x)),
         };

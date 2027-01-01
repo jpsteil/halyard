@@ -53,7 +53,8 @@ enum Got { Compiled(members::Member, crate::host::compile::Compiled), /// Nothin
 const PEEK: usize = 256 * 1024;
 
 pub struct HostTab { /// The error is that there's no connection any more.
-    lost: bool,
+    lost: bool, /// A folder to open an SSH tab in.
+    pub shell: Option<String>,
     pub system: System, pub kind: Kind,
     ask: Sender<Ask>, got: Receiver<Got>, tx: Sender<Got>,
     print: Option<PrintDialog>, printing: bool,
@@ -329,6 +330,8 @@ pub fn create_new(p: PathBuf) -> std::io::Result<(PathBuf, std::fs::File)> {
     Err(std::io::Error::other("Too many copies of this file already exist"))
 }
 pub fn downloads(name: &str) -> PathBuf { system::downloads_folder().join(system::file_name(name)) }
+/// Whether a folder can be typed in a shell. Some characters in a name would act as keys there.
+fn typable(path: &str) -> bool { path.starts_with('/') && !path.chars().any(char::is_control) }
 /// The size to expect when reading. A link's own size isn't its target's.
 fn listed(e: &Entry) -> Option<u64> { (!e.link).then_some(e.size) }
 fn size(n: u64) -> String {
@@ -383,7 +386,7 @@ impl HostTab {
         let sets = if kind == Kind::Source { crate::history::Kept::<crate::history::Sets>::open(file("library-sets.json"), &system.host).unwrap_or_else(|e| { error = Some(format!("The library sets can't be read. {e}")); Default::default() }) } else { Default::default() };
         let set = sets.now.chosen.clone().filter(|s| sets.now.sets.contains_key(s));
         let start = if kind == Kind::Files { "/home" } else { "" };
-        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error, recent, passing: None, wanted: None, marked: None, compile_next: false, find: Default::default(), sets, set, set_dialog: None, note: None, untrusted: None, weaker: None, lost: false, search: Search::default(),
+        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error, recent, passing: None, wanted: None, marked: None, compile_next: false, find: Default::default(), sets, set, set_dialog: None, note: None, untrusted: None, weaker: None, lost: false, shell: None, search: Search::default(),
             stop, listing: 0, version: String::new(), loading: false, partial: false, sort: match kind { Kind::Spool => (CREATED, true), _ => (0, false) }, tally: Tally::default(), stale: true,
             owner: "*CURRENT".into(), spool: vec![], chosen: None, pages: vec![], page: 0, cut: false, confirm: false,
             dir: start.into(), path_edit: start.into(), items: vec![], filter: String::new(), editor: None, entries: vec![], file: None, peek: None, as_ebcdic: false, task: None, picking: false, sending: false, change: None, inbox: None }
@@ -887,6 +890,10 @@ impl HostTab {
     pub fn save_source(&mut self, name: &str, to: PathBuf) { if let Some((l, f)) = self.dir.split_once('/') { let m = members::Member { library: l.into(), file: f.into(), member: name.into(), kind: String::new() }; self.send(Ask::SaveSource(m, to)); } }
     #[cfg(test)]
     pub fn lists(&self, name: &str) -> bool { self.items.iter().any(|i| i.name == name) }
+    #[cfg(test)]
+    pub fn browse(&mut self, dir: &str) { self.send(Ask::Dir(dir.into())); }
+    #[cfg(test)]
+    pub fn holds(&self, name: &str) -> bool { self.entries.iter().any(|e| e.name == name) }
     fn files_view(&mut self, ui: &mut Ui) {
         let p = palette(ui.ctx());
         if self.file.is_some() { Panel::right(ui.scope_id().with("file")).default_size(ui.available_width() * 0.46).frame(Frame::new().fill(p.side).inner_margin(16)).show(ui, |ui| self.file_preview(ui)); }
@@ -903,6 +910,7 @@ impl HostTab {
                 else if icons::hinted(ui, !self.busy && !self.picking, Icon::Upload, "Upload", "Choose files to send to this folder, or drop them here").clicked() { self.pick(ui.ctx()); }
                 if icons::button(ui, !self.busy, Icon::NewFolder, "New folder").clicked() { self.task = Some(Task::NewFolder { name: String::new(), focused: false }); }
                 if icons::button(ui, !self.busy, Icon::NewFile, "New file").clicked() { self.task = Some(Task::NewFile { name: String::new(), focused: false }); }
+                if icons::hinted(ui, typable(&self.dir), Icon::Shell, "Open SSH here", "A new SSH tab that starts in this folder").clicked() { self.shell = Some(self.dir.clone()); }
                 if self.dir != "/" {
                     let r = icons::button(ui, !self.busy, Icon::Folder, "This folder");
                     Popup::menu(&r).show(|ui| {
@@ -941,6 +949,7 @@ impl HostTab {
                         if ui.button("Rename…").clicked() { self.task = Some(renaming(&path)); }
                         if ui.button("Delete…").clicked() { self.task = Some(Task::Remove { path: path.clone(), folder: e.directory && !e.link, link: e.link }); }
                     });
+                    if e.directory && ui.add_enabled(typable(&path), Button::new("Open SSH here")).clicked() { self.shell = Some(path.clone()); }
                     if ui.button("Copy path").clicked() { ui.ctx().copy_text(path); }
                 });
             });
