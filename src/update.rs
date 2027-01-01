@@ -1,4 +1,4 @@
-//! Finding a newer version on GitHub and downloading its installer.
+//! Finding a newer version on GitHub and downloading its installer, or its zip for a Windows copy that was never installed.
 use crate::net;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -19,9 +19,12 @@ impl Release {
     pub fn page(&self) -> String { format!("https://github.com/{PROJECT}/releases/tag/v{}", self.version) }
 }
 
+/// Whether a Windows copy came from the zip: the installer leaves its uninstaller beside halyard.exe.
+fn unzipped(exe: &Path) -> bool { !exe.with_file_name("uninstall.exe").exists() }
+fn windows(version: &str, unzipped: bool) -> String { if unzipped { format!("halyard-{version}-windows.zip") } else { format!("halyard-setup-{version}.exe") } }
 /// What the installer for this computer is called, if there is one.
 fn installer(version: &str) -> Option<String> {
-    if cfg!(windows) { Some(format!("halyard-setup-{version}.exe")) }
+    if cfg!(windows) { Some(windows(version, std::env::current_exe().is_ok_and(|e| unzipped(&e)))) }
     else if cfg!(target_os = "macos") { Some(format!("halyard-{version}.dmg")) }
     else if cfg!(all(target_os = "linux", target_arch = "x86_64")) && Path::new("/usr/bin/dpkg").exists() { Some(format!("halyard_{version}_amd64.deb")) }
     else { None }
@@ -68,8 +71,8 @@ fn keep(name: &str, sum: &str, folder: &Path, fetch: impl FnOnce() -> Result<Vec
     if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() <= LARGEST) && std::fs::read(&p).is_ok_and(|d| same(&d)) { return Ok(p); }
     let data = fetch()?;
     if !same(&data) { return Err("The download was damaged, so it wasn't kept. Try again".into()); }
-    let (p, mut f) = crate::ui::create_new(p).map_err(|e| format!("The installer couldn't be saved: {e}"))?;
-    if let Err(e) = f.write_all(&data) { drop(f); let _ = std::fs::remove_file(&p); return Err(format!("The installer couldn't be saved: {e}")); }
+    let (p, mut f) = crate::ui::create_new(p).map_err(|e| format!("The download couldn't be saved: {e}"))?;
+    if let Err(e) = f.write_all(&data) { drop(f); let _ = std::fs::remove_file(&p); return Err(format!("The download couldn't be saved: {e}")); }
     Ok(p)
 }
 
@@ -157,6 +160,16 @@ mod tests {
         assert!(number(VERSION).is_some());
     }
     #[test]
+    fn an_unzipped_copy_gets_the_zip() {
+        let d = std::env::temp_dir().join(format!("halyard-unzipped-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let name = || windows("0.2.0", unzipped(&d.join("halyard.exe")));
+        assert_eq!(name(), "halyard-0.2.0-windows.zip");
+        std::fs::write(d.join("uninstall.exe"), "").unwrap();
+        assert_eq!(name(), "halyard-setup-0.2.0.exe");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
     fn answers_are_read_to_the_end() {
         let a = |s: &str| answer(s.as_bytes(), 10);
         assert_eq!(a("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), Ok(Answer::Body(b"hello".into())));
@@ -187,7 +200,7 @@ mod tests {
     #[ignore]
     fn asks_github() {
         let list = get(&format!("https://api.github.com/repos/{PROJECT}/releases?per_page=30"), 4 << 20).unwrap();
-        for name in [|v: &str| format!("halyard-setup-{v}.exe"), |v: &str| format!("halyard-{v}.dmg"), |v: &str| format!("halyard_{v}_amd64.deb")] {
+        for name in [|v: &str| windows(v, false), |v: &str| windows(v, true), |v: &str| format!("halyard-{v}.dmg"), |v: &str| format!("halyard_{v}_amd64.deb")] {
             let r = newest(&list, "0.1.3", |v| Some(name(v))).unwrap().unwrap();
             let d = std::env::temp_dir().join(format!("halyard-github-{}", std::process::id()));
             std::fs::create_dir_all(&d).unwrap();

@@ -135,15 +135,16 @@ One app covers Apple Silicon and Intel, from macOS 11. It isn't signed by an App
 ```
 tools/build-deb.sh
 tools/build-setup.sh
+tools/build-zip.sh
 ```
 
-The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's version of Linux or newer. The second makes `dist/halyard-setup-VERSION.exe` and needs the `nsis` package. It installs for the current user without an administrator, and `/S` installs it silently. Removing Halyard on either system leaves settings, saved queries and the SQL log in place. The version comes from `Cargo.toml`.
+The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's version of Linux or newer. The second makes `dist/halyard-setup-VERSION.exe` and needs the `nsis` package. It installs for the current user without an administrator, and `/S` installs it silently. The third makes `dist/halyard-VERSION-windows.zip`, a copy of Halyard for Windows to run from any folder without installing it. Removing Halyard on either system leaves settings, saved queries and the SQL log in place. The version comes from `Cargo.toml`.
 
 ## Releases
 
-GitHub builds the installers for all three systems and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.12`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+GitHub builds the installers for all three systems and the Windows zip, and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.12`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
 
-Halyard's own update check finds a release once it's published, pre-releases included. It goes by the tag and the installers' names, so keep both in the form they have now. `cargo test --lib asks_github -- --ignored` tries the check for real.
+Halyard's own update check finds a release once it's published, pre-releases included. It goes by the tag and the names of the installers and the zip, so keep them in the form they have now. On Windows it offers the zip to a copy without the installer's `uninstall.exe` beside it. `cargo test --lib asks_github -- --ignored` tries the check for real.
 
 ## License
 MIT, see `LICENSE`. The Fira fonts are under the SIL Open Font License, see `assets/README.md`.

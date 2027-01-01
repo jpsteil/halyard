@@ -56,7 +56,8 @@ impl Updates {
             if let Some(p) = &self.saved {
                 ui.add_space(6.0);
                 ui.add(Label::new(format!("It's saved as {}", p.display())).wrap());
-                if cfg!(windows) { ui.label("Close Halyard, then open that file to install it."); }
+                if p.extension().is_some_and(|e| e == "zip") { ui.add(Label::new(swap()).wrap()); }
+                else if cfg!(windows) { ui.label("Close Halyard, then open that file to install it."); }
                 else if cfg!(target_os = "macos") { ui.label("Close Halyard, open that file, then drag Halyard to Applications, replacing the old one."); }
                 else {
                     let c = command(p);
@@ -99,6 +100,11 @@ impl Updates {
         if let Some(s) = self.said.as_ref().filter(|s| !s.is_empty()) { ui.add(Label::new(s).wrap()); }
         changed
     }
+}
+/// How to put a downloaded zip in place.
+pub fn swap() -> String {
+    let here = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.display().to_string())).unwrap_or_else(|| "the folder you run it from".into());
+    format!("Close Halyard, open that file, then copy halyard.exe from it to {here}, replacing the old one.")
 }
 /// How to install a downloaded package, quoted for the shell if its folder needs it.
 fn command(p: &Path) -> String {

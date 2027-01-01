@@ -887,6 +887,11 @@ mod tests {
         r.shot("update-saved");
         r.o.find("Open folder");
         r.click("Close");
+        // The Windows zip has nothing to install.
+        r.app.updates.arrived("/home/demo/Downloads/halyard-9.8.7-windows.zip");
+        r.shot("update-zip");
+        r.o.find(&updates::swap());
+        r.click("Close");
         // Its page in Preferences leads to the same dialog, and turning it off takes the button away.
         r.app.prefs = Some(Prefs::new(Page::Updates));
         r.shot("update-preferences");
