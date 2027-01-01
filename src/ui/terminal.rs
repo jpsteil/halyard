@@ -525,19 +525,26 @@ impl Grid {
     }
     fn at(&self, r: usize, c: usize) -> Rect { Rect::from_min_size(self.origin + vec2(c as f32 * self.cell.x, r as f32 * self.cell.y), self.cell) }
 }
+/// The colour of the line under a character, if the system asked for one.
+/// Input fields have quieter lines than text, except the one being typed in.
+fn underline(s: &Screen, t: &theme::Tube, i: usize, st: &crate::term::screen::Style, text: Color32) -> Option<Color32> {
+    if !st.underline || st.hidden { return None; }
+    Some(match s.field_at(i).map(|f| &s.fields[f]) {
+        Some(f) if !f.bypass() && !st.reverse => if f.contains(s.cursor) { t.cursor } else { t.line },
+        _ => text,
+    })
+}
 /// Draw a screen. Returns whether anything on it blinks.
 fn draw(paint: &Painter, grid: &Grid, s: &Screen, t: &theme::Tube, shape: Cursor, focused: bool, select: Option<((usize, usize), (usize, usize))>) -> bool {
     let at = |r, c| grid.at(r, c);
     let size = grid.size;
     for f in s.fields.iter().filter(|f| !f.bypass()) {
-        let active = f.contains(s.cursor);
         let mut a = f.start;
         while a < f.end() {
             let (r, c) = s.row_col(a);
             let b = f.end().min((r + 1) * s.cols);
             let rect = at(r, c).union(at(r, c + b - a - 1)).shrink2(vec2(0.0, 1.0));
             paint.rect_filled(rect, 3, t.input);
-            paint.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, if active { t.cursor } else { t.line }));
             a = b;
         }
     }
@@ -550,8 +557,8 @@ fn draw(paint: &Painter, grid: &Grid, s: &Screen, t: &theme::Tube, shape: Cursor
         let rect = at(r, c);
         let mut color = t.host(st.color);
         if st.reverse && !st.hidden { paint.rect_filled(rect.expand2(vec2(0.4, 0.0)), 0, color); color = t.bg; }
-        if st.underline && !st.hidden && !s.field_at(i).is_some_and(|f| !s.fields[f].bypass()) {
-            paint.line_segment([rect.left_bottom() - vec2(0.0, 1.5), rect.right_bottom() - vec2(0.0, 1.5)], Stroke::new(1.0, color));
+        if let Some(line) = underline(s, t, i, st, color) {
+            paint.line_segment([rect.left_bottom() - vec2(0.0, 1.5), rect.right_bottom() - vec2(0.0, 1.5)], Stroke::new(1.0, line));
         }
         any_blink |= st.blink;
         let ch = if st.hidden && s.cells[i] > 0x40 && s.field_at(i).is_some() { '•' } else if st.hidden { ' ' } else { s.glyph(i) };
@@ -627,7 +634,28 @@ pub fn weaker(ui: &mut Ui, system: &str, was: u8, now: u8) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::key_legend;
+    use super::*;
+    use crate::term::screen::Field;
+    /// SEU's source lines are input fields without lines under them.
+    #[test]
+    fn input_fields_have_lines_only_when_asked() {
+        let mut s = Screen::new(24, 80);
+        for (start, attr, ffw) in [(81, 0x24, 0x4000), (161, 0x20, 0x4000), (241, 0x27, 0x4000), (321, 0x25, 0x4000), (401, 0x24, 0x6000)] {
+            s.cells[start - 1] = attr;
+            s.cells[start + 5] = 0x20;
+            s.add_field(Field { start, len: 5, ffw, fcw: vec![], attr });
+        }
+        let t = theme::tube(&theme::DARK, &Look::default());
+        let line = |s: &Screen, i: usize| underline(s, &t, i, &s.styles()[i], Color32::WHITE);
+        assert_eq!([81, 161, 241, 321, 401].map(|i| line(&s, i)), [Some(t.line), None, None, Some(Color32::WHITE), Some(Color32::WHITE)]);
+        s.cursor = 83;
+        assert_eq!(line(&s, 81), Some(t.cursor));
+        s.cursor = 163;
+        assert_eq!(line(&s, 161), None);
+        // An attribute inside a field changes the rest of it.
+        s.cells[162] = 0x24;
+        assert_eq!([161, 163].map(|i| line(&s, i)), [None, Some(t.cursor)]);
+    }
     #[test]
     fn finds_function_keys() {
         let k = key_legend(&["PDF3=no".into(), " F3=Exit   F12=Cancel   F24=More keys".into()]);

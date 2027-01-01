@@ -27,7 +27,10 @@ pub fn restart(ports: &Ports) -> usize {
     let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     let (gone, left): (Vec<_>, Vec<_>) = open.drain(..).partition(|(p, _)| [ports.file, ports.print, ports.database].contains(p));
     *open = left;
-    gone.iter().filter(|(_, s)| s.shutdown(std::net::Shutdown::Both).is_ok()).count()
+    let n = gone.iter().filter(|(_, s)| s.shutdown(std::net::Shutdown::Both).is_ok()).count();
+    // On a busy computer the other end can take a moment to hear of it.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    n
 }
 #[cfg(test)]
 static CUT: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(vec![]);
