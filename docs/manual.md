@@ -52,9 +52,11 @@ These are the usual ones. **Preferences, Terminal keys** changes them, and can t
 | Ctrl+Enter / Ctrl+- | Field Exit / Field Minus |
 | Shift+F1 to F12 | F13 to F24 |
 | Ctrl+Delete / Ctrl+D | Erase to end of field / Dup |
-| Page Up / Page Down | Roll Down / Roll Up |
+| Page Up / Page Down, or the mouse wheel | Roll Down / Roll Up |
 
 The **Keys** button at the top right lists the less common ones.
+
+With the pointer over the screen, each notch of the mouse wheel is one page. A page key also sends what you've typed, so unless the screen shows a list marker such as `More...`, the wheel does nothing once you've typed something: use the keys there. If the system says a screen has no more pages, Halyard shows that at the bottom and resets the keyboard for you.
 
 ### Macros
 To record one, choose **Keys, Record macro**, do the work, then choose **Stop recording** and give it a name. Play it from the same menu. **Preferences, Macros** renames and deletes them.

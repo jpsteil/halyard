@@ -248,17 +248,20 @@ fn menu(user: &str) -> Vec<u8> {
     p.text(10, 5, 0x20, "90. Sign off").text(19, 2, 0x20, "Selection or command").text(20, 2, 0x22, "===>").field(20, 7, 0x24, 0x4000, 70)
         .text(22, 2, 0x3A, "F3=Exit   F12=Cancel").cursor(20, 8)
 }
-fn orders() -> Vec<u8> {
-    let rows = [("10231", "Alder & Finch", "Shipped", 0x20, "1,204.50"), ("10232", "Northway Tools", "Open", 0x32, "318.00"),
+fn orders(second: bool) -> Vec<u8> {
+    let mut rows = [("10231", "Alder & Finch", "Shipped", 0x20, "1,204.50"), ("10232", "Northway Tools", "Open", 0x32, "318.00"),
         ("10233", "Bracken Supply", "On hold", 0x28, "9,870.25"), ("10234", "Quill Stationers", "Open", 0x32, "45.99"),
         ("10235", "Harbour Lane Cafe", "Shipped", 0x20, "612.10")];
+    if second {
+        rows = [("10236", "Mill Street Books", "Shipped", 0x20, "89.50"), ("10237", "Tern & Sons", "Open", 0x32, "2,410.00"), ("10238", "Oakfield Nursery", "Shipped", 0x20, "157.25"), ("10239", "Lantern Supply", "On hold", 0x28, "730.00"), ("10240", "Pier Nine Marine", "Open", 0x32, "1,096.80")];
+    }
     let mut p = Panel::new().text(1, 31, 0x22, "Work with Orders").text(3, 2, 0x3A, "Type options, press Enter.   2=Change   5=Display")
         .text(5, 2, 0x22, "Opt  Order  Customer              Status        Amount");
     for (i, (n, c, s, a, amt)) in rows.iter().enumerate() {
         let r = 6 + i as u8;
         p = p.field(r, 2, 0x24, 0x4500, 2).text(r, 7, 0x20, n).text(r, 14, 0x20, c).text(r, 36, *a, s).text(r, 48, 0x20, &format!("{amt:>10}"));
     }
-    p.text(22, 2, 0x3A, "F3=Exit   F5=Refresh   F12=Cancel").cursor(6, 3)
+    p.text(11, 70, 0x22, if second { "Bottom" } else { "More..." }).text(22, 2, 0x3A, "F3=Exit   F5=Refresh   F12=Cancel").cursor(6, 3)
 }
 
 fn terminal(mut s: TcpStream) -> Option<()> {
@@ -301,13 +304,16 @@ fn terminal(mut s: TcpStream) -> Option<()> {
                 ("signon", _) => error("Enter a user name."),
                 ("menu", 0x33) => { at = "signon"; sign_on_panel() }
                 ("menu", 0xF1) => match field(0).as_str() {
-                    "1" => { at = "orders"; orders() }
+                    "1" => { at = "orders"; orders(false) }
                     "90" => { at = "signon"; sign_on_panel() }
                     "" => menu(&user),
                     _ => error("That option isn't part of the demo."),
                 },
-                ("orders", 0x33 | 0x3C) => { at = "menu"; menu(&user) }
-                ("orders", 0xF1 | 0x35) => orders(),
+                ("orders" | "orders2", 0x33 | 0x3C) => { at = "menu"; menu(&user) }
+                ("orders" | "orders2", 0xF1 | 0x35) => orders(at == "orders2"),
+                ("orders", 0xF5) => { at = "orders2"; orders(true) }
+                ("orders2", 0xF4) => { at = "orders"; orders(false) }
+                ("orders" | "orders2", 0xF4 | 0xF5) => error("There are no more orders that way."),
                 _ => error("Function key not allowed."),
             };
             s.write_all(&frame(&out)).ok()?;

@@ -79,6 +79,7 @@ pub struct Terminal {
     ctrl_alone: Option<Key>,
     /// The last key was a command, so the text it types isn't wanted.
     swallow: bool,
+    wheel: Wheel,
     want_focus: bool,
     recorder: Option<Recorder>, player: Option<Player>,
     /// How the last macro ended, for whoever is waiting for it.
@@ -88,6 +89,25 @@ pub struct Terminal {
     /// A macro to keep, for the app to save.
     pub recorded: Option<Macro>,
     settings: TerminalSettings, look: Look,
+}
+
+/// How far the wheel has turned towards another page, and when it last did.
+#[derive(Default)]
+struct Wheel { turned: f32, last: Option<Instant>, /// It has pressed a page key that hasn't been answered yet.
+    asked: bool }
+
+/// Whether a list on the screen has more to come, as "More..." or a plus sign at
+/// its end says, or has ended. Nothing means the screen doesn't say.
+fn more(rows: &[String]) -> Option<bool> {
+    rows.iter().rev().find_map(|r| {
+        let (t, width) = (r.trim_end(), r.chars().count());
+        let end = t.chars().count();
+        if end * 2 <= width { return None; }
+        // Leaders, as in "Library . . .", have spaces between them.
+        let word = t.rsplit("  ").next().unwrap_or_default().trim();
+        if word.len() > 3 && word.ends_with("...") || end + 4 >= width && t.ends_with(" +") { return Some(true); }
+        matches!(t.trim(), "Bottom" | "Ende" | "Fin" | "Final" | "Fine").then_some(false)
+    })
 }
 
 /// Function keys the host has printed on the screen, such as "F3=Exit".
@@ -113,7 +133,7 @@ fn key_legend(rows: &[String]) -> Vec<(u8, String)> {
 impl Terminal {
     pub fn open(system: System, ctx: &Context) -> Terminal {
         let entry = Entry::new(&system, false);
-        let mut t = Terminal { tls: system.tls, session: Session::idle(), entry, system, queue: VecDeque::new(), notice: None, select: None, ctrl_alone: None, swallow: false, want_focus: true, recorder: None, player: None, outcome: None, naming: None, recorded: None, settings: Default::default(), look: Default::default() };
+        let mut t = Terminal { tls: system.tls, session: Session::idle(), entry, system, queue: VecDeque::new(), notice: None, select: None, ctrl_alone: None, swallow: false, wheel: Wheel::default(), want_focus: true, recorder: None, player: None, outcome: None, naming: None, recorded: None, settings: Default::default(), look: Default::default() };
         if !t.system.sign_on { t.connect(None, ctx); }
         t
     }
@@ -317,7 +337,7 @@ impl Terminal {
                         if let Some(d) = keys::lookup(&self.settings.keys, tapped(key)).and_then(|c| keys::act(&c)) { self.command(d, &ctx); }
                     }
                 }
-                Event::PointerButton { .. } => self.ctrl_alone = None,
+                Event::PointerButton { .. } | Event::MouseWheel { .. } => self.ctrl_alone = None,
                 Event::Key { key, pressed: true, modifiers: m, .. } => {
                     self.ctrl_alone = None;
                     self.swallow = false;
@@ -329,6 +349,42 @@ impl Terminal {
                 _ => {}
             }
         }
+    }
+    /// Turning the wheel presses Page Up or Page Down, once for each answer from the system.
+    fn wheel(&mut self, ui: &Ui, over: bool) {
+        let g = self.session.lock();
+        let (locked, error) = (g.display.screen.locked, g.display.screen.error.clone());
+        drop(g);
+        if self.wheel.asked && (error.is_some() || !locked) {
+            self.wheel.asked = false;
+            // Not every screen has pages. It shouldn't take Reset to go on after turning a wheel. A macro being recorded needs to know, though.
+            if let Some(e) = error.as_ref().filter(|_| self.recorder.is_none()) { self.session.lock().display.reset(); self.note(e.trim()); }
+        }
+        let (turned, down) = ui.input(|i| (i.events.iter().filter_map(|e| match e {
+            // Momentum goes on long after the fingers have left.
+            Event::MouseWheel { unit, delta, source, modifiers, .. } if *source != MouseWheelSource::Momentum && !modifiers.any() => Some(match unit { MouseWheelUnit::Point => delta.y / 80.0, _ => delta.y }),
+            _ => None,
+        }).sum::<f32>(), i.pointer.any_down()));
+        if turned == 0.0 || !over || down { return; }
+        if self.wheel.last.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) || self.wheel.turned * turned < 0.0 { self.wheel.turned = 0.0; }
+        self.wheel.last = Some(Instant::now());
+        self.wheel.turned += turned;
+        // A little short of a whole turn, for what fractions add up to.
+        if self.wheel.turned.abs() < 0.99 { return; }
+        let back = self.wheel.turned > 0.0;
+        self.wheel.turned = 0.0;
+        if locked || self.player.is_some() || !self.queue.is_empty() { return; }
+        let g = self.session.lock();
+        let s = &g.display.screen;
+        let (more, typed, sign_on) = (more(&(0..s.rows).map(|r| s.row_text(r)).collect::<Vec<_>>()), s.fields.iter().any(|f| !f.bypass() && f.mdt()), macros::hidden_anywhere(s));
+        drop(g);
+        if sign_on || more == Some(false) && !back { return; }
+        // A page key also sends what's been typed, which is fine in a list but may not be elsewhere.
+        if more.is_none() && typed { return self.note("Use Page Up or Page Down here, as they also send what's been typed"); }
+        self.select = None;
+        self.wheel.asked = true;
+        self.apply(Act::Send(if back { Aid::PageUp } else { Aid::PageDown }));
+        ui.ctx().request_repaint();
     }
     fn reset(&mut self) { self.queue.clear(); self.notice = None; self.session.lock().display.reset(); }
     fn copy(&mut self, ctx: &Context) {
@@ -378,6 +434,7 @@ impl Terminal {
             // The status bar is drawn first, so draw again to show the result of a key.
             if ui.input(|i| !i.events.is_empty()) { ui.ctx().request_repaint(); }
         }
+        self.wheel(ui, resp.hovered());
         self.run_queue(ui.ctx());
 
         let mut g = self.session.lock();
@@ -636,6 +693,13 @@ pub fn weaker(ui: &mut Ui, system: &str, was: u8, now: u8) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::term::screen::Field;
+    #[test]
+    fn lists_say_whether_there_is_more() {
+        let row = |at: usize, t: &str| format!("{:80}", format!("{}{t}", " ".repeat(at)));
+        for (at, t, m) in [(70, "More...", Some(true)), (68, "Weitere ...", Some(true)), (78, "+", Some(true)), (72, "Bottom", Some(false)), (3, "More...", None), (40, "Name . . .", None), (60, "Total  1+", None), (0, "", None)] {
+            assert_eq!(more(&[row(2, "Work with something"), row(at, t), row(1, "F3=Exit   F12=Cancel")]), m, "{t}");
+        }
+    }
     /// SEU's source lines are input fields without lines under them.
     #[test]
     fn input_fields_have_lines_only_when_asked() {

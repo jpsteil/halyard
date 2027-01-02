@@ -923,6 +923,50 @@ mod tests {
         assert!(r.app.cfg.skip_updates && r.app.updates.found.is_none());
     }
     #[test]
+    fn the_wheel_pages_through_lists() {
+        let mut r = Rig::new();
+        r.terminal();
+        fn t(a: &App) -> &Terminal { match &a.tabs[0].view { View::Terminal(t) => t, _ => panic!("not a terminal") } }
+        let turn = |r: &mut Rig, unit: MouseWheelUnit, y: f32, source: MouseWheelSource| r.step(vec![Event::PointerMoved(pos2(700.0, 300.0)), Event::MouseWheel { unit, delta: vec2(0.0, y), phase: TouchPhase::Move, source, modifiers: Modifiers::NONE }]);
+        let notch = |r: &mut Rig, y: f32| { r.step(vec![Event::PointerMoved(pos2(700.0, 300.0))]); turn(r, MouseWheelUnit::Line, y, MouseWheelSource::Wheel); };
+        let settled = |r: &mut Rig| r.until("an answer", |a| !t(a).screen().locked);
+        // Nothing to do with signing on.
+        r.until("the sign-on screen", |a| t(a).text().contains("Password"));
+        notch(&mut r, -1.0);
+        assert!(!t(&r.app).screen().locked);
+        r.step(vec![Event::Text("jim".into())]);
+        r.key(Key::Enter);
+        r.until("the menu", |a| t(a).text().contains("Demo Main Menu"));
+        // The menu has no pages. The system says so, and nobody has to press Reset.
+        notch(&mut r, -1.0);
+        assert!(t(&r.app).screen().locked);
+        settled(&mut r);
+        assert!(t(&r.app).screen().error.is_none() && r.o.shows("Function key not allowed."));
+        // What's typed there isn't sent by a wheel.
+        r.step(vec![Event::Text("1".into())]);
+        notch(&mut r, -1.0);
+        assert!(!t(&r.app).screen().locked);
+        r.key(Key::Enter);
+        r.until("the orders", |a| t(a).text().contains("10231"));
+        // In a list it goes along, as it does with the key. A fast turn is still one page.
+        r.step(vec![Event::Text("5".into())]);
+        notch(&mut r, -5.0);
+        r.until("the second page", |a| t(a).text().contains("10236"));
+        notch(&mut r, -1.0);
+        assert!(!t(&r.app).screen().locked && t(&r.app).text().contains("Bottom"));
+        notch(&mut r, 1.0);
+        r.until("the first page", |a| t(a).text().contains("10231"));
+        notch(&mut r, 1.0);
+        settled(&mut r);
+        assert!(t(&r.app).screen().error.is_none() && t(&r.app).text().contains("10231"));
+        // A touchpad moves a little at a time, and glides on afterwards.
+        turn(&mut r, MouseWheelUnit::Point, -50.0, MouseWheelSource::Momentum);
+        turn(&mut r, MouseWheelUnit::Point, -50.0, MouseWheelSource::Trackpad);
+        assert!(!t(&r.app).screen().locked);
+        turn(&mut r, MouseWheelUnit::Point, -50.0, MouseWheelSource::Trackpad);
+        r.until("the second page", |a| t(a).text().contains("10236"));
+    }
+    #[test]
     fn closing_a_session_in_use_asks() {
         let mut r = Rig::new();
         let ctx = r.o.ctx.clone();
