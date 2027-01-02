@@ -46,6 +46,35 @@ static CUT: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(vec![]);
 /// Close the connection instead of answering, for the next so many requests to these ports.
 #[cfg(test)]
 pub fn cut(ports: &Ports, times: usize) { for p in [ports.file, ports.print, ports.database] { CUT.lock().unwrap_or_else(|e| e.into_inner()).extend(std::iter::repeat_n(p, times)); } }
+/// How many files each of these ports searched with SQL, for the demos that have the service.
+#[cfg(test)]
+static SEARCHED: std::sync::Mutex<std::collections::BTreeMap<u16, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Have the SQL service for SPOOL files, which the demo lacks otherwise in tests.
+#[cfg(test)]
+pub fn searches(ports: &Ports) { SEARCHED.lock().unwrap_or_else(|e| e.into_inner()).insert(ports.database, 0); }
+#[cfg(test)]
+pub fn searched(ports: &Ports) -> usize { SEARCHED.lock().unwrap_or_else(|e| e.into_inner()).get(&ports.database).copied().unwrap_or(0) }
+/// The SQL service that searches SPOOL files. Like the real one, it leaves out what it can't read.
+fn search_spool(sql: &str, _port: u16) -> Plan {
+    #[cfg(test)]
+    if !SEARCHED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&_port) { return Plan::Refuse(-204, "42704", "SPOOLED_FILE_DATA in SYSTOOLS type *N not found.".into()); }
+    let want = sql.split_once("UPPER(D.T), '").and_then(|a| a.1.split_once("', '')")).map_or("", |a| a.0).replace("''", "'");
+    let list = printed();
+    let rows: Vec<Vec<Cell>> = sql.split("SELECT ").filter_map(|f| {
+        let (n, f) = f.split_once(" AS N, '")?;
+        let (job, f) = f.split_once("' AS J, '")?;
+        let (name, f) = f.split_once("' AS S, ")?;
+        let number: usize = f.split_once(" AS K")?.0.parse().ok()?;
+        let x = list.iter().enumerate().find(|(i, x)| x.0 == name && job == format!("123456/{}/{}", x.5, x.1) && number == if name == "DAYEND" { *i } else { 1 })?.1;
+        if name == "INVLIST" { return None; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let hits: usize = crate::host::scs::to_pages(&report(x.0, x.1, x.2)).iter().map(|p| p.to_uppercase().matches(&want).count()).sum();
+        Some(vec![int(n.parse().ok()?), int(hits as i32)])
+    }).collect();
+    #[cfg(test)]
+    if let Some(n) = SEARCHED.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&_port) { *n += rows.len(); }
+    Plan::Rows(Table { fields: vec![("N", 496, 4, 10, 0, 0), ("HITS", 496, 4, 10, 0, 0)], rows })
+}
 fn asked(s: &mut TcpStream) -> Option<Packet> {
     let r = Packet::receive(s).ok()?;
     #[cfg(test)]
@@ -439,11 +468,17 @@ fn wants_everyone(d: &[u8]) -> bool {
     d.get(4..8) == Some(&[0, 0x3E, 0, 5]) && d.get(16..) == Some(&[encode("*ALL"), vec![0]].concat())
 }
 
-fn print(mut s: TcpStream) -> Option<()> {
-    handshake(&mut s, PRINT)?;
+/// Name, job, pages, status, time and user of each SPOOL file.
+type Printed = (&'static str, &'static str, u32, &'static str, &'static str, &'static str);
+fn printed() -> Vec<Printed> {
     let mut list = vec![("ORDERRPT", "NIGHTLY", 3u32, "*READY", "093005", "DEMO"), ("INVLIST", "STOCKJOB", 2, "*HELD", "081412", "DEMO"), ("QPJOBLOG", "QPADEV0001", 1, "*READY", "070155", "DEMO"), ("BACKUPLOG", "SAVEJOB", 1, "*READY", "020000", "OPERATOR")];
     // Enough of other people's files to watch the list arrive.
     list.extend((0..1500).map(|i| ("DAYEND", "BATCHJOB", 1 + i % 9, match i % 40 { 0 => "*MESSAGE", 1..4 => "*HELD", _ => "*READY" }, "013000", "OPERATOR")));
+    list
+}
+fn print(mut s: TcpStream) -> Option<()> {
+    handshake(&mut s, PRINT)?;
+    let mut list = printed();
     let (mut open, mut sent) = (0usize, false);
     loop {
         let r = asked(&mut s)?;
@@ -888,7 +923,7 @@ fn database(mut s: TcpStream) -> Option<()> {
                 slow = sql.to_uppercase().contains("SLOW");
                 (open, left, change) = (None, vec![], 0);
                 let on = |t: &str| crate::sql::may_change(&sql) && crate::sql::tables(&sql).first().is_some_and(|x| x.1 == t);
-                let plan = if manual && on("OLDFILE") { Plan::Refuse(-7008, "55019", "OLDFILE in DEMOLIB not valid for operation.".into()) } else { plan(&sql, &mut answered) };
+                let plan = if manual && on("OLDFILE") { Plan::Refuse(-7008, "55019", "OLDFILE in DEMOLIB not valid for operation.".into()) } else if sql.contains("SYSTOOLS.SPOOLED_FILE_DATA") { search_spool(&sql, s.local_addr().ok()?.port()) } else { plan(&sql, &mut answered) };
                 if on("LEDGER") && matches!(plan, Plan::Change(1)) { if manual { ADDED.set(ADDED.get() + 1); } else { *ledger() += 1; } }
                 match plan {
                     Plan::Refuse(code, state, text) => { last = (code, state, text); reply(1, code).section(0x3807, &ca(state, 0, 0)) }

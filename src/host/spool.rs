@@ -1,5 +1,5 @@
 //! Network print server client: list, read and manage spooled files.
-use super::{auth, packet::*, scs, Login};
+use super::{auth, command::quoted, database::{Database, Failure, Kind, Outcome}, packet::*, scs, Login};
 use crate::ebcdic;
 use crate::net::{Error, Result, Stream};
 use std::time::{Duration, Instant};
@@ -22,6 +22,21 @@ impl Spooled {
     pub fn readable(&self) -> bool { self.kind.is_empty() || self.kind == "*SCS" }
     /// Same spooled file, whatever its current status.
     pub fn same(&self, o: &Spooled) -> bool { (&self.name, self.number, &self.job, &self.user, &self.job_number, &self.date, &self.time) == (&o.name, o.number, &o.job, &o.user, &o.job_number, &o.date, &o.time) }
+}
+/// Whether the system finds this text just as Halyard does: these characters are the same in every code page.
+pub fn plain(text: &str) -> bool { !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || " .,:;-_/%&()+*<>=?'\"".contains(c)) }
+/// How often text is in each of these files, whatever its case, as the system's own SQL service
+/// counts it. Nothing is said of a file it couldn't read, or that's empty. Older systems don't have the service.
+pub fn search(d: &mut Database, files: &[Spooled], text: &str) -> std::result::Result<Vec<Option<usize>>, Failure> {
+    let list: Vec<String> = files.iter().enumerate().map(|(i, f)| format!("SELECT {i} AS N, {} AS J, {} AS S, {} AS K FROM SYSIBM.SYSDUMMY1", quoted(&format!("{}/{}/{}", f.job_number, f.user, f.job)), quoted(&f.name), f.number)).collect();
+    let sql = format!("SELECT F.N, SUM((LENGTH(D.T) - LENGTH(REPLACE(UPPER(D.T), {}, ''))) / {}) AS HITS FROM ({}) F, LATERAL (SELECT SPOOLED_DATA AS T FROM TABLE(SYSTOOLS.SPOOLED_FILE_DATA(JOB_NAME => F.J, SPOOLED_FILE_NAME => F.S, SPOOLED_FILE_NUMBER => F.K, IGNORE_ERRORS => 'YES')) X) D GROUP BY F.N",
+        quoted(&text.to_ascii_uppercase()), text.len(), list.join(" UNION ALL "));
+    let mut out = vec![None; files.len()];
+    for r in d.run(&sql, Kind::Query, 0, files.len())?.iter().filter_map(|o| match o { Outcome::Rows(r) => Some(&r.rows), _ => None }).flatten() {
+        let n = |i: usize| r.get(i).and_then(|v| v.show().trim().parse::<usize>().ok());
+        if let Some(o) = n(0).and_then(|i| out.get_mut(i)) { *o = n(1); }
+    }
+    Ok(out)
 }
 pub fn newest_first(v: &mut [Spooled]) {
     v.sort_by(|a, b| (&b.date, &b.time, b.number).cmp(&(&a.date, &a.time, a.number)));

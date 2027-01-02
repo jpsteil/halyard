@@ -1,11 +1,17 @@
-//! Looking for text inside the SPOOL files in the list. The system can't do it, so each file is
-//! fetched whole, one after another. That has a connection of its own: what's found can be read meanwhile.
+//! Looking for text inside the SPOOL files in the list. Where the system has an SQL service for it, it
+//! searches a few files at a time. Otherwise, and for files the service can't read, each is fetched
+//! whole. That has a connection of its own: what's found can be read meanwhile.
 use super::*;
+use crate::host::spool;
 use std::collections::HashMap;
 use std::sync::mpsc::TryRecvError;
 
 /// Ask before searching more files than this.
 const MANY: usize = 100;
+/// The system searches this many files at once, or fewer with more pages than this. It's long enough to be
+/// worth asking, and short enough to see how it's going and to stop it.
+const BATCH: usize = 20;
+const PAGES: u32 = 500;
 
 pub(super) enum Seen { /// How many matches, and whether only the start of the file was searched.
     Matches(usize, bool), /// Not text.
@@ -33,17 +39,47 @@ impl Job {
         });
     }
     fn stopped(&self) -> bool { self.stop.flag.load(Ordering::SeqCst) }
-    fn search(&self, (l, g, level): (Login, Arc<Grant>, u8), ctx: &Context) -> Result<(), Error> {
-        let mut link: Option<Spool> = None;
-        for f in &self.files {
+    fn holds(&self, s: std::io::Result<TcpStream>) { *self.stop.sock.lock().unwrap_or_else(|e| e.into_inner()) = s.ok(); }
+    fn search(&self, login: (Login, Arc<Grant>, u8), ctx: &Context) -> Result<(), Error> {
+        // Whatever is wrong with SQL, the files can still be fetched.
+        let mut db = if spool::plain(&self.text) { login.1.using(|| Database::connect(&login.0, login.2)).ok() } else { None };
+        let (mut link, mut rest) = (None, &self.files[..]);
+        while !rest.is_empty() {
+            let mut pages = 0;
+            let n = rest.iter().take(BATCH).take_while(|f| { pages += f.pages; pages <= PAGES }).count().max(1);
+            let (now, later) = rest.split_at(n);
+            rest = later;
+            let mut left = now.to_vec();
+            if let Some(d) = &mut db {
+                self.holds(d.socket());
+                if self.stopped() { return Ok(()); }
+                let (text, other): (Vec<_>, Vec<_>) = left.into_iter().partition(Spooled::readable);
+                left = other;
+                match if text.is_empty() { Ok(vec![]) } else { spool::search(d, &text, &self.text) } {
+                    Ok(v) => for (f, n) in text.into_iter().zip(v) {
+                        let Some(n) = n else { left.push(f); continue };
+                        if self.tx.send(Step::File(key(&f), Seen::Matches(n, false))).is_err() { return Ok(()); }
+                    },
+                    Err(_) => { db = None; left.extend(text); }
+                }
+                ctx.request_repaint();
+            }
+            if self.stopped() || !self.fetch(&left, &mut link, &login, ctx)? { return Ok(()); }
+        }
+        Ok(())
+    }
+    /// Search these here. `false` if it was stopped.
+    fn fetch(&self, files: &[Spooled], link: &mut Option<Spool>, (l, g, level): &(Login, Arc<Grant>, u8), ctx: &Context) -> Result<bool, Error> {
+        if let Some(s) = link { self.holds(s.socket()); }
+        for f in files {
             let mut again = true;
             let seen = loop {
-                if self.stopped() { return Ok(()); }
+                if self.stopped() { return Ok(false); }
                 if !f.readable() { break Seen::Skipped; }
                 if link.is_none() {
-                    let s = g.using(|| Spool::connect(&l, level))?;
-                    *self.stop.sock.lock().unwrap_or_else(|e| e.into_inner()) = s.socket().ok();
-                    link = Some(s);
+                    let s = g.using(|| Spool::connect(l, *level))?;
+                    self.holds(s.socket());
+                    *link = Some(s);
                     // Stop may have come before there was anything to close.
                     continue;
                 }
@@ -51,14 +87,14 @@ impl Job {
                     Ok((p, cut)) => break Seen::Matches(find::hits(&p, &self.text).len(), cut),
                     // It may have been deleted since, or belong to someone else. The others can still be searched.
                     Err(Error::Host(_)) => break Seen::Failed,
-                    Err(Error::Protocol(_)) => { link = None; break Seen::Failed; }
-                    Err(e) => { link = None; if self.stopped() { return Ok(()); } if !e.cut() || !std::mem::take(&mut again) { return Err(e); } }
+                    Err(Error::Protocol(_)) => { *link = None; break Seen::Failed; }
+                    Err(e) => { *link = None; if self.stopped() { return Ok(false); } if !e.cut() || !std::mem::take(&mut again) { return Err(e); } }
                 }
             };
-            if self.tx.send(Step::File(key(f), seen)).is_err() { return Ok(()); }
+            if self.tx.send(Step::File(key(f), seen)).is_err() { return Ok(false); }
             ctx.request_repaint();
         }
-        Ok(())
+        Ok(true)
     }
 }
 /// The same for a file whatever its status.
@@ -130,7 +166,7 @@ impl HostTab {
         let m = Modal::new(Id::unique("search-inside")).frame(theme::dialog(ctx)).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.heading(format!("Search inside {}?", count(v.len() as u64, "file")));
-            ui.add(Label::new(format!("They have {} in all. Halyard has to fetch each file from the system to search it, so this can take a long time and keeps the system busy. You can stop at any time and keep what was found.", count(v.iter().map(|f| f.pages as u64).sum(), "page"))).wrap());
+            ui.add(Label::new(format!("They have {} in all. The system has to read every one, or send it to Halyard if it can't search it, so this can take a long time and keeps the system busy. You can stop at any time and keep what was found.", count(v.iter().map(|f| f.pages as u64).sum(), "page"))).wrap());
             theme::dim(ui, "To search fewer, filter the list first.");
             ui.add_space(8.0);
             ui.horizontal(|ui| { yes = primary(ui, "Search them all").clicked(); no = ui.button("Cancel").clicked(); });

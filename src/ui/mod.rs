@@ -1143,6 +1143,48 @@ mod tests {
         assert!(r.host().inside().is_none() && r.host().listed().len() == 1504);
     }
     #[test]
+    fn the_system_searches_spool_files_if_it_can() {
+        let look = |r: &mut Rig, text: &str| { r.step(vec![Event::Text(text.into())]); r.step(vec![]); r.key(Key::ArrowDown); r.key(Key::Enter); };
+        let over = |r: &mut Rig| r.until("the search ends", |a| matches!(&a.tabs[a.active].view, View::Host(h) if !h.waiting() && h.inside().is_some_and(|i| !i.0)));
+        let untag = |r: &mut Rig| { r.o.ctx.memory_mut(|m| m.request_focus(Id::unique("spool-search"))); r.step(vec![]); r.key(Key::Backspace); r.step(vec![]); r.step(vec![]); };
+        let mut r = Rig::tool(Tool::Spool);
+        let ports = r.app.cfg.systems[0].ports.unwrap();
+        crate::demo::searches(&ports);
+        r.click("Search SPOOL files");
+        look(&mut r, "a-00217");
+        over(&mut r);
+        // The service can't read one of the three, which is fetched instead.
+        assert_eq!(r.host().inside().unwrap(), (false, 3, 2, "Found in 2 files, of 3 searched.".into()));
+        assert_eq!((r.host().listed(), crate::demo::searched(&ports)), (vec!["ORDERRPT".to_string(), "INVLIST".into()], 2));
+        // Letters that differ between code pages are looked for here.
+        r.step(vec![]);
+        untag(&mut r);
+        look(&mut r, "a-00217é");
+        over(&mut r);
+        assert_eq!((r.host().inside().unwrap().2, crate::demo::searched(&ports)), (0, 2));
+        // A lost connection leaves the rest to be fetched.
+        r.step(vec![]);
+        untag(&mut r);
+        crate::demo::cut(&ports, 1);
+        look(&mut r, "a-00217");
+        over(&mut r);
+        assert_eq!(r.host().inside().unwrap(), (false, 3, 2, "Found in 2 files, of 3 searched.".into()));
+        // Many are searched a few at a time, and can be stopped.
+        r.step(vec![]);
+        r.click("Everyone");
+        r.idle();
+        r.step(vec![]);
+        r.click("Search 1,501 more");
+        r.step(vec![]);
+        r.click("Search them all");
+        r.until("something is found", |a| matches!(&a.tabs[a.active].view, View::Host(h) if h.inside().is_some_and(|i| i.2 > 3)));
+        r.click("Stop searching");
+        over(&mut r);
+        r.step(vec![]);
+        let (_, done, found, said) = r.host().inside().unwrap();
+        assert!(done < 1504 && found > 3 && said.starts_with("Stopped after") && crate::demo::searched(&ports) > 2, "{said}");
+    }
+    #[test]
     fn find_goes_through_every_page_of_a_spool_file() {
         let mut r = Rig::tool(Tool::Spool);
         r.click("ORDERRPT");
