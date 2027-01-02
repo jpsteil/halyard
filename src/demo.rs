@@ -721,6 +721,20 @@ fn console(sql: &str) -> Option<Plan> {
     if let Some((_, from)) = sql.split_once("WHERE ORDINAL_POSITION > ").filter(|_| sql.starts_with("SELECT ORDINAL_POSITION,")) { let n: usize = from.split(' ').next()?.parse().ok()?; return Some(table(LOG.with_borrow(|l| l.iter().enumerate().skip(n).map(|(i, m)| vec![(i + 1).to_string(), m[0].clone()]).collect()), 2)); }
     if sql.starts_with("SELECT LIMIT_CAPABILITIES") { return Some(table(vec![vec![if LIMITED.get() { "*YES" } else { "*NO" }.into()]], 1)); }
     if sql.starts_with("SELECT ALLOW_LIMITED_USER") { return Some(table(vec![vec![if sql.contains("'DSPLIBL'") { "YES" } else { "NO" }.into()]], 1)); }
+    // Names for a prompt: what's asked for, and how each starts.
+    let named = [("'*ALL', '*LIB')", "DEMOLIB||Things to try;QGPL||General purpose library;APPLIB||Orders and invoices;SHARED||Used by everyone"), (", '*PGM'", "CUS001|DEMOLIB|Customers;ORD100|DEMOLIB|Orders;QCMD|QSYS|Command entry;QCMDEXC|QSYS|Run a command"), (", '*SBSD'", "QBATCH|QSYS|Batch subsystem;QINTER|QSYS|Interactive subsystem"),
+        (", '*FILE'", "CUSTOMER|DEMOLIB|Customers;ORDERS|DEMOLIB|Orders"), (", '*JOBD'", "QBATCH|QGPL|Batch jobs;QDFTJOBD|QGPL|Default job description"), (", '*USRPRF'", "DEMO||Demo user;MGARCIA||;RPATEL||Rina's orders desk"), ("ACTIVE_JOB_INFO()", "418230/WEBSHOP/ORDENTRY||RUN in QBATCH;418295/MGARCIA/QPADEV0004||DSPW in QINTER"), ("COALESCE(PARTITION_TEXT", "ORDERS||Orders")];
+    if let Some((_, l)) = named.iter().find(|n| sql.contains(n.0) && sql.contains(", COALESCE(") | sql.contains(", TRIM(JOB_STATUS)")) {
+        let start = sql.split_once("UPPER(LEFT(").and_then(|s| s.1.split('\'').nth(1)).unwrap_or_default();
+        let own = sql.contains("'*USRLIBL'") || sql.contains("'DEMOLIB'");
+        return Some(table(l.split(';').map(|r| r.split('|').map(String::from).collect::<Vec<_>>()).filter(|r| r[0].contains(start) && !(own && r[1] == "QSYS")).collect(), 3));
+    }
+    if let Some(of) = sql.strip_prefix("SELECT * FROM QSYS2.USER_INFO WHERE AUTHORIZATION_NAME = ") {
+        let fields = ["STATUS", "INITIAL_PROGRAM_LIBRARY_NAME", "INITIAL_PROGRAM_NAME", "TEXT_DESCRIPTION", "PASSWORD_EXPIRATION_INTERVAL", "SPECIAL_AUTHORITIES"];
+        let of = of.trim_matches('\'');
+        let row = (|t: &String| match of { "NOBODY" => None, "RPATEL" => Some(["*ENABLED", "APPLIB", "CUS001", "Rina's orders desk", "0", "*JOBCTL   *SPLCTL"].map(String::from)), _ => Some(["*DISABLED".into(), String::new(), "*NONE".into(), t.clone(), "90".into(), String::new()]) })(&TEXTS.lock().unwrap_or_else(|e| e.into_inner()));
+        return Some(Plan::Rows(Table { fields: fields.iter().map(|n| (*n, 449, 502, 0, 0, 37)).collect(), rows: row.iter().map(|r| r.iter().map(|s| vary(s, 502)).collect()).collect() }));
+    }
     if sql.starts_with("SELECT OBJOWNER FROM") { return Some(table(vec![vec![if sql.contains("'APPLIB'") { "OPERATOR" } else if sql.contains("'SHARED'") { "MGARCIA" } else { "DEMO" }.into()]], 1)); }
     if sql.starts_with("SELECT COALESCE(SPECIAL_AUTHORITIES") { return Some(table(vec![vec!["*SPLCTL".into(), "*NONE".into()]], 2)); }
     if let Some((_, from)) = sql.split_once("WHERE ORDINAL_POSITION > ") { let n = from.split(' ').next()?.parse().ok()?; return Some(table(LOG.with_borrow(|l| l.iter().skip(n).map(|m| m.to_vec()).collect()), 5)); }
@@ -730,6 +744,8 @@ fn console(sql: &str) -> Option<Plan> {
     let part = include_str!("demo-lists.txt").split("@ ").find(|p| p.lines().next() == Some(name));
     Some(table(part.map(|p| p.lines().skip(1).map(|l| l.split('|').map(String::from).collect()).collect()).unwrap_or_default(), columns))
 }
+/// The text of everyone's profile but one, for every connection.
+static TEXTS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// The commands that only the web console runs.
 fn by_hand(cl: &str) -> Option<Plan> {
     let say = |id: &str, text: String| { LOG.with_borrow_mut(|l| l.push([id.into(), "COMPLETION".into(), "0".into(), text, String::new()])); Some(Plan::Change(0)) };
@@ -750,6 +766,7 @@ fn by_hand(cl: &str) -> Option<Plan> {
     if cl == "DSPLIBL" { PRINTED.set(vec![" 5770SS1 V7R5M0  220415                    Library List                    12/28/26  09:30:00        Page    1", "   Library     Type       Device      Text Description", "   QSYS        SYS                    System Library", "   DEMOLIB     USR                    Things to try", "   QGPL        USR                    General Purpose Library"]); return Some(Plan::Change(0)); }
     if cl.starts_with("DLTSPLF FILE(QPRTLIBL) ") { PRINTED.take(); return Some(Plan::Change(0)); }
     let lib = |c: &str| cl.strip_prefix(c)?.strip_prefix(" LIB(")?.split(')').next().map(String::from);
+    if cl.starts_with("CHGUSRPRF USRPRF(") { if let Some(t) = cl.split_once(" TEXT(").and_then(|t| t.1.split(')').next()) { *TEXTS.lock().unwrap_or_else(|e| e.into_inner()) = t.trim_matches('\'').replace("''", "'"); } return say("CPC2205", "User profile changed.".into()); }
     if let Some(l) = lib("CRTLIB") { return say("CPC2102", format!("Library {l} created.")); }
     if let Some(l) = lib("DLTLIB") { return say("CPC2110", format!("Library {l} deleted.")); }
     None

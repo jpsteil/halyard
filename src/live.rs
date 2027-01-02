@@ -4,6 +4,7 @@ use crate::host::command::{self, quoted};
 use crate::host::database::{Canceller, Database, Failure, Kind, Outcome, Rows};
 use crate::host::files::Files;
 use crate::net::Error;
+use crate::present;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -17,6 +18,7 @@ pub trait Reach: Send + Sync {
 
 /// Most rows of a list, lines of output and bytes of a command's description.
 const MOST_ROWS: usize = 5000;
+const MOST_NAMES: usize = 1000;
 const MOST_LINES: usize = 20_000;
 const MOST_XML: usize = 8 << 20;
 /// Connections kept for the next list.
@@ -182,6 +184,88 @@ impl Live {
         Ok(x)
     }
 
+    /// What a change command finds set now, as it would say it itself.
+    pub fn present(&self, name: &str, given: &Value) -> Answer {
+        let Some(e) = present::of(name) else { return Ok(json!({})) };
+        let mut keys = vec![];
+        for (k, kind) in &e.keys { match present::key(kind, given[*k].as_str().unwrap_or_default()) { Some(k) => keys.push((k, *kind)), None => return Ok(json!({})) } }
+        // What depends on the job that commands run in has to be asked there.
+        let own = keys.iter().any(|(k, kind)| *kind == "level" || match k { present::Key::Own => true, present::Key::Object { library, .. } => library.starts_with('*'), _ => false });
+        let me = self.user();
+        let job = |d: &mut Database| -> Result<Value, Failure> {
+            let (mut values, mut what) = (vec![], String::new());
+            for (k, kind) in &keys {
+                match k {
+                    present::Key::Ready(v) => values.extend(v.iter().cloned()),
+                    present::Key::Own => {
+                        let j = shown(&ask(d, "SELECT QSYS2.JOB_NAME FROM SYSIBM.SYSDUMMY1", 1)?).pop().and_then(|mut r| r.pop()).unwrap_or_default();
+                        let Some(present::Key::Ready(v)) = present::key("job", &j) else { return Ok(json!({ "missing": true })) };
+                        values.extend(v);
+                    }
+                    present::Key::Object { name, library } => {
+                        let library = if !library.starts_with('*') { library.clone() } else {
+                            let kind = if *kind == "*" { given["OBJTYPE"].as_str().unwrap_or_default() } else { kind };
+                            let current = if library == "*CURLIB" { " WHERE L.TYPE = 'CURRENT'" } else { "" };
+                            let q = format!("SELECT O.OBJLIB FROM TABLE(QSYS2.OBJECT_STATISTICS('*LIBL', {}, {})) O JOIN QSYS2.LIBRARY_LIST_INFO L ON L.SYSTEM_SCHEMA_NAME = O.OBJLIB{current} ORDER BY L.ORDINAL_POSITION FETCH FIRST 1 ROW ONLY", quoted(kind), quoted(name));
+                            let Some(l) = shown(&ask(d, &q, 1)?).pop().and_then(|mut r| r.pop()) else { return Ok(json!({ "missing": true })) };
+                            l
+                        };
+                        what = format!("{library}/{name}");
+                        values.extend([quoted(name), quoted(&library)]);
+                    }
+                }
+            }
+            let r = ask(d, &e.statement(&values, &me), 2)?;
+            Ok(match e.read(&r) {
+                Some(v) => json!({ "values": v.into_iter().map(|(k, v)| (k.to_string(), v.into())).collect::<serde_json::Map<_, _>>(), "of": what }),
+                None => json!({ "missing": true }),
+            })
+        };
+        if !own { return self.read(job); }
+        let Ok(mut work) = self.work.try_lock() else { return Err(No::Busy) };
+        Ok(job(self.working(&mut work)?)?)
+    }
+
+    /// Names to choose from for a prompt: each with its library, if that matters, and what it says about itself.
+    pub fn names(&self, of: &Value) -> Answer {
+        let say = |k: &str| of[k].as_str().unwrap_or_default().trim().to_uppercase();
+        let (kind, library, file) = (say("kind"), say("library"), say("file"));
+        // A generic name ends in a star.
+        let start = say("start").trim_end_matches('*').to_string();
+        if start.chars().count() > 40 || start.chars().any(char::is_control) { return Ok(json!({ "rows": [], "complete": true })); }
+        let begins = |c: &str| if start.is_empty() { String::new() } else { format!(" AND UPPER(LEFT({c}, {})) = {}", start.chars().count(), quoted(&start)) };
+        let listed = library.is_empty() || library.starts_with('*');
+        let mut near = false;
+        let sql = match kind.as_str() {
+            "SYSVAL" => format!("SELECT SYSTEM_VALUE_NAME, '', TEXT_DESCRIPTION FROM QSYS2.SYSTEM_VALUE_INFO WHERE 1 = 1{} ORDER BY 1", begins("SYSTEM_VALUE_NAME")),
+            "FUNCTION" => format!("SELECT FUNCTION_ID, '', COALESCE(FUNCTION_NAME, '') FROM QSYS2.FUNCTION_INFO WHERE FUNCTION_TYPE = 'ADMINISTRABLE'{} ORDER BY 1", begins("FUNCTION_ID")),
+            // Typing looks for the job's own name, as the number comes first.
+            "JOB" => format!("SELECT JOB_NAME, '', TRIM(JOB_STATUS) CONCAT COALESCE(' in ' CONCAT SUBSYSTEM, '') FROM TABLE(QSYS2.ACTIVE_JOB_INFO()) X WHERE JOB_TYPE <> 'SYS'{} ORDER BY SUBSTR(JOB_NAME, 8), 1", begins("JOB_NAME_SHORT")),
+            "MEMBER" => {
+                let file = command::name(&file, "file")?;
+                let within = if listed { format!("(SELECT O.OBJLIB FROM TABLE(QSYS2.OBJECT_STATISTICS('*LIBL', '*FILE', {})) O JOIN QSYS2.LIBRARY_LIST_INFO L ON L.SYSTEM_SCHEMA_NAME = O.OBJLIB ORDER BY L.ORDINAL_POSITION FETCH FIRST 1 ROW ONLY)", quoted(&file)) } else { quoted(&command::name(&library, "library")?) };
+                format!("SELECT SYSTEM_TABLE_MEMBER, '', COALESCE(PARTITION_TEXT, '') FROM QSYS2.SYSPARTITIONSTAT WHERE SYSTEM_TABLE_NAME = {} AND SYSTEM_TABLE_SCHEMA = {within}{} ORDER BY 1", quoted(&file), begins("SYSTEM_TABLE_MEMBER"))
+            }
+            // The library list comes first.
+            "*LIB" => format!("SELECT X.OBJNAME, '', COALESCE(X.OBJTEXT, '') FROM TABLE(QSYS2.OBJECT_STATISTICS('*ALL', '*LIB')) X LEFT JOIN QSYS2.LIBRARY_LIST_INFO L ON L.SYSTEM_SCHEMA_NAME = X.OBJNAME WHERE 1 = 1{} ORDER BY CASE WHEN L.ORDINAL_POSITION IS NULL THEN 1 ELSE 0 END, 1", begins("X.OBJNAME")),
+            k if k.strip_prefix('*').is_some_and(|k| (2..=7).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric())) => {
+                let fixed = matches!(k, "*USRPRF" | "*AUTL" | "*DEVD" | "*CTLD" | "*LIND" | "*MODD" | "*COSD" | "*NWSD");
+                // The system's own libraries have thousands of these, so they wait for something to look for.
+                near = !fixed && listed && start.is_empty() && matches!(k, "*ALL" | "*PGM" | "*SRVPGM" | "*FILE" | "*CMD" | "*MODULE" | "*PNLGRP");
+                let within = if fixed { "QSYS".into() } else if near { "*USRLIBL".into() } else if !listed { command::name(&library, "library")? } else if matches!(library.as_str(), "*CURLIB" | "*USRLIBL" | "*ALLUSR") { library.clone() } else { "*LIBL".into() };
+                let generic = if !start.is_empty() && command::name(&start, "name").is_ok() { format!(", {}", quoted(&format!("{start}{}", if start.chars().count() < 10 { "*" } else { "" }))) } else { String::new() };
+                format!("SELECT OBJNAME, {}, COALESCE(OBJTEXT, '') FROM TABLE(QSYS2.OBJECT_STATISTICS({}, {}{generic})) X WHERE 1 = 1{} ORDER BY 1, 2", if fixed { "''" } else { "OBJLIB" }, quoted(&within), quoted(k), begins("OBJNAME"))
+            }
+            _ => return Err(format!("There's no list of {kind}").into()),
+        };
+        // The library list is that of the job commands run in, unless it's busy with one.
+        let r = match self.work.try_lock() {
+            Ok(mut work) if listed => ask(self.working(&mut work)?, &sql, MOST_NAMES)?,
+            _ => self.read(|d| ask(d, &sql, MOST_NAMES))?,
+        };
+        Ok(json!({ "rows": shown(&r), "complete": r.complete && !near, "near": near }))
+    }
+
     /// A profile with LMTCPB(*YES) may only run commands made for it. Commands run through
     /// the database server aren't held to that by the system, so it's done here. A profile
     /// that can't be read counts as limited.
@@ -240,12 +324,15 @@ impl Live {
         // Where the job log is now, and the system's own clock for what gets printed.
         let before = shown(&ask(d, "SELECT COALESCE(MAX(ORDINAL_POSITION), 0), VARCHAR(CURRENT TIMESTAMP) FROM TABLE(QSYS2.JOBLOG_INFO('*')) X", 1)?).pop().unwrap_or_default();
         let (from, since) = (before.first().and_then(|n| n.trim().parse::<u64>().ok()).unwrap_or(0), before.get(1).cloned().unwrap_or_default());
+        // SPOOL files are stamped to the second, so ones made earlier in this one are left out by name.
+        let since = second(&since);
+        let old = or_not(printouts(d, &self.user(), &since))?;
         *hold(&self.running) = d.canceller();
         let r = command::run(d, cl);
         *hold(&self.running) = None;
         if let Err(Failure::Link(e)) = r { *work = None; return Err(No::Said(format!("The connection was lost, so check whether the command finished. {e}"))); }
         let messages = said(d, from).unwrap_or_default();
-        let printed = if r.is_ok() { printed(d, &self.user(), &since, dispose(cl)).unwrap_or_default() } else { vec![] };
+        let printed = if r.is_err() { vec![] } else { match printed(d, &self.user(), &since, &old, dispose(cl)) { Ok(p) => p, Err(e) => vec![json!({ "name": "", "error": format!("What it printed couldn't be read. {e}") })] } };
         let error = match r { Err(e) => Value::String(e.to_string()), Ok(()) => Value::Null };
         Ok(json!({ "ok": error.is_null(), "error": error, "messages": messages, "printed": printed }))
     }
@@ -338,11 +425,17 @@ fn dispose(cl: &str) -> bool {
     let name = c.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or_default().rsplit('/').next().unwrap_or_default();
     (name.starts_with("DSP") || name.starts_with("WRK")) && !c.replace(' ', "").contains("OUTPUT(*PRINT)")
 }
+/// The start of the second that a timestamp is in.
+fn second(t: &str) -> String { t.get(..19).map_or(t.to_string(), |s| format!("{s}.000000")) }
+/// This job's SPOOL files since then: name, job, number and pages.
+fn printouts(d: &mut Database, user: &str, since: &str) -> Result<Vec<Vec<String>>, Failure> {
+    let q = format!("SELECT SPOOLED_FILE_NAME, QUALIFIED_JOB_NAME, SPOOLED_FILE_NUMBER, TOTAL_PAGES FROM TABLE(QSYS2.SPOOLED_FILE_INFO(USER_NAME => {1}, STARTING_TIMESTAMP => TIMESTAMP({0}))) X WHERE CREATION_TIMESTAMP >= TIMESTAMP({0}) AND (QUALIFIED_JOB_NAME = QSYS2.JOB_NAME OR JOB_NAME = 'QPRTJOB') ORDER BY CREATION_TIMESTAMP, SPOOLED_FILE_NUMBER FETCH FIRST 200 ROWS ONLY", quoted(since), quoted(user));
+    Ok(shown(&ask(d, &q, 200)?))
+}
 /// The SPOOL files the command made. Without a screen, that's where the system shows things.
-fn printed(d: &mut Database, user: &str, since: &str, dispose: bool) -> Result<Vec<Value>, Failure> {
-    let q = format!("SELECT SPOOLED_FILE_NAME, QUALIFIED_JOB_NAME, SPOOLED_FILE_NUMBER, TOTAL_PAGES FROM TABLE(QSYS2.SPOOLED_FILE_INFO(USER_NAME => {1}, STARTING_TIMESTAMP => TIMESTAMP({0}))) X WHERE CREATION_TIMESTAMP >= TIMESTAMP({0}) AND (QUALIFIED_JOB_NAME = QSYS2.JOB_NAME OR JOB_NAME = 'QPRTJOB') ORDER BY CREATION_TIMESTAMP FETCH FIRST 5 ROWS ONLY", quoted(since), quoted(user));
+fn printed(d: &mut Database, user: &str, since: &str, old: &[Vec<String>], dispose: bool) -> Result<Vec<Value>, Failure> {
     let mut out = vec![];
-    for f in shown(&ask(d, &q, 5)?) {
+    for f in printouts(d, user, since)?.into_iter().filter(|f| !old.iter().any(|o| o[..3] == f[..3])).take(5) {
         let [name, job, number, pages] = <[String; 4]>::try_from(f).unwrap_or_default();
         if !number.trim().bytes().all(|b| b.is_ascii_digit()) { continue; }
         let q = format!("SELECT SPOOLED_DATA FROM TABLE(SYSTOOLS.SPOOLED_FILE_DATA(JOB_NAME => {}, SPOOLED_FILE_NAME => {}, SPOOLED_FILE_NUMBER => {})) X ORDER BY ORDINAL_POSITION", quoted(&job), quoted(&name), number.trim());
@@ -402,6 +495,11 @@ mod tests {
     fn a_command_is_described_to_a_file() {
         // This exact call was made on a 7.5 system.
         assert_eq!(description("SBMJOB", "*LIBL", "/tmp/halyard-0102030405060708090a0b0c"), "CALL PGM(QSYS/QCDRCMDD) PARM('SBMJOB    *LIBL     ' X'000000250000000000000000000000000000002561400000000000000000000061A3949761888193A881998460F0F1F0F2F0F3F0F4F0F5F0F6F0F7F0F8F0F9F081F082F083' 'DEST0200' X'00000000' 'CMDD0200' X'0000000000000000')");
+    }
+    #[test]
+    fn files_printed_in_the_same_second_count() {
+        // The command began at .731042, and the system says the file was made at .000000.
+        assert_eq!(second("2027-01-02-05.21.02.731042"), "2027-01-02-05.21.02.000000");
     }
     #[test]
     fn only_screen_output_is_let_go() {

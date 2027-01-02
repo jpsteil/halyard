@@ -10,6 +10,7 @@ pub mod history;
 pub mod headless;
 pub mod host;
 pub mod live;
+pub mod present;
 pub mod lines;
 pub mod mcp;
 pub mod net;

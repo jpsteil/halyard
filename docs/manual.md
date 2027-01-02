@@ -266,6 +266,10 @@ In a list, click a row to see its details and what you can do with it. Tick seve
 
 Every command opens with the system's own prompts and defaults. F10 shows the additional parameters and F11 the keywords. The command itself is shown below as you fill it in, so you can copy it.
 
+Prompts with an arrow have a list to choose from: libraries, programs, files, subsystems, queues, users, members, jobs and more. Press F4 or click the arrow to open it, or start typing and matches show. Choose one with the arrow keys and Enter, or click it. An object you choose also fills in its library. With \*LIBL, programs and files are listed from your own libraries until you type something to look for. You can always type a name that isn't in the list.
+
+Many change commands open with what's set now, such as a user profile's status or a job's output queue. Change what you want, and only that is sent. Under each one you change, the page says what it's set to now. Where a prompt shows \*SAME, Halyard can't read the present value, and leaving it there changes nothing.
+
 - **Run** runs it now. Its messages and anything it prints show in the page.
 - **Submit as a job** runs it in batch.
 - **Stop** asks the system to end a command that's still running.
@@ -284,7 +288,7 @@ If your user profile has limited capability, only the commands that allow it wil
 
 ### What it doesn't do yet
 
-There's no help for each field: **IBM manual** opens IBM's page for the command. Change commands show \*SAME rather than the present value. Lists that need a newer release than yours show the system's error.
+There's no help for each field: **IBM manual** opens IBM's page for the command. Some change commands show \*SAME rather than the present value. Lists that need a newer release than yours show the system's error.
 
 ## Preferences and session sets
 **Preferences, Appearance** has nine themes, for every system or just one. If you open things by accident, turn on **Double-click to open** there. It covers tabs and session sets in the sidebar, SPOOL files, folders, files, libraries, source files and members. One click then only marks the row. Buttons and menus still take one click.

@@ -1,6 +1,7 @@
 // What goes inside the frame: the home page, areas, lists and commands.
 import { h, $, ask, catalogue, pages, home, system, lists, user, kept, pin, pinned, commandHere, closeCommand, toast, where } from "/app.js";
-import { read, start, another, take, write, fits } from "/prompts.js";
+import { forget, picker } from "/picker.js";
+import { kindOf, read, start, another, take, write, fits, present } from "/prompts.js";
 
 // A ~ would end the page's part of the address.
 export const params = given => { const q = new URLSearchParams(Object.entries(given)).toString().replaceAll("~", "%7E"); return q ? `?${q}` : ""; };
@@ -271,14 +272,49 @@ export function command(c, given, over) {
   const title = h("h1", {}, about ?? c), form = h("div", { class: "form" }, waiting("Asking the system for its prompts")), foot = h("div", { class: "build", hidden: true }), answer = h("div", { class: "answer", hidden: true, tabIndex: -1, role: "region", "aria-label": "What the system said" });
   const buttons = h("span", { class: "fields" });
   const el = h("section", { class: "command" }, h("div", { class: "head" }, h("div", {}, h("div", { class: "crumb" }, h("span", { class: "mono" }, c), place && [" in ", h("a", { href: `#/${place.path}` }, place.name)]), title), buttons, releases && h("a", { class: "button", target: "_blank", rel: "noopener noreferrer", href: `https://www.ibm.com/docs/en/ssw_ibm_i_7${releases.at(-1)}/cl/${c.toLowerCase()}.htm` }, "IBM manual"), over && h("button", { type: "button", class: "plain", onclick: closeCommand }, "Close")), form, answer, foot);
-  ask("command", { name: c }).then(({ xml }) => { const d = read(xml); if (!about && d.prompt) title.textContent = d.prompt; prompts(d); }).catch(e => form.replaceChildren(trouble(e)));
+  ask("command", { name: c }).then(({ xml, present: keys }) => { const d = read(xml); if (!about && d.prompt) title.textContent = d.prompt; prompts(d, keys); }).catch(e => form.replaceChildren(trouble(e)));
   return el;
 
-  function prompts(d) {
+  function prompts(d, keys0) {
+    forget();
     const ps = d.parms, now = new Map(), usual = new Map(ps.map(p => [p.key, write(p, start(p))]));
     const begin = () => { for (const p of ps) { const v = given.get(p.key) ?? (p.at ? given.get(String(p.at)) : null); now.set(p.key, { parm: p, value: v ? take(p, v) : start(p) }); } };
     begin();
-    const changed = k => now.has(k) && write(now.get(k).parm, now.get(k).value) !== usual.get(k);
+    /* What's set now, for a change command. Only what differs from it goes in the command. */
+    const key = many ? null : keys0, set = new Map(), told = h("p", { class: "note", role: "status", hidden: true });
+    let about0 = null, turn = 0, wait = 0;
+    const changed = k => { if (!now.has(k)) return false; const t = write(now.get(k).parm, now.get(k).value); return t !== usual.get(k) && t !== set.get(k); };
+    const tell = t => { told.hidden = !t; told.textContent = t; };
+    const subject = () => JSON.stringify(key.map(k => now.has(k) ? write(now.get(k).parm, now.get(k).value) : ""));
+    /** Ask what's set now. After a change, `fresh` takes the system's word over what was typed. */
+    async function ask0(fresh) {
+      const mine = ++turn, what = subject(), given = Object.fromEntries(key.filter(k => now.has(k)).map((k, i) => [k, JSON.parse(what)[i]]));
+      if (key.length) { const ready = key.every(k => given[k] || !(now.get(k)?.parm.min > 0)); if (!ready) return; }
+      tell("Reading what's set now");
+      let r, e; try { r = await ask("present", { name: c, given }); } catch (x) { e = x; }
+      if (mine !== turn || what !== subject()) return;
+      if (e) tell(`What's set now couldn't be read, so *SAME stands for it. ${e.message}`);
+      else if (!r.values) tell(r.missing ? "The system didn't say what's set now, so *SAME stands for it. Check the name, or it may not be yours to see." : "");
+      else {
+        for (const [k, t] of Object.entries(r.values)) {
+          const p = now.get(k)?.parm;
+          if (!p || p.secret || key.includes(k) || !(p.min > 0 || /(^|[ (])\*SAME\b/.test(usual.get(k)))) continue;
+          const v = present(p, t), touched = changed(k); if (!v) continue;
+          set.set(k, write(p, v));
+          if (!touched || fresh) now.get(k).value = v;
+        }
+        tell(set.size ? `This is how ${r.of || "it"} is set now. Only what you change is sent.` : "");
+      }
+      asked = null; build();
+    }
+    /** When it's about something else, what was set on the last one no longer counts. */
+    function follow() {
+      const s = subject(); if (s === about0) return;
+      const first = about0 === null; about0 = s; turn++;
+      for (const k of set.keys()) if (!changed(k)) now.get(k).value = start(now.get(k).parm);
+      if (set.size) asked = null;
+      set.clear(); tell(""); clearTimeout(wait); wait = setTimeout(() => el.isConnected && ask0(), first ? 0 : 500);
+    }
     // The rows say what these are.
     const each = p => many && many.rows[0][p.key] !== undefined;
     const shows = p => !each(p) && (fits(p, now, changed) || changed(p.key));
@@ -292,6 +328,7 @@ export function command(c, given, over) {
     /** What's on show depends on what other parameters say. */
     const shape = () => ps.filter(shows).map(p => p.key).join();
     function build() {
+      if (key) follow();
       const s = shape();
       if (s !== asked) { const a = document.activeElement, id = form.contains(a) && a.id, at = a?.selectionStart; draw(); const e = id && form.querySelector(`#${CSS.escape(id)}`); if (e) { e.focus(); try { if (at !== undefined && at !== null) e.setSelectionRange(at, at); } catch { /* Not a text field. */ } } }
       const t = line(true, many?.rows[0]);
@@ -299,11 +336,21 @@ export function command(c, given, over) {
       if (gate.for && gate.for !== JSON.stringify(facts())) { gate.for = ""; gate.replaceChildren(); gate.hidden = true; run.disabled = screen || batch; if (submit) submit.disabled = false; }
       const l = lacking();
       left.textContent = l.length ? `Still needed: ${l.map(p => p.label.toLowerCase()).join(", ")}` : "";
-      for (const e of form.querySelectorAll(".parm")) e.classList.toggle("changed", changed(e.dataset.key));
+      for (const e of form.querySelectorAll(".parm")) { const k = e.dataset.key, is = changed(k), was = e.querySelector(".was"); e.classList.toggle("changed", is); was.hidden = !is || !set.has(k); was.textContent = was.hidden ? "" : `Set to ${set.get(k)} now`; }
     }
 
     /* A control for each kind of value. `v` is changed in place. */
-    function one(p, v, id, label) {
+    /** There's nothing to choose for what's about to be made. */
+    const kindHere = (p, key) => !key || /^CRT/.test(c) && key === ps[0]?.key ? "" : kindOf(p, key, ps);
+    /** Which names to ask for. Some depend on what other prompts say. */
+    function ask1(of) {
+      const said = k => { const f = v => !v ? "" : v.kind === "list" ? f(v.items[0]) : v.kind === "qual" ? v.parts : v.kind === "elem" ? f(v.parts[0]) : v.value; return f(now.get(k)?.value); };
+      const at = { kind: of.kind, library: (of.library?.() ?? "").toUpperCase() };
+      if (of.kind === "*") { const t = said("OBJTYPE"); at.kind = typeof t === "string" && /^\*[A-Z0-9]+$/i.test(t) ? t.toUpperCase() : "*ALL"; if (at.kind === "*LIB") at.library = ""; }
+      if (of.kind === "member") { const k = of.key.replace(/MBR$/, "FILE"), f = said(now.has(k) ? k : "FILE"); if (!Array.isArray(f) || !f[0]) return null; at.file = f[0].toUpperCase(); at.library = (f[1] ?? "").toUpperCase(); }
+      return at;
+    }
+    function one(p, v, id, label, of) {
       const all = [...new Set([...p.one, ...p.choices])], set = e => { v.value = e.target.value; build(); };
       if (p.fixed) {
         const s = h("select", { id, "aria-label": label, onchange: set }, [...(all.includes(v.value) ? [] : [v.value]), ...all].map(o => h("option", { value: o }, o || "Choose")));
@@ -313,16 +360,16 @@ export function command(c, given, over) {
       // Dots would look like a password someone had typed.
       if (p.secret) { i.placeholder = p.dft; i.value = v.value === p.dft ? "" : v.value; i.addEventListener("input", () => { if (!i.value) { v.value = p.dft; build(); } }); return i; }
       i.value = v.value;
-      if (!all.length) return i;
-      const n = `c-${one.n = (one.n ?? 0) + 1}`; i.setAttribute("list", n);
-      return [i, h("datalist", { id: n }, all.map(o => h("option", { value: o })))];
+      const names = of?.kind ? () => ask1(of) : () => null;
+      if (!all.length && !of?.kind) return i;
+      return picker(i, { values: all, about: names, picked: r => { i.value = r[0]; v.value = r[0]; of?.picked?.(r); i.dispatchEvent(new Event("change")); build(); } });
     }
-    function control(p, v, id, label) {
-      if (v.kind === "one") return h("div", { class: "fields" }, one(p, v, id, label));
+    function control(p, v, id, label, key = p.key) {
+      if (v.kind === "one") return h("div", { class: "fields" }, one(p, v, id, label, { kind: kindHere(p, key), key }));
       if (v.kind === "list") {
         const box = h("div", { class: "items" });
         const fill = at => {
-          box.replaceChildren(...v.items.map((x, i) => h("div", { class: "fields" }, control({ ...p, max: 1 }, x, i ? undefined : id, i ? `${p.label} ${i + 1}` : label), v.items.length > 1 && h("button", { type: "button", class: "plain", "aria-label": `Remove ${i + 1} from ${p.label}`, onclick: () => { v.items.splice(i, 1); fill(); build(); } }, "Remove"))),
+          box.replaceChildren(...v.items.map((x, i) => h("div", { class: "fields" }, control({ ...p, max: 1 }, x, i ? undefined : id, i ? `${p.label} ${i + 1}` : label, key), v.items.length > 1 && h("button", { type: "button", class: "plain", "aria-label": `Remove ${i + 1} from ${p.label}`, onclick: () => { v.items.splice(i, 1); fill(); build(); } }, "Remove"))),
             v.items.length < p.max && h("button", { type: "button", onclick: () => { v.items.push(another(p)); fill(true); build(); } }, "Add another") || "");
           if (at) box.children[v.items.length - 1].querySelector("input, select")?.focus();
         };
@@ -331,11 +378,17 @@ export function command(c, given, over) {
       }
       if (v.kind === "qual") {
         const names = p.parts.map((q, i) => i ? q.label || "Library" : label ?? p.label);
+        const fields = [], kind = kindHere(p, key);
         const parts = v.parts.map((x, i) => {
           const it = { get value() { return v.parts[i]; }, set value(t) { v.parts[i] = t; } };
-          const e = [one({ ...p.parts[i], min: i ? 0 : p.min, one: i ? [] : p.one }, it, i ? undefined : id, i ? `${names[i]} for ${p.label}` : label)].flat();
-          if (!i) e[0].addEventListener("change", () => { if (/^[^'/]+(\/[^'/]+)+$/.test(v.parts[0])) { const t = v.parts[0].split("/").reverse(); if (t.length <= p.parts.length) { t.forEach((s, n) => { v.parts[n] = s; }); draw(); build(); } } });
-          if (i && p.parts.length > 2) e[0].placeholder = names[i];
+          // A name chosen from the library list says which library it was found in.
+          const fill = vs => vs.forEach((t, n) => { v.parts[n] = t; const f = fields[n]; if (f) f.value = t; });
+          const of = kind === "job" ? { kind, picked: r => fill(r[0].split("/").reverse()) }
+            : i === v.parts.length - 1 && i > 0 ? { kind: v.parts.length === 2 ? "*LIB" : "" } : i ? null : { kind, key, library: () => v.parts.length === 2 ? v.parts[1] : "", picked: r => { if (r[1] && v.parts.length === 2) fill([r[0], r[1]]); } };
+          const e = one({ ...p.parts[i], min: i ? 0 : p.min, one: i ? [] : p.one }, it, i ? undefined : id, i ? `${names[i]} for ${p.label}` : label, of);
+          const input = e.matches("input, select") ? e : e.querySelector("input"); fields[i] = input;
+          if (!i) input.addEventListener("change", () => { if (/^[^'/]+(\/[^'/]+)+$/.test(v.parts[0])) { const t = v.parts[0].split("/").reverse(); if (t.length <= p.parts.length) { t.forEach((s, n) => { v.parts[n] = s; }); draw(); build(); } } });
+          if (i && p.parts.length > 2) input.placeholder = names[i];
           return e;
         });
         return h("div", { class: "fields" }, parts.map((e, i) => [i > 0 && h("span", {}, p.parts.length === 2 ? "in" : "/"), e]));
@@ -344,16 +397,16 @@ export function command(c, given, over) {
       const fill = () => {
         const pick = p.one.length > 0 && h("select", { id, "aria-label": label, onchange: e => { v.one = e.target.value; fill(); build(); } }, p.one.map(o => h("option", { value: o }, o)), h("option", { value: "" }, "Fill in each part"));
         if (pick) pick.value = v.one;
-        box.replaceChildren(...[pick, !v.one && h("div", { class: "group-of", role: "group", "aria-label": p.label }, p.parts.map((q, i) => h("div", { class: "part" }, h("span", {}, q.label, q.min > 0 && h("span", { class: "need" }, " *")), control(q, v.parts[i], !pick && !i ? id : undefined, `${q.label || p.label}`))))].filter(Boolean));
+        box.replaceChildren(...[pick, !v.one && h("div", { class: "group-of", role: "group", "aria-label": p.label }, p.parts.map((q, i) => h("div", { class: "part" }, h("span", {}, q.label, q.min > 0 && h("span", { class: "need" }, " *")), control(q, v.parts[i], !pick && !i ? id : undefined, `${q.label || p.label}`, q.key ?? (i ? undefined : key)))))].filter(Boolean));
       };
       fill();
       return box;
     }
     function draw() {
       asked = shape();
-      const row = p => h("div", { class: "parm", "data-key": p.key }, h("label", { for: `p-${p.key}` }, p.label, p.min > 0 && h("span", { class: "need", title: "Required" }, " *"), keys && h("code", {}, p.key)), control(p, now.get(p.key).value, `p-${p.key}`));
+      const row = p => h("div", { class: "parm", "data-key": p.key }, h("label", { for: `p-${p.key}` }, p.label, p.min > 0 && h("span", { class: "need", title: "Required" }, " *"), keys && h("code", {}, p.key)), control(p, now.get(p.key).value, `p-${p.key}`), h("div", { class: "was", hidden: true }));
       const list = ps.filter(shows), at = form.scrollTop;
-      form.replaceChildren(...[many && h("p", { class: "note" }, `For ${many.rows.length}: ${many.names.slice(0, 8).join(", ")}${many.names.length > 8 ? ` and ${many.names.length - 8} more` : ""}`), ...list.filter(p => !p.more).map(row), !ps.length && h("p", { class: "empty" }, "This command has no parameters."), ...(more && extra ? [h("h3", {}, "Additional parameters"), ...list.filter(p => p.more).map(row)] : [])].filter(Boolean));
+      form.replaceChildren(...[told, many && h("p", { class: "note" }, `For ${many.rows.length}: ${many.names.slice(0, 8).join(", ")}${many.names.length > 8 ? ` and ${many.names.length - 8} more` : ""}`), ...list.filter(p => !p.more).map(row), !ps.length && h("p", { class: "empty" }, "This command has no parameters."), ...(more && extra ? [h("h3", {}, "Additional parameters"), ...list.filter(p => p.more).map(row)] : [])].filter(Boolean));
       form.scrollTop = at;
     }
     const extra = ps.filter(p => p.more).length;
@@ -367,7 +420,7 @@ export function command(c, given, over) {
 
     /* Whether the user may, and whose it is */
     const gate = h("div", { class: "gate", role: "status", hidden: true });
-    const facts = row => Object.fromEntries(ps.map(p => [p.key, row?.[p.key] ?? (p.secret ? "" : write(p, now.get(p.key).value))]).filter(x => x[1]));
+    const facts = row => Object.fromEntries(ps.map(p => [p.key, row?.[p.key] ?? (p.secret ? "" : (t => t === set.get(p.key) ? "" : t)(write(p, now.get(p.key).value)))]).filter(x => x[1]));
     const may = row => ask("may", { commands: [c], given: { ...facts(row), ...(row ?? {}) } }).then(r => ({ no: r.no[c.split("/").pop()], owner: harmful(c) ? r.owner : "" }), () => ({}));
     async function look() {
       if (many) return;
@@ -415,19 +468,21 @@ export function command(c, given, over) {
           let r = await ask("run", { command: cl, sure });
           if (r.ask) { stop.hidden = true; left.textContent = ""; clearInterval(clock); if (!await confirm(`This ${r.ask}.`)) { answer.hidden = !answer.childElementCount; break; } sure = true; run.disabled = true; if (submit) submit.disabled = true; stop.hidden = false; r = await ask("run", { command: cl, sure }); }
           if (!r.ok) bad++;
-          answer.append(result(r, all.length > 1 && show));
+          answer.append(result(r, all.length > 1 && show, /^(DSP|PRT)/.test(c) && !job));
           if (all.length > 1) left.textContent = `${i + 1} of ${all.length}`;
+          if (r.ok && !/^(DSP|WRK)/.test(c)) forget();
           if (r.ok && !/^(DSP|WRK)/.test(c)) dispatchEvent(new CustomEvent("ran"));
         }
       } catch (e) { answer.append(trouble(e)); }
       work(false);
+      if (key && !job && !bad) ask0(true);
       if (bad && all.length > 1) left.textContent = `${bad} of ${all.length} failed`;
       if (!answer.hidden) answer.focus({ preventScroll: over });
       if (!over) answer.scrollIntoView({ block: "nearest" });
     }
     foot.replaceChildren(pre, gate, ...(screen ? [h("p", { class: "note" }, "This one only works on a 5250 screen. Copy it, then paste it in a terminal tab in Halyard.")] : []), h("div", {}, batch ? [submit, run] : [!screen && run, submit], stop,
       h("button", { type: "button", onclick: () => navigator.clipboard.writeText(line(true, many?.rows[0])).then(() => toast("Copied"), () => toast("The browser didn't allow copying")) }, "Copy"),
-      h("button", { type: "button", onclick: () => { begin(); draw(); build(); } }, "Reset"),
+      h("button", { type: "button", onclick: () => { begin(); set.clear(); about0 = null; draw(); build(); } }, "Reset"),
       over && !many && h("a", { class: "button", href: `#/command/${encodeURIComponent(c)}${params(Object.fromEntries(given))}` }, "Open as a page"), left));
     foot.hidden = false;
     draw(); build(); look();
@@ -436,10 +491,10 @@ export function command(c, given, over) {
   }
 }
 /** What a command said and printed. */
-function result(r, title) {
+function result(r, title, shows) {
   const said = (r.messages ?? []).filter(m => m.text !== r.error), out = r.printed ?? [];
   return h("div", {}, title && h("p", { class: "mono dim" }, title),
-    r.ok ? !said.length && !out.length && h("p", {}, h("span", { class: "state good" }, "Done"), " The system had nothing to add.") : h("p", {}, h("span", { class: "state bad" }, "It didn't work"), ` ${r.error}`),
+    r.ok ? !said.length && !out.length && h("p", {}, h("span", { class: "state good" }, "Done"), shows ? " It printed nothing that could be shown here." : " The system had nothing to add.") : h("p", {}, h("span", { class: "state bad" }, "It didn't work"), ` ${r.error}`),
     said.map(m => h("div", { class: `said${m.severity >= 30 ? " bad" : ""}` }, m.id && h("code", {}, m.id), m.text, m.more && h("details", {}, h("summary", {}, "More"), h("div", { class: "help" }, m.more)))),
     out.map(f => h("div", {}, f.error ? trouble(f.error) : h("pre", { tabIndex: 0, "aria-label": f.name }, f.lines.join("\n")),
       f.complete === false && h("p", { class: "note" }, "Only the first part is shown."), f.kept && h("p", { class: "note" }, `Kept as SPOOL file ${f.name}, number ${f.number}, of job ${f.job}.`))));

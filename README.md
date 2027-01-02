@@ -101,7 +101,11 @@ Web console, under a system in the sidebar, opens its pages in your browser once
 
 A command's prompts come from the system (QCDRCMDD) and its lists from IBM's SQL services, so older releases may lack some. Commands run through QCMDEXC in a job with no display: what they print is shown in the page, and ones that need a 5250 screen don't run there. Ones that delete or end something are asked about first. Actions you aren't authorized to are greyed out where Halyard can tell, and it says so when something belongs to another user. Users with limited capability (LMTCPB) can run only the commands that allow them.
 
-Not there yet: help for each field, the present values in change commands, and 5250 screens in the page.
+Prompts for libraries, objects, users, members, jobs, devices and system values have a list to choose from (F4), filled from the system.
+
+Change commands open with what's set now, and send only what you change. Halyard reads it with SQL, as IBM's own programs for this can't be called from outside the system. That covers 28 commands, such as CHGUSRPRF, CHGJOB, CHGJOBD, CHGPF and CHGSYSVAL. The others show \*SAME.
+
+Not there yet: help for each field, and 5250 screens in the page.
 
 ### Without a window
 `halyard --headless` serves the same API with no window or display. It uses the saved settings without changing them; `HALYARD_TOKEN` and `--port` replace the token and port. To play one macro and stop:
@@ -150,7 +154,7 @@ The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's ve
 
 ## Releases
 
-GitHub builds the installers for all three systems and the Windows zip, and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.16`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+GitHub builds the installers for all three systems and the Windows zip, and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.17`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
 
 Halyard's own update check finds a release once it's published, pre-releases included. It goes by the tag and the names of the installers and the zip, so keep them in the form they have now. On Windows it offers the zip to a copy without the installer's `uninstall.exe` beside it. `cargo test --lib asks_github -- --ignored` tries the check for real.
 

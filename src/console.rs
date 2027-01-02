@@ -18,12 +18,13 @@ const OPENING: Duration = Duration::from_secs(120);
 /// A browser keeps a few connections waiting for each window.
 const MOST_CALLS: usize = 64;
 
-const FILES: [(&str, &str, &[u8]); 10] = [
+const FILES: [(&str, &str, &[u8]); 11] = [
     ("/", "text/html; charset=utf-8", include_bytes!("../web/index.html")),
     ("/style.css", "text/css; charset=utf-8", include_bytes!("../web/style.css")),
     ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/app.js")),
     ("/pages.js", "text/javascript; charset=utf-8", include_bytes!("../web/pages.js")),
     ("/prompts.js", "text/javascript; charset=utf-8", include_bytes!("../web/prompts.js")),
+    ("/picker.js", "text/javascript; charset=utf-8", include_bytes!("../web/picker.js")),
     ("/catalogue.json", "application/json", include_bytes!("../web/catalogue.json")),
     ("/icon.svg", "image/svg+xml", include_bytes!("../assets/icon.svg")),
     ("/fonts/regular.otf", "font/otf", crate::ui::theme::SANS),
@@ -118,7 +119,9 @@ fn answer(s: &TcpStream, port: u16, inside: &Inside) -> std::io::Result<()> {
             }
             "state" => Ok(json!({ "user": live.user() })),
             "list" => live.list(text("name"), &v["values"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect::<Vec<_>>()).unwrap_or_default()),
-            "command" => live.describe(text("name")).map(|x| json!({ "xml": &*x })),
+            "command" => live.describe(text("name")).map(|x| json!({ "xml": &*x, "present": crate::present::of(text("name")).map(|e| e.keys.iter().map(|k| k.0).collect::<Vec<_>>()) })),
+            "names" => live.names(&v),
+            "present" => live.present(text("name"), &v["given"]),
             "run" => live.run(text("command"), v["sure"] == true, now().production),
             "may" => live.may(&v["commands"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default(), &v["given"]),
             "stop" => live.stop(),
@@ -168,6 +171,30 @@ mod tests {
         assert_eq!(l.run("DSPLIBL", false, false).unwrap()["ok"], true);
         let no = l.may(&["CRTLIB".into(), "DSPLIBL".into()], &json!({})).unwrap()["no"].clone();
         assert!(no["CRTLIB"].is_string() && no["DSPLIBL"].is_null());
+    }
+    #[test]
+    fn prompts_list_names() {
+        let l = live();
+        let names = |v: Value| { let r = l.names(&v).unwrap(); (r["rows"].as_array().unwrap().iter().map(|r| r[0].as_str().unwrap().to_string()).collect::<Vec<_>>(), r["complete"] == true) };
+        assert_eq!(names(json!({ "kind": "*LIB" })), (vec!["DEMOLIB".into(), "QGPL".into(), "APPLIB".into(), "SHARED".into()], true));
+        // The system's are only looked through for something.
+        assert_eq!(names(json!({ "kind": "*PGM" })), (vec!["CUS001".into(), "ORD100".into()], false));
+        assert_eq!(names(json!({ "kind": "*PGM", "start": "qc" })), (vec!["QCMD".into(), "QCMDEXC".into()], true));
+        assert_eq!(names(json!({ "kind": "*PGM", "library": "demolib" })), (vec!["CUS001".into(), "ORD100".into()], true));
+        assert!(l.names(&json!({ "kind": "*PGM", "library": "A' OR '1" })).is_err() && l.names(&json!({ "kind": "*P'" })).is_err() && l.names(&json!({ "kind": "member", "file": "" })).is_err());
+    }
+    #[test]
+    fn change_commands_know_what_is_set_now() {
+        let l = live();
+        let v = l.present("CHGUSRPRF", &json!({ "USRPRF": "rpatel" })).unwrap();
+        assert_eq!(v["values"], json!({ "STATUS": "*ENABLED", "INLPGM": "APPLIB/CUS001", "TEXT": "'Rina''s orders desk'", "PWDEXPITV": "*SYSVAL", "SPCAUT": "*JOBCTL   *SPLCTL" }));
+        let v = l.present("CHGUSRPRF", &json!({ "USRPRF": "MGARCIA" })).unwrap();
+        assert_eq!((&v["values"]["SPCAUT"], &v["values"]["TEXT"], &v["values"]["INLPGM"]), (&json!("*NONE"), &json!("*BLANK"), &json!("*NONE")));
+        assert_eq!(l.run("CHGUSRPRF USRPRF(MGARCIA) TEXT('Mia''s desk')", true, false).unwrap()["ok"], true);
+        assert_eq!(l.present("CHGUSRPRF", &json!({ "USRPRF": "MGARCIA" })).unwrap()["values"]["TEXT"], "'Mia''s desk'");
+        assert_eq!(l.present("CHGUSRPRF", &json!({ "USRPRF": "NOBODY" })).unwrap(), json!({ "missing": true }));
+        assert_eq!(l.present("CHGUSRPRF", &json!({ "USRPRF": "*ALL" })).unwrap(), json!({}));
+        assert_eq!(l.present("CRTLIB", &json!({})).unwrap(), json!({}));
     }
     #[test]
     fn serves_its_pages_to_this_computer_only() {

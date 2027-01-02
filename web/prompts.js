@@ -9,6 +9,7 @@ function node(e) {
     key: a("Kwd"), label: a("Prompt") || a("Kwd") || "", type, min: Number(a("Min") ?? 0), max: Number(a("Max") ?? 1), at: Number(a("PosNbr") ?? 0), length: Number((a("Len") ?? "").split(/[ .,]/)[0]) || 0,
     dft: a("Dft") ?? "", one: one.map(v => v.text), choices: [...special, ...values].map(v => v.text), as: new Map([...one, ...special, ...values].map(v => [v.as, v.text])),
     fixed: a("Rstd") === "YES" && type !== "ELEM" && type !== "QUAL" && values.length + special.length + one.length > 0, secret: a("DspInput") === "NO", mixed: a("Case") === "MIXED", hint: a("Choice") ?? "",
+    about: ["IsFile", "IsPgm", "IsDtaAra"].find(n => a(n) && a(n) !== "NO") ?? "",
     more: a("PmtCtl") === "PMTRQS", constant: a("Constant") !== null || type === "NULL" || type === "ZEROELEM",
     parts: [...e.children].filter(c => c.tagName === "Elem" || c.tagName === "Qual").map(node),
     when: [...e.children].filter(c => c.tagName === "PmtCtl").map(c => ({ key: c.getAttribute("CtlKwd"), rel: c.getAttribute("NbrTrueRel"), n: Number(c.getAttribute("NbrTrue") ?? 0), or: c.getAttribute("LglRel") === "OR", tests: [...c.children].map(t => ({ rel: t.getAttribute("Rel"), value: (t.getAttribute("CmpVal") ?? "").trim() })) })),
@@ -83,6 +84,42 @@ export function write(p, v, show) {
   const all = v.parts.map((x, i) => { const t = write(p.parts[i], x, show); return t && (x.kind === "elem" && !x.one || x.kind === "list" && x.items.length > 1) ? `(${t})` : t; });
   while (all.length && !all.at(-1)) all.pop();
   return all.map(t => t || "*N").join(" ");
+}
+/** What a parameter is now, as the system says it, ready to show. Null if this prompt couldn't say it that way. */
+export function present(p, text) {
+  const v = take(p, text);
+  const sound = (p, v) => v.kind === "list" ? v.items.length <= p.max && v.items.every(i => sound({ ...p, max: 1 }, i))
+    : v.kind === "qual" ? true
+    : v.kind === "elem" ? Boolean(v.one) || v.parts.every((x, i) => sound(p.parts[i], x))
+    : !p.fixed || [...p.choices, ...p.one].includes(v.value.toUpperCase());
+  // Without its quotes, where they'd come back by themselves.
+  const plain = (p, v) => {
+    if (v.kind === "list") v.items.forEach(i => plain({ ...p, max: 1 }, i));
+    else if (v.kind === "elem") v.parts.forEach((x, i) => plain(p.parts[i], x));
+    else if (v.kind === "one" && /^'.*'$/s.test(v.value)) { const t = v.value.slice(1, -1).replaceAll("''", "'"), q = quote(p, t); if (q === v.value || q === t) v.value = t; }
+    return v;
+  };
+  return sound(p, v) ? plain(p, v) : null;
+}
+/* What a name is of, by the parameter it's in. The description doesn't say, other than for files, programs and data areas. */
+const OF = [
+  [/^(SRVPGM|BNDSRVPGM)$/, "*SRVPGM"], [/PGM$|^(VLDCKR|FMTSLR)$/, "*PGM"], [/^SBSD?$/, "*SBSD"], [/FILE$|^(SAVF|SGNDSPF)$/, "*FILE"], [/MBR$/, "member"],
+  [/LIBL?E?$/, "*LIB"], [/JOBD$/, "*JOBD"], [/JOBQ$/, "*JOBQ"], [/OUTQ$/, "*OUTQ"], [/MSGQ$/, "*MSGQ"], [/MSGF$/, "*MSGF"], [/^DTAARA$/, "*DTAARA"], [/DTAQ$/, "*DTAQ"], [/^CLS$/, "*CLS"], [/^CMD$/, "*CMD"],
+  [/^(USRPRF|USER|OWNER|NEWOWN|OLDOWN|CUROWN|GRPPRF|SUPGRPPRF|PGP|NEWPGP|REFUSER|TOUSR)$/, "*USRPRF"], [/^AUTL$/, "*AUTL"], [/^JRN$/, "*JRN"], [/^JRNRCV$/, "*JRNRCV"], [/^BNDDIR$/, "*BNDDIR"], [/^MODULE$/, "*MODULE"],
+  [/^(DEVD?|PRTDEV|WTR)$/, "*DEVD"], [/^CTLD?$/, "*CTLD"], [/^(LIND|LINE)$/, "*LIND"], [/PNLGRP$/, "*PNLGRP"], [/^(INLMNU|MENU)$/, "*MENU"], [/^(SRTSEQ|TBL)$/, "*TBL"], [/^TIMZON$/, "*TIMZON"], [/^IMGCLG$/, "*IMGCLG"], [/^EDTD$/, "*EDTD"], [/^MODD$/, "*MODD"], [/^COSD$/, "*COSD"], [/^NWSD$/, "*NWSD"], [/^USRSPC$/, "*USRSPC"], [/^USRIDX$/, "*USRIDX"],
+  [/^SYSVAL$/, "sysval"], [/^FCNID$/, "function"], [/^OBJ$|OBJ$/, "*"],
+];
+/** What kind of thing a name is, or "". `key` is the parameter's, and `all` the command's. */
+export function kindOf(p, key, all) {
+  if (/^NEW(OBJ|MBR|FILE|LIB|PGM)$/.test(key)) return "";
+  if (key === "JOB" && p.type === "QUAL") return p.parts.length === 3 ? "job" : "";
+  if (key === "SYSVAL" || key === "FCNID") return key === "SYSVAL" ? "sysval" : "function";
+  const t = p.type === "QUAL" ? p.parts[0]?.type : p.type;
+  if (!/^(S|C)?NAME$|^GENERIC$/.test(t ?? "")) return "";
+  // There it's a SPOOL file.
+  if (/FILE$/.test(key) && (key === "SPLFILE" || key === "FILE" && all.some(q => q.key === "SPLNBR"))) return "";
+  if (p.about) return { IsFile: "*FILE", IsPgm: "*PGM", IsDtaAra: "*DTAARA" }[p.about];
+  return OF.find(([r]) => r.test(key))?.[1] ?? "";
 }
 /** Whether a parameter has a place, given what the others say. */
 export function fits(p, now, changed) {
