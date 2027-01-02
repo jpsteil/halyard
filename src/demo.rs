@@ -32,6 +32,15 @@ pub fn restart(ports: &Ports) -> usize {
     std::thread::sleep(std::time::Duration::from_millis(30));
     n
 }
+/// A port for a test to listen on later. Systems hand out higher ones by themselves, to other
+/// tests' servers and connections too, so one of those could be taken again before it's used.
+#[cfg(test)]
+pub fn free() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    // Tests running in another process begin elsewhere.
+    std::iter::repeat_with(|| 20_000 + ((std::process::id().wrapping_mul(64).wrapping_add(NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst))) % 12_000) as u16)
+        .find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok()).unwrap()
+}
 #[cfg(test)]
 static CUT: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(vec![]);
 /// Close the connection instead of answering, for the next so many requests to these ports.
@@ -42,7 +51,9 @@ fn asked(s: &mut TcpStream) -> Option<Packet> {
     #[cfg(test)]
     {
         let (port, mut cut) = (s.local_addr().ok()?.port(), CUT.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(i) = cut.iter().position(|p| *p == port) { cut.remove(i); let _ = s.shutdown(std::net::Shutdown::Both); return None; }
+        // Closing a cursor gets no answer. It can arrive late, and mustn't be taken for what's asked next.
+        let silent = r.u16(6).ok()? == DATABASE && r.u32(20).ok()? & 0x8000_0000 == 0;
+        if let Some(i) = cut.iter().position(|p| *p == port && !silent) { cut.remove(i); let _ = s.shutdown(std::net::Shutdown::Both); return None; }
     }
     Some(r)
 }

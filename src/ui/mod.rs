@@ -688,9 +688,9 @@ mod tests {
     impl Rig {
         fn new() -> Rig { let o = Offscreen::new(vec2(1240.0, 780.0), 1.0); let app = App::new(&o.ctx, true); Rig { o, app } }
         fn step(&mut self, events: Vec<Event>) { let app = &mut self.app; app.serve(&self.o.ctx); self.o.frame(events, |ui| app.draw(ui)); }
-        /// Draw until something is true.
+        /// Draw until something is true, and once more, as it may have come about after that was drawn.
         fn until(&mut self, what: &str, f: impl Fn(&App) -> bool) {
-            for _ in 0..500 { self.step(vec![]); if f(&self.app) { return; } std::thread::sleep(Duration::from_millis(10)); }
+            for _ in 0..500 { self.step(vec![]); if f(&self.app) { self.step(vec![]); return; } std::thread::sleep(Duration::from_millis(10)); }
             panic!("never happened: {what}");
         }
         fn key(&mut self, key: Key) { for pressed in [true, false] { self.step(vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]); } }
@@ -1645,7 +1645,7 @@ mod tests {
     #[test]
     fn an_ai_tool_connects_again_after_a_restart() {
         use serde_json::json;
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::demo::free();
         let mut r = Rig::new();
         r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
         r.app.cfg.systems[0].ai = vec!["DEMOLIB".into()];
@@ -1694,7 +1694,7 @@ mod tests {
     #[test]
     fn an_ai_tool_writes_and_compiles() {
         use serde_json::json;
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::demo::free();
         let mut r = Rig::new();
         r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
         let ask = |r: &mut Rig, name: &str, args: serde_json::Value| { let h = call(r, port, name, args); answer(r, h) };
@@ -1741,7 +1741,7 @@ mod tests {
     #[test]
     fn an_ai_tool_uses_files_and_a_shell() {
         use serde_json::json;
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::demo::free();
         let mut r = Rig::new();
         r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
         // The settings name the folder. A path that isn't one can't be saved.
@@ -1832,7 +1832,7 @@ mod tests {
     #[test]
     fn an_ai_tool_copies_to_this_computer() {
         use serde_json::json;
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::demo::free();
         let mut r = Rig::new();
         r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
         r.app.cfg.systems[0].ai_folders = vec!["/home/demo/exports".into(), "/home/demo/ai-copy".into()];
@@ -1920,7 +1920,7 @@ mod tests {
         r.click("Ports");
         for _ in 0..6 { r.step(vec![]); }
         // The first field has the keyboard, and what's typed doesn't reach the shell.
-        let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let here = crate::demo::free();
         r.step(vec![Event::Text("4000".into())]);
         r.key(Key::Tab);
         r.step(vec![Event::Text(here.to_string())]);
@@ -2128,7 +2128,7 @@ mod tests {
     #[test]
     fn an_ai_tool_asks_before_it_reaches_further() {
         use serde_json::json;
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::demo::free();
         let mut r = Rig::new();
         r.app.cfg.api = config::Api { ai: true, port, ai_token: "fedcba9876543210".into(), ..Default::default() };
         r.app.cfg.systems[0].ai = vec!["DEMOLIB".into()];
@@ -2208,7 +2208,7 @@ mod tests {
     #[test]
     fn the_api_runs_macros_and_takes_pictures() {
         use std::io::{Read, Write};
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = crate::demo::free();
         let mut r = Rig::new();
         r.app.cfg.api = config::Api { on: true, port, token: "0123456789abcdef".into(), ..Default::default() };
         // Ask, and keep the app going until it answers.

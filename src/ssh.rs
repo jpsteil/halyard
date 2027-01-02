@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(see("\x1b7\x1b(0\x1b8q\x1b(0\x1b(Aq\x1b(0\x1bcq"), "q");
         assert_eq!(see("\x1b(0`afg~"), "◆▒°±·");
     }
-    fn free() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() }
+    use crate::demo::free;
     fn ports_say(s: &Session, open: bool, what: &str) { wait(s, |s| s.ports.first().is_some_and(|p| p.open == open && p.trouble.as_deref().unwrap_or_default().contains(what) && p.trouble.is_none() == what.is_empty())); }
     fn dial(port: u16) -> std::net::TcpStream { let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(); s.set_read_timeout(Some(Duration::from_secs(10))).unwrap(); s }
     #[test]
