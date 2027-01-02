@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 pub const PORT: u16 = 8652;
-const MOST_HEAD: u64 = 16 << 10;
+pub const MOST_HEAD: u64 = 16 << 10;
 const MOST_BODY: usize = 1 << 20;
 const MOST_CALLS: usize = 16;
 /// Longer than anything the app lets a call take.
@@ -26,53 +26,65 @@ pub struct Call { pub method: String, pub path: String, pub body: Value, /// MCP
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Keys { pub api: Option<String>, pub ai: Option<String> }
 
-pub struct Server { pub port: u16, pub keys: Keys, stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>>, pub calls: mpsc::Receiver<Call> }
-impl Server {
-    /// `wake` runs whenever a call arrives.
-    pub fn start(port: u16, keys: &Keys, wake: impl Fn() + Send + Sync + 'static) -> Result<Server, String> {
-        if keys.api.iter().chain(&keys.ai).any(|t| t.len() < 16) { return Err("The API needs a token of at least 16 characters".into()); }
-        // A Mac can hold on to a port for a moment after the server that had it stops.
-        let mut tries = 0;
+/// A port on this computer that hands each connection to a thread of its own.
+pub struct Listener { pub port: u16, stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
+impl Listener {
+    /// Port 0 is any that's free. One in use is tried again `tries` times, and more than `most` connections at once are turned away.
+    pub fn start(port: u16, mut tries: u32, most: usize, handle: impl Fn(TcpStream, u16) + Send + Sync + 'static) -> std::io::Result<Listener> {
         let l = loop {
             match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 20 => { tries += 1; std::thread::sleep(Duration::from_millis(50)); }
-                l => break l,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries > 0 => { tries -= 1; std::thread::sleep(Duration::from_millis(50)); }
+                l => break l?,
             }
-        }.map_err(|e| format!("The API couldn't use port {port}. {e}"))?;
-        let port = l.local_addr().map_err(|e| e.to_string())?.port();
-        let ((tx, calls), stop) = (mpsc::channel(), Arc::new(AtomicBool::new(false)));
-        let (ended, key, wake, open) = (stop.clone(), keys.clone(), Arc::new(wake), Arc::new(AtomicUsize::new(0)));
+        };
+        let port = l.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ended, handle, open) = (stop.clone(), Arc::new(handle), Arc::new(AtomicUsize::new(0)));
         let thread = std::thread::spawn(move || for s in l.incoming() {
             if ended.load(Ordering::SeqCst) { return; }
             let Ok(s) = s else { std::thread::sleep(Duration::from_millis(50)); continue };
-            if open.fetch_add(1, Ordering::SeqCst) >= MOST_CALLS { open.fetch_sub(1, Ordering::SeqCst); continue; }
-            let (tx, key, wake, open) = (tx.clone(), key.clone(), wake.clone(), open.clone());
+            if open.fetch_add(1, Ordering::SeqCst) >= most { open.fetch_sub(1, Ordering::SeqCst); continue; }
+            let (handle, open) = (handle.clone(), open.clone());
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-                let a = match request(&s, &key, port) {
-                    Err(a) => a,
-                    Ok((method, path, body, mcp)) => {
-                        let (reply, answer) = mpsc::channel();
-                        let _ = tx.send(Call { method, path, body, mcp, reply });
-                        wake();
-                        answer.recv_timeout(PATIENCE).unwrap_or_else(|_| Answer::error(503, "Halyard stopped before answering"))
-                    }
-                };
-                let _ = respond(&s, a);
+                handle(s, port);
                 open.fetch_sub(1, Ordering::SeqCst);
             });
         });
-        Ok(Server { port, keys: keys.clone(), stop, thread: Some(thread), calls })
+        Ok(Listener { port, stop, thread: Some(thread) })
     }
 }
-impl Drop for Server {
-    /// Wait until the port is free, because the API may be starting again on it.
+impl Drop for Listener {
+    /// Wait until the port is free, because it may be used again at once.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         // The connection wakes the thread up to see that it should stop.
         let woken = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, self.port).into(), Duration::from_millis(200)).is_ok();
         if let Some(t) = self.thread.take().filter(|_| woken) { let _ = t.join(); }
+    }
+}
+
+pub struct Server { pub port: u16, pub keys: Keys, _at: Listener, pub calls: mpsc::Receiver<Call> }
+impl Server {
+    /// `wake` runs whenever a call arrives.
+    pub fn start(port: u16, keys: &Keys, wake: impl Fn() + Send + Sync + 'static) -> Result<Server, String> {
+        if keys.api.iter().chain(&keys.ai).any(|t| t.len() < 16) { return Err("The API needs a token of at least 16 characters".into()); }
+        let ((tx, calls), key) = (mpsc::channel(), keys.clone());
+        // A Mac can hold on to a port for a moment after the server that had it stops.
+        let at = Listener::start(port, 20, MOST_CALLS, move |s, port| {
+            let a = match request(&s, &key, port) {
+                Err(a) => a,
+                Ok((method, path, body, mcp)) => {
+                    let (reply, answer) = mpsc::channel();
+                    let _ = tx.send(Call { method, path, body, mcp, reply });
+                    wake();
+                    answer.recv_timeout(PATIENCE).unwrap_or_else(|_| Answer::error(503, "Halyard stopped before answering"))
+                }
+            };
+            let _ = respond(&s, a);
+        }).map_err(|e| format!("The API couldn't use port {port}. {e}"))?;
+        Ok(Server { port: at.port, keys: keys.clone(), _at: at, calls })
     }
 }
 
@@ -83,7 +95,7 @@ pub fn token() -> Result<String, String> {
     Ok(b.iter().map(|b| format!("{b:02x}")).collect())
 }
 /// Compare without giving away how much matched.
-fn same(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |n, (a, b)| n | (a ^ b)) == 0 }
+pub fn same(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |n, (a, b)| n | (a ^ b)) == 0 }
 
 type Request = (String, String, Value, [Option<String>; 3]);
 fn request(s: &TcpStream, keys: &Keys, port: u16) -> Result<Request, Answer> {

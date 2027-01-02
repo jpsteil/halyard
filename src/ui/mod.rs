@@ -1,5 +1,6 @@
 //! Application shell: systems sidebar, tabs and the system editor.
 mod ai;
+mod console;
 mod grid;
 mod hosts;
 mod icons;
@@ -83,7 +84,8 @@ pub struct App { cfg: Config, /// How opening the manual went.
     quitting: bool,
     /// The theme on show, which may be a system's own.
     themed: String,
-    remote: remote::Remote, updates: updates::Updates,
+    remote: remote::Remote, updates: updates::Updates, consoles: console::Consoles, /// One couldn't start, so it isn't tried again by itself.
+    consoles_failed: bool,
     /// The message on show and when it appeared.
     shown: Option<(String, Instant)> }
 
@@ -106,7 +108,7 @@ impl App {
             Config::load().unwrap_or_else(|e| { message = Some(format!("Settings weren't loaded. {e}")); Config { temporary: true, ..Default::default() } })
         };
         theme::install(ctx, &cfg.theme);
-        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, opening: None, next: 0, shared: Shared::default(), editor: None, prefs: None, message, leaving: None, another: None, quitting: false, themed: String::new(), remote: Default::default(), updates: Default::default(), shown: None };
+        let mut app = App { open: (cfg.systems.len() == 1).then_some(0), cfg, tabs: vec![], active: 0, opening: None, next: 0, shared: Shared::default(), consoles: Default::default(), consoles_failed: false, editor: None, prefs: None, message, leaving: None, another: None, quitting: false, themed: String::new(), remote: Default::default(), updates: Default::default(), shown: None };
         if !sets { return app; }
         for i in 0..app.cfg.sets.len() { if app.cfg.sets[i].start { app.open_set(i, ctx); } }
         app
@@ -292,6 +294,7 @@ impl App {
         }
         if let Some(g) = self.shared.get(s) { g.secret().forget(); }
         self.shared.forget(s);
+        self.consoles.stop(s);
     }
     /// Share a sign-on made in one tab with the system's other tabs.
     fn share(&mut self) {
@@ -376,6 +379,7 @@ impl App {
                 let r = theme::row(ui, &[theme::col("5250", 1.0)], false, false);
                 if self.opens(&r) { self.pick(&s, None, &ctx); }
                 for (tool, name) in TOOLS { let r = theme::row(ui, &[theme::col(name, 1.0)], false, false); if self.opens(&r) { self.pick(&s, Some(tool), &ctx); } }
+                if !self.consoles.unfit(&s) { let r = theme::row(ui, &[theme::col("Web console", 1.0)], false, false).on_hover_text("Opens in your browser"); if self.opens(&r) { self.open_console(&s, &ctx); } }
                 if let Some(g) = self.shared.get(&s) {
                     let who = format!("Signed on: {}", g.user.to_uppercase());
                     let r = theme::row(ui, &[Col { color: Some(p.dim), ..theme::col(&who, 1.0) }], false, false).on_hover_text("Sign off or use another user");
@@ -803,6 +807,13 @@ mod tests {
             let mut r = Rig::new();
             r.sign_on(tool);
             r
+        }
+        /// Type the password in the tab that asks for it.
+        fn sign_in(&mut self, tab: usize) {
+            for _ in 0..3 { self.step(vec![]); }
+            self.step(vec![Event::Text("secret".into())]);
+            self.key(Key::Enter);
+            self.until("signed on", |a| matches!(&a.tabs[tab].view, View::Sql(t) if t.connected()));
         }
         fn sign_on(&mut self, tool: Tool) {
             let r = self;
@@ -2054,6 +2065,46 @@ mod tests {
         r.step(vec![Event::Text("size".into())]);
         r.key(Key::Enter);
         r.until("the shell has the keyboard", |a| matches!(&a.tabs[0].view, View::Ssh(t) if t.text().contains(" columns")));
+    }
+    #[test]
+    fn a_system_has_a_web_console() {
+        let mut r = Rig::new();
+        r.step(vec![]);
+        let s = r.app.cfg.systems[0].clone();
+        // It needs a sign-on, and opens by itself after that.
+        r.click("Web console");
+        assert!(r.app.consoles.of(&s).is_none() && r.app.tabs.len() == 1);
+        assert!(r.app.shown.as_ref().is_some_and(|m| m.0.contains("Sign on")));
+        r.sign_in(0);
+        r.until("the console starts", |a| a.consoles.of(&a.cfg.systems[0]).is_some());
+        let port = r.app.consoles.of(&s).unwrap().port();
+        assert_eq!(r.app.cfg.systems[0].web_port, port);
+        let get = |path: &str| { use std::io::{Read, Write}; let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?; write!(c, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").ok()?; let mut o = String::new(); c.read_to_string(&mut o).ok()?; Some(o) };
+        assert!(get("/system.json").unwrap().contains(&format!("\"name\":\"{}\"", s.title())));
+        // It wears the system's theme, and follows it.
+        r.app.cfg.systems[0].theme = "Light".into();
+        r.step(vec![]);
+        assert!(get("/theme.css").unwrap().contains("--bg:#f7f8f8;"));
+        // Clicking again opens the same one.
+        r.click("Web console");
+        assert_eq!(r.app.consoles.of(&s).unwrap().port(), port);
+        let ctx = r.o.ctx.clone();
+        r.app.sign_off(&s, &ctx);
+        r.step(vec![]);
+        assert!(r.app.consoles.of(&s).is_none());
+    }
+    #[test]
+    fn only_ibm_i_has_a_web_console() {
+        let mut r = Rig::new();
+        // Something that answers on the same ports but is not IBM i.
+        r.app.cfg.systems[0].ports = Some(crate::demo::another().unwrap().ports);
+        r.step(vec![]);
+        r.click("Web console");
+        r.sign_in(0);
+        r.until("it says why not", |a| a.shown.as_ref().is_some_and(|m| m.0.contains("only for IBM i")));
+        let s = r.app.cfg.systems[0].clone();
+        assert!(r.app.consoles.of(&s).is_none() && r.app.consoles.unfit(&s) && r.app.cfg.systems[0].web_port == 0);
+        assert!(!r.o.shows("Web console"));
     }
     #[test]
     fn a_tool_that_is_open_can_be_gone_back_to() {

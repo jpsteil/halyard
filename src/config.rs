@@ -35,11 +35,13 @@ pub struct System {
     pub keep_password: bool,
     /// Ports of the system that SSH brings to this computer.
     pub forwards: Vec<Forward>,
+    /// The port of its web console, once it has been opened. Kept, as the browser remembers things by it.
+    pub web_port: u16,
     #[serde(skip)]
     pub ports: Option<Ports>,
 }
 impl Default for System {
-    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, keyboard: String::new(), sign_on: false, production: false, pin: String::new(), level: None, theme: String::new(), look: None, dot: None, ai: vec![], ai_folders: vec![], ssh_port: 0, ssh_key: String::new(), keep_password: false, forwards: vec![], ports: None } }
+    fn default() -> Self { System { name: String::new(), host: String::new(), port: 992, tls: true, user: String::new(), device: String::new(), wide: true, keyboard: String::new(), sign_on: false, production: false, pin: String::new(), level: None, theme: String::new(), look: None, dot: None, ai: vec![], ai_folders: vec![], ssh_port: 0, ssh_key: String::new(), keep_password: false, forwards: vec![], web_port: 0, ports: None } }
 }
 impl System {
     pub fn title(&self) -> &str { if self.name.is_empty() { &self.host } else { &self.name } }

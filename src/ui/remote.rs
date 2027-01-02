@@ -55,6 +55,7 @@ impl App {
         for t in &mut self.tabs { if let View::Terminal(v) = &mut t.view { v.tick(ctx); } }
         self.settle(ctx);
         self.rest();
+        self.tend_consoles(ctx);
     }
     pub(super) fn terminal(&mut self, id: u64) -> Option<&mut Terminal> { self.tabs.iter_mut().find(|t| t.id == id).and_then(|t| match &mut t.view { View::Terminal(v) => Some(&mut **v), _ => None }) }
     /// Take the API's settings from the command line instead.

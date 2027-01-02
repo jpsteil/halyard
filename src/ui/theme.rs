@@ -15,6 +15,10 @@ pub const DARK: Palette = Palette { dark: true, bg: c(0x151B22), side: c(0x10151
 pub const LIGHT: Palette = Palette { dark: false, bg: c(0xF7F8F8), side: c(0xECEFF1), raised: c(0xFFFFFF), line: c(0xD3DADF), text: c(0x1B2730), dim: c(0x5A6974),
     accent: c(0xB94E12), on_accent: c(0xFFFFFF), good: c(0x1E7A4C), bad: c(0xB8322A), screen: c(0xFDFDFC), input: c(0xEDF1F4) };
 
+pub const SANS: &[u8] = include_bytes!("../../assets/FiraSans-Regular.otf");
+pub const MEDIUM: &[u8] = include_bytes!("../../assets/FiraSans-Medium.otf");
+pub const MONO: &[u8] = include_bytes!("../../assets/FiraMono-Regular.otf");
+
 /// Every theme in menu order. "System" follows the desktop.
 pub const THEMES: [&str; 9] = ["System", "Light", "Dark", "Slate", "Lagoon", "Forest", "Plum", "Mocha", "Graphite"];
 /// The tinted themes, with Mailbench's colours: surface, panel, line, accent text, text and muted text.
@@ -46,6 +50,13 @@ pub fn apply(ctx: &Context, theme: &str) {
 }
 
 impl Palette {
+    /// The same colours for the web console.
+    pub fn css(&self, dot: Color32) -> String {
+        let warn = if self.dark { c(0xE5B95C) } else { c(0x8A5A00) };
+        let all = [("bg", self.bg), ("side", self.side), ("raised", self.raised), ("line", self.line), ("text", self.text), ("dim", self.dim), ("accent", self.accent), ("on-accent", self.on_accent), ("good", self.good), ("bad", self.bad), ("warn", warn), ("input", self.input), ("dot", dot)];
+        let v: String = all.iter().map(|(n, c)| format!("--{n}:#{:02x}{:02x}{:02x};", c.r(), c.g(), c.b())).collect();
+        format!(":root{{--scheme:{};{v}}}", if self.dark { "dark" } else { "light" })
+    }
     pub fn host(&self, col: Color) -> Color32 {
         let (d, l) = match col {
             Color::Green => (0x7FD4A0, 0x1B6B43), Color::White => (0xF4F6F7, 0x0F1A22), Color::Red => (0xFF8478, 0xB3261E),
@@ -93,8 +104,8 @@ pub fn tube(p: &Palette, t: &crate::config::Look) -> Tube {
 
 pub fn install(ctx: &Context, theme: &str) {
     let mut f = FontDefinitions::default();
-    for (n, b) in [("sans", &include_bytes!("../../assets/FiraSans-Regular.otf")[..]), ("medium", &include_bytes!("../../assets/FiraSans-Medium.otf")[..]),
-        ("mono", &include_bytes!("../../assets/FiraMono-Regular.otf")[..])] {
+    for (n, b) in [("sans", SANS), ("medium", MEDIUM),
+        ("mono", MONO)] {
         f.font_data.insert(n.into(), Arc::new(FontData::from_static(b)));
     }
     f.families.entry(FontFamily::Proportional).or_default().insert(0, "sans".into());

@@ -4,12 +4,12 @@ use super::database::{Database, Failure, Kind, Outcome};
 use super::spool::Spooled;
 
 /// An object name: up to ten characters, starting with a letter.
-pub(super) fn name(s: &str, what: &str) -> Result<String, String> {
+pub fn name(s: &str, what: &str) -> Result<String, String> {
     let s = s.trim().to_uppercase();
     let ok = (1..=10).contains(&s.chars().count()) && !s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '_' | '.')) && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '#' | '@' | '$' | '_' | '.'));
     if ok { Ok(s) } else { Err(format!("\"{s}\" isn't a valid {what}")) }
 }
-pub(super) fn quoted(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+pub fn quoted(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 /// The SQL that runs a command.
 pub fn sql(cl: &str) -> String { format!("CALL QSYS2.QCMDEXC({})", quoted(cl)) }
 pub fn run(d: &mut Database, cl: &str) -> Result<(), Failure> { d.run(&sql(cl), Kind::Call, 0, 0).map(|_| ()) }

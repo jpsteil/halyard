@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Halyard web console</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/theme.css">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the page</a>
+<aside id="side" aria-label="Console">
+  <a id="system" href="#/"><svg viewBox="62 40 140 172" width="24" height="29" role="img" aria-label="Halyard"><path class="pole" d="M74 52V200M126 200H190"/><path class="flag" d="M96 56 L190 101 L96 146Z"/></svg><span id="system-name">Web console</span></a>
+  <nav id="nav" aria-label="Areas"></nav>
+</aside>
+<div id="shade" hidden></div>
+<header id="top">
+  <button id="menu" class="plain" aria-label="Menu" aria-expanded="false">Menu</button>
+  <form id="line" role="search" autocomplete="off">
+    <label for="command" aria-hidden="true">===&gt;</label>
+    <input id="command" type="text" role="combobox" aria-expanded="false" aria-controls="found" aria-autocomplete="list" aria-label="Type a command or search" placeholder="Type a command or search" spellcheck="false" autocapitalize="off">
+    <kbd>F4</kbd>
+    <div id="found" role="listbox" hidden></div>
+  </form>
+  <span id="who"><span id="production" hidden>Production</span><span class="dot"></span><span id="user"></span></span>
+</header>
+<main id="main" tabindex="-1"></main>
+<div id="popup"></div>
+<div id="toast" role="status"></div>
+<noscript>The web console needs JavaScript.</noscript>
+</body>
+</html>

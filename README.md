@@ -17,6 +17,7 @@ The user manual is `docs/manual.pdf`, which the Manual button at the top right o
 - **SQL**: run the statement at the cursor, the selection or a whole script, with paging, total counts and cancel. Sort, resize, search and copy results, view one row as a record, and save as Excel, CSV, JSON or PDF. Fields, Statistics (times, indexes) and Log tabs, plus saved queries. Sorting, searching and saving cover the rows loaded; tick Show all to load up to 100,000.
 
   Browse schemas, tables and columns, fill in `:name` or `?` when a query runs, and edit cells of a simple one-table query.
+- **Web console**: pages in your browser to run the system from: jobs, messages, printing, libraries, security and more, 64 of them with live lists, and IBM's commands with the system's own prompts and defaults. Each system gets its own address on this computer. For IBM i only.
 - **Everywhere**: nine themes, which Preferences can set for one system, a coloured dot on each tab that is connected, tabs you can drag into any order and that take the name of the member or file open in them, an option to open tabs, files and members with a double click, and session sets that open a group of tabs together, from the sidebar or when Halyard starts. The window reopens where you left it, at the same size.
 - **New versions**: at the start, and daily while open, Halyard asks GitHub for the list of releases and offers a newer one with a button. It downloads the installer for this computer, checks it against the SHA-256 GitHub gives, and leaves installing to you. Preferences, Updates turns this off. `--demo` and `--headless` never ask.
 
@@ -95,6 +96,13 @@ Preferences, AI tools lets an AI tool on this computer write and compile source 
 
 A system is closed to AI tools until its settings name libraries they may change or IFS folders they may use, and always if it is marked as production. They write and compile only in those libraries, and read and write files only in those folders. SQL that changes something, CL and shell commands, copying files to or from this computer, compile commands of their own and 5250 sessions are shown to you first. Shell commands run through QSH and need no SSH. AI tools can read whatever source and data your profile can, and a program or command you allow to run can do whatever your profile can, so use a limited user profile for them.
 
+### Web console
+Web console, under a system in the sidebar, opens its pages in your browser once you're signed on. Each system has a port from 8660 up, on 127.0.0.1 only. Halyard opens the browser with a code that works once, and nothing about the system is given out without it. Access ends when you sign off or close Halyard.
+
+A command's prompts come from the system (QCDRCMDD) and its lists from IBM's SQL services, so older releases may lack some. Commands run through QCMDEXC in a job with no display: what they print is shown in the page, and ones that need a 5250 screen don't run there. Ones that delete or end something are asked about first. Actions you aren't authorized to are greyed out where Halyard can tell, and it says so when something belongs to another user. Users with limited capability (LMTCPB) can run only the commands that allow them.
+
+Not there yet: help for each field, the present values in change commands, and 5250 screens in the page.
+
 ### Without a window
 `halyard --headless` serves the same API with no window or display. It uses the saved settings without changing them; `HALYARD_TOKEN` and `--port` replace the token and port. To play one macro and stop:
 
@@ -103,7 +111,7 @@ A system is closed to AI tools until its settings name libraries they may change
 `--hidden` reads what the macro's hidden steps type, one value to a line. The exit code is 0 only if the macro finished.
 
 ## Ports
-Terminal 992 (TLS) or 23. SSH 22 or the port in the system's settings. Host servers 9471 (SQL), 9473, 9474, 9476 (TLS) or 8471 (SQL), 8473, 8474, 8476.
+On this computer: the web console from 8660, the REST API and AI tools on theirs. On the system: terminal 992 (TLS) or 23. SSH 22 or the port in the system's settings. Host servers 9471 (SQL), 9473, 9474, 9476 (TLS) or 8471 (SQL), 8473, 8474, 8476.
 
 ## Security
 Sign on once per system: SPOOL files, Files, Source and SQL share it until you sign off or close Halyard. So does SSH, if you let Halyard keep the password itself in memory, which SSH needs. A refused password is never retried. Terminals still ask, on the system's own sign-on screen, unless you choose Sign on to terminals from Halyard in the system's settings. The system decides whether to allow that (QRMTSIGN); one set to \*REJECT refuses the terminal, so leave it off there. A password typed on the system's own screen is never picked up. Passwords are held in memory only: once a system has said how it wants them scrambled, Halyard keeps just that scrambled form, and wipes it when the last tab using it is done. Someone who stole that form could still sign on with it. If a system later asks for a weaker password level, Halyard asks you before sending any form of your password. Macros hold the other text you typed while recording. Settings, with macros and the tokens for the API and AI tools, live in `~/.config/halyard/config.json` (`%APPDATA%\Halyard` on Windows), the window's place in `window.ron`, saved queries in `queries.json` and the last 500 statements per system in `sql-log.json` beside it. The log holds the full SQL text, including any values typed in it. On Linux these files are readable only by you; on Windows they rely on your user profile being private. Self-signed certificates are refused until you accept their fingerprint.
@@ -142,7 +150,7 @@ The first makes `dist/halyard_VERSION_amd64.deb`, which needs this computer's ve
 
 ## Releases
 
-GitHub builds the installers for all three systems and the Windows zip, and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.15`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
+GitHub builds the installers for all three systems and the Windows zip, and checks that each one starts: see `.github/workflows/build.yml`. To release, set the version in `Cargo.toml`, push it, then push a matching tag such as `v0.1.16`. When everything passes, the installers are in a draft on the Releases page, ready for notes and publishing. Pushing a branch whose name starts with `build` does the same without a release.
 
 Halyard's own update check finds a release once it's published, pre-releases included. It goes by the tag and the names of the installers and the zip, so keep them in the form they have now. On Windows it offers the zip to a copy without the installer's `uninstall.exe` beside it. `cargo test --lib asks_github -- --ignored` tries the check for real.
 

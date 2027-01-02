@@ -242,6 +242,50 @@ Before a DROP or TRUNCATE, an UPDATE or DELETE without WHERE, and before QCMDEXC
 
 Mark a system as **Production system** in its Settings to have it ask before every UPDATE, DELETE, MERGE and ALTER too. SQL tabs there start with Auto-commit off.
 
+## Web console
+
+The web console runs the system from your browser: jobs, messages, printing, libraries, users, backups, the network and more. It's new and will grow.
+
+It works with IBM i only. On other systems that Halyard can sign on to, it isn't offered.
+
+### Opening it
+
+Click **Web console** under a system in the sidebar. If you aren't signed on yet, sign on in the tab that opens, and the console follows by itself.
+
+Always open it from Halyard. An address you saved or typed doesn't let a new browser in. When you sign off or close Halyard, its pages stop working.
+
+### Finding your way
+
+Areas are on the left, and each has pages. Some pages show a live list, and every page has a **Commands** tab with the commands for that subject. **Pin** keeps a page at the top of the sidebar.
+
+Type a command at the top, such as `WRKACTJOB`, or words for what you want to do, such as "delete library". Press Enter to open what you chose.
+
+In a list, click a row to see its details and what you can do with it. Tick several rows to run one command for all of them. Lists show what was there when you opened them: **Refresh** asks again. A few need to know something first, such as a library.
+
+### Running a command
+
+Every command opens with the system's own prompts and defaults. F10 shows the additional parameters and F11 the keywords. The command itself is shown below as you fill it in, so you can copy it.
+
+- **Run** runs it now. Its messages and anything it prints show in the page.
+- **Submit as a job** runs it in batch.
+- **Stop** asks the system to end a command that's still running.
+
+What a display command prints is deleted from the system after you've seen it, unless you choose OUTPUT(\*PRINT).
+
+Commands that need a 5250 screen don't run here. Copy them and use a terminal.
+
+### Before it does harm
+
+Halyard asks first when a command deletes or ends something. If the object belongs to someone else, it says whose it is.
+
+An action you aren't authorized to is greyed out. Halyard can't always tell beforehand, for example when your authority comes from a group. Then the system decides when the command runs.
+
+If your user profile has limited capability, only the commands that allow it will run.
+
+### What it doesn't do yet
+
+There's no help for each field: **IBM manual** opens IBM's page for the command. Change commands show \*SAME rather than the present value. Lists that need a newer release than yours show the system's error.
+
 ## Preferences and session sets
 **Preferences, Appearance** has nine themes, for every system or just one. If you open things by accident, turn on **Double-click to open** there. It covers tabs and session sets in the sidebar, SPOOL files, folders, files, libraries, source files and members. One click then only marks the row. Buttons and menus still take one click.
 

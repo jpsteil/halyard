@@ -87,12 +87,16 @@ impl Offscreen {
         d.clear();
         self.last = Some((std::mem::take(&mut o.shapes), o.pixels_per_point));
     }
+    #[cfg(test)]
+    fn seek(&self, text: &str) -> Option<Pos2> {
+        fn look(s: &Shape, text: &str) -> Option<Pos2> { match s { Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()), Shape::Vec(v) => v.iter().rev().find_map(|s| look(s, text)), _ => None } }
+        self.last.iter().flat_map(|l| l.0.iter().rev()).find_map(|c| look(&c.shape, text))
+    }
+    #[cfg(test)]
+    pub fn shows(&self, text: &str) -> bool { self.seek(text).is_some() }
     /// The middle of the topmost text that reads exactly this.
     #[cfg(test)]
-    pub fn find(&self, text: &str) -> Pos2 {
-        fn look(s: &Shape, text: &str) -> Option<Pos2> { match s { Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()), Shape::Vec(v) => v.iter().rev().find_map(|s| look(s, text)), _ => None } }
-        self.last.iter().flat_map(|l| l.0.iter().rev()).find_map(|c| look(&c.shape, text)).unwrap_or_else(|| panic!("{text} isn't on show"))
-    }
+    pub fn find(&self, text: &str) -> Pos2 { self.seek(text).unwrap_or_else(|| panic!("{text} isn't on show")) }
     /// The last frame as a PNG file.
     pub fn png(&self) -> Result<Vec<u8>, String> {
         use eframe::icon_data::IconDataExt;

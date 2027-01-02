@@ -29,7 +29,7 @@ pub fn restart(ports: &Ports) -> usize {
     *open = left;
     let n = gone.iter().filter(|(_, s)| s.shutdown(std::net::Shutdown::Both).is_ok()).count();
     // On a busy computer the other end can take a moment to hear of it.
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::thread::sleep(std::time::Duration::from_millis(150));
     n
 }
 /// A port for a test to listen on later. Systems hand out higher ones by themselves, to other
@@ -87,6 +87,12 @@ fn asked(s: &mut TcpStream) -> Option<Packet> {
     Some(r)
 }
 
+/// Something that isn't IBM i but speaks its protocols.
+#[cfg(test)]
+pub fn another() -> std::io::Result<Demo> { let d = start()?; Ok(Demo { ports: Ports { database: serve(|s| { OTHER.set(true); database(s) })?, ..d.ports }, ..d }) }
+/// One whose user has limited capability.
+#[cfg(test)]
+pub fn limited() -> std::io::Result<Demo> { let d = start()?; Ok(Demo { ports: Ports { database: serve(|s| { LIMITED.set(true); database(s) })?, ..d.ports }, ..d }) }
 pub fn start() -> std::io::Result<Demo> {
     Ok(Demo { telnet: serve(terminal)?, ssh: serve(shell)?, ports: Ports { signon: serve(sign_on)?, file: serve(files)?, print: serve(print)?, database: serve(database)? } })
 }
@@ -660,6 +666,7 @@ fn keyed(sql: &str) -> Option<u32> {
 enum Plan { Refuse(i32, &'static str, String), Rows(Table), Change(u32), Results(Vec<Table>) }
 fn plan(sql: &str, answered: &mut Vec<String>) -> Plan {
     use crate::sql;
+    if let Some(p) = console(sql) { return p; }
     if let Some(c) = sql.strip_prefix("CALL QSYS2.QCMDEXC('").and_then(|c| c.strip_suffix("')")) { return command(&c.replace("''", "'"), answered); }
     if let Some(p) = compiling(sql).or_else(|| source(sql)) { return p; }
     if sql.contains("QSYS2.MESSAGE_QUEUE_INFO") { return Plan::Rows(inquiries(answered)); }
@@ -696,10 +703,62 @@ pub fn example() -> crate::ui::macros::Macro {
     Macro { name: "Show orders".into(), steps: vec![Screen("Sign On".into()), Type("DEMO".into()), key("tab"), Hidden, key("enter"), Screen("DEMOMENU Demo Main Menu".into()), Type("1".into()), key("enter"), Screen("Work with Orders".into())] }
 }
 
+thread_local! {
+    /// What this connection's commands left: lines printed, and messages.
+    static PRINTED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(vec![]) };
+    static LOG: std::cell::RefCell<Vec<[String; 5]>> = const { std::cell::RefCell::new(vec![]) };
+    /// Whether it isn't IBM i.
+    static OTHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether its user has limited capability.
+    static LIMITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// The web console's questions.
+fn console(sql: &str) -> Option<Plan> {
+    let table = |rows: Vec<Vec<String>>, n: usize| Plan::Rows(Table { fields: (0..n).map(|_| ("X", 449, 502, 0, 0, 37)).collect(), rows: rows.iter().map(|r| r.iter().map(|s| vary(s, 502)).collect()).collect() });
+    if sql.contains("SYSIBMADM.ENV_SYS_INFO") { return Some(if OTHER.get() { Plan::Refuse(-204, "42704", "ENV_SYS_INFO in SYSIBMADM type *FILE not found.".into()) } else { table(vec![vec!["IBM i".into()]], 1) }); }
+    if sql.contains("MAX(ORDINAL_POSITION), 0) FROM") { return Some(table(vec![vec![LOG.with_borrow(Vec::len).to_string()]], 1)); }
+    if sql.contains("MAX(ORDINAL_POSITION)") { return Some(table(vec![vec![LOG.with_borrow(Vec::len).to_string(), "2026-12-28-09.30.00.000000".into()]], 2)); }
+    if let Some((_, from)) = sql.split_once("WHERE ORDINAL_POSITION > ").filter(|_| sql.starts_with("SELECT ORDINAL_POSITION,")) { let n: usize = from.split(' ').next()?.parse().ok()?; return Some(table(LOG.with_borrow(|l| l.iter().enumerate().skip(n).map(|(i, m)| vec![(i + 1).to_string(), m[0].clone()]).collect()), 2)); }
+    if sql.starts_with("SELECT LIMIT_CAPABILITIES") { return Some(table(vec![vec![if LIMITED.get() { "*YES" } else { "*NO" }.into()]], 1)); }
+    if sql.starts_with("SELECT ALLOW_LIMITED_USER") { return Some(table(vec![vec![if sql.contains("'DSPLIBL'") { "YES" } else { "NO" }.into()]], 1)); }
+    if sql.starts_with("SELECT OBJOWNER FROM") { return Some(table(vec![vec![if sql.contains("'APPLIB'") { "OPERATOR" } else if sql.contains("'SHARED'") { "MGARCIA" } else { "DEMO" }.into()]], 1)); }
+    if sql.starts_with("SELECT COALESCE(SPECIAL_AUTHORITIES") { return Some(table(vec![vec!["*SPLCTL".into(), "*NONE".into()]], 2)); }
+    if let Some((_, from)) = sql.split_once("WHERE ORDINAL_POSITION > ") { let n = from.split(' ').next()?.parse().ok()?; return Some(table(LOG.with_borrow(|l| l.iter().skip(n).map(|m| m.to_vec()).collect()), 5)); }
+    if sql.starts_with("SELECT SPOOLED_DATA FROM") { return Some(table(PRINTED.with_borrow(|p| p.iter().map(|l| vec![l.to_string()]).collect()), 1)); }
+    if sql.contains("STARTING_TIMESTAMP => TIMESTAMP(") { return Some(table(if PRINTED.with_borrow(Vec::is_empty) { vec![] } else { vec![["QPRTLIBL", "123456/DEMO/QPRTJOB", "12", "1"].map(String::from).to_vec()] }, 4)); }
+    let (name, columns) = crate::live::which(sql)?;
+    let part = include_str!("demo-lists.txt").split("@ ").find(|p| p.lines().next() == Some(name));
+    Some(table(part.map(|p| p.lines().skip(1).map(|l| l.split('|').map(String::from).collect()).collect()).unwrap_or_default(), columns))
+}
+/// The commands that only the web console runs.
+fn by_hand(cl: &str) -> Option<Plan> {
+    let say = |id: &str, text: String| { LOG.with_borrow_mut(|l| l.push([id.into(), "COMPLETION".into(), "0".into(), text, String::new()])); Some(Plan::Change(0)) };
+    if let Some(p) = cl.strip_prefix("CALL PGM(QSYS/QCDRCMDD) PARM('") {
+        let name = p.get(..10)?.trim();
+        let Some(xml) = include_str!("demo-commands.txt").lines().find(|l| l.contains(&format!("CmdName=\"{name}\""))) else { return Some(Plan::Refuse(-443, "38501", format!("Command {name} in library *LIBL not found."))) };
+        let hex = p.split_once("6140")?.1.get(20..)?.split('\'').next()?;
+        let path: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()).collect();
+        SHARED.lock().unwrap_or_else(|e| e.into_inner()).insert(crate::host::database::decode(&path, 37), Some(xml.as_bytes().to_vec()));
+        return Some(Plan::Change(0));
+    }
+    if cl.starts_with("CHKOBJ OBJ(") {
+        // Only its owner may delete this one.
+        if !cl.contains("/APPLIB)") || !cl.contains("*OBJEXIST") { return Some(Plan::Change(0)); }
+        LOG.with_borrow_mut(|l| l.push(["CPF9802".into(), "ESCAPE".into(), "40".into(), "Not authorized to object APPLIB in QSYS.".into(), String::new()]));
+        return Some(Plan::Refuse(-443, "38501", "Not authorized to object APPLIB in QSYS.".into()));
+    }
+    if cl == "DSPLIBL" { PRINTED.set(vec![" 5770SS1 V7R5M0  220415                    Library List                    12/28/26  09:30:00        Page    1", "   Library     Type       Device      Text Description", "   QSYS        SYS                    System Library", "   DEMOLIB     USR                    Things to try", "   QGPL        USR                    General Purpose Library"]); return Some(Plan::Change(0)); }
+    if cl.starts_with("DLTSPLF FILE(QPRTLIBL) ") { PRINTED.take(); return Some(Plan::Change(0)); }
+    let lib = |c: &str| cl.strip_prefix(c)?.strip_prefix(" LIB(")?.split(')').next().map(String::from);
+    if let Some(l) = lib("CRTLIB") { return say("CPC2102", format!("Library {l} created.")); }
+    if let Some(l) = lib("DLTLIB") { return say("CPC2110", format!("Library {l} deleted.")); }
+    None
+}
 /// The commands Halyard sends. A queue named NOWHERE exercises a refusal.
 fn command(cl: &str, answered: &mut Vec<String>) -> Plan {
     let part = |k: &str| cl.split_once(&format!(" {k}(")).and_then(|c| c.1.split_once(')')).map(|c| c.0.to_string());
     let refuse = |t: &str| Plan::Refuse(-443, "38501", t.into());
+    if let Some(p) = by_hand(cl) { return p; }
     if cl.starts_with("CHGSPLFA FILE(") && part("JOB").is_some_and(|j| j.split('/').count() == 3) && part("SPLNBR").is_some() {
         return if part("OUTQ").is_some_and(|q| q.ends_with("/NOWHERE")) { refuse("Output queue NOWHERE in library *LIBL not found.") } else { Plan::Change(0) };
     }
@@ -923,7 +982,7 @@ fn database(mut s: TcpStream) -> Option<()> {
                 slow = sql.to_uppercase().contains("SLOW");
                 (open, left, change) = (None, vec![], 0);
                 let on = |t: &str| crate::sql::may_change(&sql) && crate::sql::tables(&sql).first().is_some_and(|x| x.1 == t);
-                let plan = if manual && on("OLDFILE") { Plan::Refuse(-7008, "55019", "OLDFILE in DEMOLIB not valid for operation.".into()) } else if sql.contains("SYSTOOLS.SPOOLED_FILE_DATA") { search_spool(&sql, s.local_addr().ok()?.port()) } else { plan(&sql, &mut answered) };
+                let plan = if manual && on("OLDFILE") { Plan::Refuse(-7008, "55019", "OLDFILE in DEMOLIB not valid for operation.".into()) } else if sql.contains("SYSTOOLS.SPOOLED_FILE_DATA") && !sql.starts_with("SELECT SPOOLED_DATA") { search_spool(&sql, s.local_addr().ok()?.port()) } else { plan(&sql, &mut answered) };
                 if on("LEDGER") && matches!(plan, Plan::Change(1)) { if manual { ADDED.set(ADDED.get() + 1); } else { *ledger() += 1; } }
                 match plan {
                     Plan::Refuse(code, state, text) => { last = (code, state, text); reply(1, code).section(0x3807, &ca(state, 0, 0)) }
