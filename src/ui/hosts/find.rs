@@ -12,7 +12,7 @@ pub(super) struct Find { text: String, hits: Vec<Hit>, /// Which match was gone 
 /// More than this many matches help nobody.
 const MOST: usize = 10_000;
 
-fn hits(pages: &[String], want: &str) -> Vec<Hit> {
+pub(super) fn hits(pages: &[String], want: &str) -> Vec<Hit> {
     let plain = want.is_ascii();
     // Quick to rule out, as nearly every line of a long report is.
     let may = |l: &str| !plain || !l.is_ascii() || l.as_bytes().windows(want.len().max(1)).any(|w| w.eq_ignore_ascii_case(want.as_bytes()));
@@ -20,12 +20,13 @@ fn hits(pages: &[String], want: &str) -> Vec<Hit> {
     pages.iter().enumerate().flat_map(|(page, t)| t.lines().enumerate().filter(|(_, l)| may(l)).flat_map(move |(line, l)| crate::ui::sql::matches(l, want).into_iter().map(move |at| Hit { page, line, at }))).take(MOST).collect()
 }
 
+impl Find { pub(super) fn look_for(&mut self, text: String) { self.text = text; } }
 impl HostTab {
     /// Look again, in other pages or for other text.
     pub(super) fn look(&mut self) { self.find.hits = hits(&self.pages, &self.find.text); self.find.now = None; }
     fn go_to(&mut self, n: usize) { if let Some(h) = self.find.hits.get(n) { self.page = h.page; self.find.now = Some(n); self.find.jump = true; } }
     /// The next or previous match, starting over at the end. The first time, from the page on screen.
-    fn seek(&mut self, back: bool) {
+    pub(super) fn seek(&mut self, back: bool) {
         let v = &self.find.hits;
         let Some(last) = v.len().checked_sub(1) else { return };
         // Turning pages by hand moves the starting point too.

@@ -18,6 +18,8 @@ pub struct Spooled {
 }
 
 impl Spooled {
+    /// Whether it's text that `pages` can lay out.
+    pub fn readable(&self) -> bool { self.kind.is_empty() || self.kind == "*SCS" }
     /// Same spooled file, whatever its current status.
     pub fn same(&self, o: &Spooled) -> bool { (&self.name, self.number, &self.job, &self.user, &self.job_number, &self.date, &self.time) == (&o.name, o.number, &o.job, &o.user, &o.job_number, &o.date, &o.time) }
 }
@@ -201,7 +203,7 @@ impl Spool {
 
     /// The file as text pages, and whether it was too big to fetch whole.
     pub fn pages(&mut self, f: &Spooled) -> Result<(Vec<String>, bool)> {
-        if !f.kind.is_empty() && f.kind != "*SCS" { return Err(Error::Host(format!("Preview supports *SCS SPOOL files; this one is {}", f.kind))); }
+        if !f.readable() { return Err(Error::Host(format!("Preview supports *SCS SPOOL files; this one is {}", f.kind))); }
         const LIMIT: usize = 32 << 20;
         let d = self.data(f, LIMIT)?;
         let (p, cut) = scs::lay_out(&d, 256 << 20);

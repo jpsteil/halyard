@@ -1079,6 +1079,70 @@ mod tests {
         assert_eq!(r.host().working_with(), (None, vec!["DEMOLIB", "QGPL"]));
     }
     #[test]
+    fn spool_files_are_searched_inside() {
+        // The second suggestion in the search box.
+        let look = |r: &mut Rig, text: &str| { r.step(vec![Event::Text(text.into())]); r.step(vec![]); r.key(Key::ArrowDown); r.shot("spool-inside-suggestion"); r.key(Key::Enter); };
+        let over = |r: &mut Rig| r.until("the search ends", |a| matches!(&a.tabs[a.active].view, View::Host(h) if !h.waiting() && h.inside().is_some_and(|i| !i.0)));
+        let listed = |r: &mut Rig, name: &str| r.host().listed().contains(&name.to_string());
+        let mut r = Rig::tool(Tool::Spool);
+        r.click("Search SPOOL files");
+        // Only on second pages, and one of the three has none. A connection lost on the way is replaced.
+        crate::demo::cut(&r.app.cfg.systems[0].ports.unwrap(), 1);
+        look(&mut r, "a-00217");
+        over(&mut r);
+        r.step(vec![]);
+        r.shot("spool-inside");
+        assert_eq!(r.host().inside().unwrap(), (false, 3, 2, "Found in 2 files, of 3 searched.".into()));
+        assert!(listed(&mut r, "ORDERRPT") && listed(&mut r, "INVLIST") && !listed(&mut r, "QPJOBLOG"));
+        // It opens at what was found.
+        r.click("ORDERRPT");
+        r.idle();
+        assert_eq!(r.host().found(), (1, Some(0), 1));
+        r.shot("spool-inside-open");
+        // Without the tag everything is listed again.
+        let untag = |r: &mut Rig| { r.o.ctx.memory_mut(|m| m.request_focus(Id::unique("spool-search"))); r.step(vec![]); r.key(Key::Backspace); r.step(vec![]); r.step(vec![]); };
+        r.click("Close");
+        untag(&mut r);
+        assert!(listed(&mut r, "QPJOBLOG") && r.host().inside().is_none());
+        // Files that aren't text are left out, and it says so.
+        r.host().spool_files()[0].kind = "*AFPDS".into();
+        look(&mut r, "a-00217");
+        over(&mut r);
+        let said = r.host().inside().unwrap().3;
+        assert!(said.ends_with("of 3 searched. 1 isn't text, so it was skipped."), "{said}");
+        // More files to search wait to be asked for, and many take a yes.
+        r.click("Everyone");
+        r.idle();
+        r.step(vec![]);
+        assert_eq!(r.host().inside().unwrap().1, 3);
+        r.click("Search 1,501 more");
+        r.step(vec![]);
+        r.shot("spool-inside-many");
+        r.click("Cancel");
+        r.step(vec![]);
+        assert_eq!(r.host().inside().unwrap().1, 3);
+        r.click("Search 1,501 more");
+        r.step(vec![]);
+        r.click("Search them all");
+        r.until("something is found", |a| matches!(&a.tabs[a.active].view, View::Host(h) if h.inside().is_some_and(|i| i.2 > 3)));
+        r.shot("spool-inside-going");
+        // Stop keeps what was found.
+        r.click("Stop searching");
+        over(&mut r);
+        r.step(vec![]);
+        let (_, done, found, said) = r.host().inside().unwrap();
+        assert!(done < 1504 && found > 3 && said.starts_with("Stopped after"), "{said}");
+        assert_eq!(r.host().listed().len(), found);
+        r.shot("spool-inside-stopped");
+        // Turned down the first time, there's nothing to keep.
+        untag(&mut r);
+        look(&mut r, "a-00217");
+        r.step(vec![]);
+        r.click("Cancel");
+        r.step(vec![]);
+        assert!(r.host().inside().is_none() && r.host().listed().len() == 1504);
+    }
+    #[test]
     fn find_goes_through_every_page_of_a_spool_file() {
         let mut r = Rig::tool(Tool::Spool);
         r.click("ORDERRPT");

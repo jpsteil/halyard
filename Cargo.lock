@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "halyard"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "des",
  "eframe",

@@ -116,6 +116,10 @@ Lists your SPOOL files, or another user's. Click one to read it. From there you 
 
 **Find in this file** (Ctrl+F) looks through every page of the file that's open, in capitals or not. Enter or F3 goes to the next match, Shift+F3 to the one before. The words stay when you open another file, so you can check several in turn.
 
+To look for text inside all the files listed, type it in the search box above the list and choose **Search inside the files for** it from the suggestions. Only files that have it stay in the list, and each one opens at its first match. It becomes a tag in the box, so you can combine it with other filters. Remove the tag to see every file again.
+
+This can be slow, as the system has to send every file whole. Filter the list first, by job or queue for instance, to search fewer. Halyard asks before searching more than 100. You can read what's been found while it goes on, and **Stop searching** keeps what there is. If the list then shows files that weren't searched, a button offers to search those too. Files that aren't \*SCS text are skipped, and only the first 32 MB of a very large file is searched. Halyard says so when either happens.
+
 The **Messages** button shows printer messages waiting for an answer, from QSYSOPR and from queues named like the printers concerned. A message you answer stays on its queue.
 
 Changes and replies run CL commands (CHGSPLFA, SNDRPY) through the database server, so its port must be open too.

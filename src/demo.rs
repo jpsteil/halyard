@@ -466,7 +466,7 @@ fn print(mut s: TcpStream) -> Option<()> {
                     if !everyone && *user != "DEMO" { continue; }
                     if i % 50 == 49 { std::thread::sleep(std::time::Duration::from_millis(60)); }
                     let text = |id: u16, v: &str| (id, encode(v));
-                    let vals = [text(0x68, name), (0x69, 1u32.to_be_bytes().to_vec()), text(0x3B, job), text(0x3E, user), text(0x3C, "123456"), text(0x4A, "QPRINT"),
+                    let vals = [text(0x68, name), (0x69, if *name == "DAYEND" { i as u32 } else { 1 }.to_be_bytes().to_vec()), text(0x3B, job), text(0x3E, user), text(0x3C, "123456"), text(0x4A, "QPRINT"),
                         text(0x49, "QGPL"), text(0x6A, status), (0x6F, pages.to_be_bytes().to_vec()), text(0x30, "*STD"), text(0x22, "1261228"), text(0x6E, time), text(0x5A, "*SCS")];
                     let mut head = vec![0, vals.len() as u8, 0, 12];
                     let mut body = vec![];
@@ -482,7 +482,8 @@ fn print(mut s: TcpStream) -> Option<()> {
                 }
                 reply(0x14, true).send(&mut s).ok()?;
             }
-            0x02 => { open = pick()?; sent = false; reply(0, true).section(0x0C, &[0, 0, 0, 1]).send(&mut s).ok()? }
+            // Time enough to see a search of them all, and to stop it.
+            0x02 => { std::thread::sleep(std::time::Duration::from_millis(5)); open = pick()?; sent = false; reply(0, true).section(0x0C, &[0, 0, 0, 1]).send(&mut s).ok()? }
             0x03 if sent => reply(0x13, true).send(&mut s).ok()?,
             0x03 => { sent = true; let (name, job, pages, ..) = *list.get(open)?; reply(0, true).section(9, &report(name, job, pages)).send(&mut s).ok()? }
             a @ (0x06 | 0x07) => { list.get_mut(pick()?)?.3 = if a == 6 { "*HELD" } else { "*READY" }; reply(0, true).send(&mut s).ok()? }

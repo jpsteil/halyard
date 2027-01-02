@@ -7,17 +7,18 @@ use eframe::egui::{text::LayoutJob, *};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key { Any, File, Job, User, Queue, UserData, Form, Created, Status }
-const TYPED: [Key; 8] = [Key::Any, Key::File, Key::Job, Key::User, Key::Queue, Key::UserData, Key::Form, Key::Created];
+pub enum Key { Any, File, Job, User, Queue, UserData, Form, Created, Status, /// What the files have inside. The tab fetches them to find out.
+    Inside }
+const TYPED: [Key; 9] = [Key::Any, Key::Inside, Key::File, Key::Job, Key::User, Key::Queue, Key::UserData, Key::Form, Key::Created];
 const GROUPS: [Key; 8] = [Key::User, Key::Status, Key::Queue, Key::File, Key::Job, Key::UserData, Key::Form, Key::Created];
 
 impl Key {
     fn label(self) -> &'static str {
-        match self { Key::Any => "Anything", Key::File => "File", Key::Job => "Job", Key::User => "User", Key::Queue => "Queue", Key::UserData => "User data", Key::Form => "Form", Key::Created => "Created", Key::Status => "Status" }
+        match self { Key::Any => "Anything", Key::File => "File", Key::Job => "Job", Key::User => "User", Key::Queue => "Queue", Key::UserData => "User data", Key::Form => "Form", Key::Created => "Created", Key::Status => "Status", Key::Inside => "Contents" }
     }
     fn of(self, f: &Spooled) -> String {
         match self {
-            Key::Any => String::new(),
+            Key::Any | Key::Inside => String::new(),
             Key::File => f.name.clone(), Key::Job => f.job.clone(), Key::User => f.user.clone(), Key::Queue => format!("{}/{}", f.library, f.queue),
             Key::UserData => f.user_data.clone(), Key::Form => f.form.clone(), Key::Created => format!("{} {}", f.date, f.time), Key::Status => status_label(&f.status),
         }
@@ -27,6 +28,7 @@ impl Key {
         match self {
             Key::Any => [&f.name, &f.job, &f.queue, &f.user_data, &f.user].iter().any(|s| s.to_lowercase().contains(v)),
             Key::Status => self.of(f).to_lowercase() == v,
+            Key::Inside => true,
             _ => self.of(f).to_lowercase().contains(v),
         }
     }
@@ -47,13 +49,16 @@ pub enum Row { Group { label: String, files: usize, pages: u64, open: bool }, Fi
 
 /// What the search matches, worked out once per change.
 #[derive(Default)]
-pub struct Tally { pub rows: Vec<Row>, pub shown: usize, pub pages: u64, pub by_status: BTreeMap<String, usize>,
+pub struct Tally { pub rows: Vec<Row>, /// The files that match, also those in closed groups, whatever they have inside.
+    pub files: Vec<usize>, pub shown: usize, pub pages: u64, pub by_status: BTreeMap<String, usize>,
     /// Every status in the list, whatever is being searched for.
     pub statuses: BTreeSet<String> }
 impl Tally {
-    /// Status counts ignore the status tag, so choosing one status doesn't
+    #[cfg(test)]
+    fn of(files: &[Spooled], q: &Search) -> Tally { Tally::among(files, q, |_| true) }
+    /// Of these, list only the ones wanted. Status counts ignore the status tag, so choosing one status doesn't
     /// hide the others.
-    pub fn of(files: &[Spooled], q: &Search) -> Tally {
+    pub fn among(files: &[Spooled], q: &Search, wanted: impl Fn(&Spooled) -> bool) -> Tally {
         let text = q.text.trim().to_lowercase();
         let tags: Vec<(Key, Vec<String>)> = q.tags.iter().map(|t| (t.key, t.values.iter().map(|v| v.to_lowercase()).collect())).collect();
         let mut t = Tally::default();
@@ -64,8 +69,11 @@ impl Tally {
             if !text.is_empty() && !Key::Any.matches(f, &text) { continue; }
             let hit = |status: bool| tags.iter().filter(|t| (t.0 == Key::Status) == status).all(|(k, v)| v.iter().any(|v| k.matches(f, v)));
             if !hit(false) { continue; }
+            let (shown, wanted) = (hit(true), wanted(f));
+            if shown { t.files.push(i); }
+            if !wanted { continue; }
             *t.by_status.entry(status).or_default() += 1;
-            if !hit(true) { continue; }
+            if !shown { continue; }
             t.shown += 1;
             t.pages += f.pages as u64;
             match q.group {
@@ -88,11 +96,16 @@ impl Search {
     fn add(&mut self, key: Key, value: &str) {
         let v = value.trim().to_string();
         if v.is_empty() { return; }
+        // One at a time, as each takes a search of its own.
+        if key == Key::Inside { self.not_inside(); }
         match self.tags.iter_mut().find(|t| t.key == key) {
             Some(t) => if !t.values.iter().any(|x| x.eq_ignore_ascii_case(&v)) { t.values.push(v); },
             None => self.tags.push(Tag { key, values: vec![v] }),
         }
     }
+    /// The text to look for inside the files.
+    pub fn inside(&self) -> Option<&str> { self.tags.iter().find(|t| t.key == Key::Inside).map(|t| t.values[0].as_str()) }
+    pub fn not_inside(&mut self) { self.tags.retain(|t| t.key != Key::Inside); }
     fn has(&self, key: Key, v: &str) -> bool { self.tags.iter().any(|t| t.key == key && t.values.iter().any(|x| x == v)) }
     fn toggle(&mut self, key: Key, v: &str) {
         if !self.has(key, v) { return self.add(key, v); }
@@ -171,6 +184,7 @@ impl Search {
                     let part = |job: &mut LayoutJob, s: &str, font, color| job.append(s, 0.0, TextFormat::simple(font, color));
                     let (plain, strong) = (FontId::proportional(14.0), FontId::new(14.0, medium()));
                     if *k == Key::Any { part(&mut job, "Search everything for ", plain, p.dim); }
+                    else if *k == Key::Inside { part(&mut job, "Search ", plain.clone(), p.dim); part(&mut job, "inside the files", strong.clone(), p.text); part(&mut job, " for ", plain, p.dim); }
                     else if *k == Key::Status { part(&mut job, "Status", strong.clone(), p.text); part(&mut job, " is ", plain, p.dim); }
                     else { part(&mut job, "Search ", plain.clone(), p.dim); part(&mut job, k.label(), strong.clone(), p.text); part(&mut job, " for ", plain, p.dim); }
                     part(&mut job, v, strong, p.accent);
@@ -300,7 +314,7 @@ mod tests {
     fn suggests_fields_and_matching_statuses() {
         let q = Search { text: " hel ".into(), ..Default::default() };
         let v = q.suggestions(&Tally::of(&files(), &q).statuses);
-        assert_eq!((v.len(), &v[0], v.last().unwrap()), (9, &(Key::Any, "hel".to_string()), &(Key::Status, "Held".to_string())));
+        assert_eq!((v.len(), &v[0], v.last().unwrap()), (10, &(Key::Any, "hel".to_string()), &(Key::Status, "Held".to_string())));
         assert!(Search::default().suggestions(&BTreeSet::new()).is_empty());
     }
 }

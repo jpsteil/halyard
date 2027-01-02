@@ -2,6 +2,7 @@
 mod compile;
 mod editor;
 mod find;
+mod inside;
 mod recent;
 mod sets;
 mod source;
@@ -31,7 +32,8 @@ enum Ask { Connect(Login, Arc<Grant>), Spool(u64, String), Pages(Spooled), Act(S
     RenameSource(String, String, String), RemoveSource(String, String), /// A place, a name in it, its type if that changes, and its text.
     Describe(String, String, Option<String>, String), SaveSource(members::Member, PathBuf), Edit(Target), /// The command, more libraries to search, and whether it may replace what's there.
     Compile(members::Member, String, Vec<String>, bool), /// Save this text, even over a newer version if true.
-    Store(Box<Doc>, String, bool), Reconnect }
+    Store(Box<Doc>, String, bool), /// Look for text inside SPOOL files.
+    Inside(inside::Job), Reconnect }
 impl Ask {
     /// The same again, if it only reads, so that doing it twice changes nothing.
     fn again(&self) -> Option<Ask> {
@@ -48,7 +50,8 @@ enum Got { Compiled(members::Member, crate::host::compile::Compiled), /// Nothin
     Exists(members::Member, String, crate::host::compile::Object), Sources(String, Vec<Item>), Opened(Box<Doc>, String), Stored(Box<Doc>), Conflict, Connected(String), Batch(u64, Vec<Spooled>), Listed(u64), Acted(Spooled, Action), Altered(Spooled, Change), Messages(Vec<Message>, Option<String>), Pages(Vec<String>, bool), Printers(Result<printing::Printers, String>), Printed(Result<String, String>), Dir(String, Vec<Entry>), Peek(Vec<u8>, bool), Note(String), Picked(Vec<PathBuf>), Progress(String), /// The folder on screen changed: what was done, what
     /// went wrong, and a path that is now another one.
     Changed(String, Option<String>, Option<(String, String)>), Untrusted(String, String), Weaker(u8, u8), SignOnFailed(String), /// Why, and whether there's no connection any more.
-    Failed(String, bool), Reconnected }
+    Failed(String, bool), Reconnected, /// A search has its own connection now.
+    Searching }
 
 const PEEK: usize = 256 * 1024;
 
@@ -79,7 +82,7 @@ pub struct HostTab { /// The error is that there's no connection any more.
     wanted: Option<String>, /// The row clicked once, when opening takes two.
     marked: Option<String>, /// Compile the member being opened.
     compile_next: bool,
-    find: find::Find,
+    find: find::Find, inside: inside::Inside,
     sets: crate::history::Kept<crate::history::Sets>, /// The one being worked with, if not the library list.
     set: Option<String>, set_dialog: Option<sets::SetDialog>,
 }
@@ -233,6 +236,7 @@ impl Worker {
                 Got::Listed(n)
             }
             Ask::Pages(f) => { let (p, cut) = self.spool()?.pages(&f)?; Got::Pages(p, cut) }
+            Ask::Inside(j) => { j.start(self.login.clone().ok_or(Error::Host("Sign on first".into()))?, self.ctx.clone()); Got::Searching }
             Ask::Act(f, a) => { self.spool()?.act(&f, a)?; Got::Acted(f, a) }
             Ask::Change(f, c) => { let cl = c.command(&f).map_err(Error::Host)?; self.with_db(|d| command::run(d, &cl))?; Got::Altered(f, c) }
             Ask::Messages(q) => Got::Messages(self.with_db(|d| command::messages(d, &q))?, None),
@@ -386,7 +390,7 @@ impl HostTab {
         let sets = if kind == Kind::Source { crate::history::Kept::<crate::history::Sets>::open(file("library-sets.json"), &system.host).unwrap_or_else(|e| { error = Some(format!("The library sets can't be read. {e}")); Default::default() }) } else { Default::default() };
         let set = sets.now.chosen.clone().filter(|s| sets.now.sets.contains_key(s));
         let start = if kind == Kind::Files { "/home" } else { "" };
-        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error, recent, passing: None, wanted: None, marked: None, compile_next: false, find: Default::default(), sets, set, set_dialog: None, note: None, untrusted: None, weaker: None, lost: false, shell: None, search: Search::default(),
+        HostTab { gate: Gate::new(&system, private), system, kind, ask, got, tx: local, print: None, printing: false, busy: false, connected: false, error, recent, passing: None, wanted: None, marked: None, compile_next: false, find: Default::default(), inside: Default::default(), sets, set, set_dialog: None, note: None, untrusted: None, weaker: None, lost: false, shell: None, search: Search::default(),
             stop, listing: 0, version: String::new(), loading: false, partial: false, sort: match kind { Kind::Spool => (CREATED, true), _ => (0, false) }, tally: Tally::default(), stale: true,
             owner: "*CURRENT".into(), spool: vec![], chosen: None, pages: vec![], page: 0, cut: false, confirm: false,
             dir: start.into(), path_edit: start.into(), items: vec![], filter: String::new(), editor: None, entries: vec![], file: None, peek: None, as_ebcdic: false, task: None, picking: false, sending: false, change: None, inbox: None }
@@ -434,6 +438,7 @@ impl HostTab {
     fn refresh(&mut self) { let a = match self.kind { Kind::Spool => self.load_spool(), Kind::Files => Ask::Dir(self.dir.clone()), Kind::Source => self.sources(self.dir.clone()) }; self.send(a); }
 
     pub fn poll(&mut self) {
+        self.inside_poll();
         while let Ok(g) = self.got.try_recv() {
             match g {
                 Got::Batch(n, b) => {
@@ -513,7 +518,7 @@ impl HostTab {
                 Got::Exists(m, cl, o) => self.compile_exists(m, cl, o),
                 Got::Conflict => if let Some(e) = &mut self.editor { e.conflict(); },
                 Got::Batch(..) | Got::Printers(_) | Got::Printed(_) | Got::Picked(_) | Got::Progress(_) => {}
-                Got::Pages(p, cut) => { self.pages = p; self.cut = cut; self.page = 0; self.look(); }
+                Got::Pages(p, cut) => { self.pages = p; self.cut = cut; self.page = 0; self.look(); if self.inside_text().is_some() { self.seek(false); } }
                 Got::Dir(d, mut v) => {
                     self.arrived(&d);
                     self.marked = None;
@@ -528,6 +533,7 @@ impl HostTab {
                     if let Some(f) = &self.file { let p = join(&self.dir, &f.name); self.saw_file(p); }
                 }
                 Got::Note(n) => self.note = Some(n),
+                Got::Searching => {}
                 Got::Untrusted(f, r) => self.untrusted = Some((f, r)),
                 Got::Weaker(was, now) => self.weaker = Some((was, now)),
                 Got::SignOnFailed(e) => { self.connected = false; self.wanted = None; self.sending = false; self.partial |= std::mem::take(&mut self.loading); if let Some(d) = &mut self.editor { d.failed(e.clone()); } self.error = Some(e); }
@@ -581,7 +587,7 @@ impl HostTab {
     }
     fn retally(&mut self) -> bool {
         let stale = std::mem::take(&mut self.stale);
-        if stale { self.tally = Tally::of(&self.spool, &self.search); }
+        if stale { self.tally = Tally::among(&self.spool, &self.search, |f| self.inside_hits(f) != Some(0)); self.inside_left(); }
         stale
     }
 
@@ -639,6 +645,8 @@ impl HostTab {
             self.messages(ui);
             self.retally();
             if self.search.show(ui, &self.tally) { self.stale = true; }
+            self.retally();
+            self.inside_row(ui);
             if self.retally() { ui.ctx().request_repaint(); }
             if !self.busy && !self.partial && self.error.is_none() && only_own(&self.owner, &self.gate.user, &self.spool) {
                 theme::dim(ui, "The system returned only your own files. Seeing other people's may need more authority, such as *SPLCTL.");
@@ -666,7 +674,7 @@ impl HostTab {
                 self.retally();
             }
             let rows = std::mem::take(&mut self.tally.rows);
-            if rows.is_empty() && !self.busy { ui.add_space(24.0); ui.vertical_centered(|ui| theme::dim(ui, if self.spool.is_empty() { "No SPOOL files here" } else { "Nothing matches that search" })); }
+            if rows.is_empty() && !self.busy { ui.add_space(24.0); ui.vertical_centered(|ui| theme::dim(ui, if self.spool.is_empty() { "No SPOOL files here" } else { self.inside_none().unwrap_or("Nothing matches that search") })); }
             ui.spacing_mut().item_spacing.y = 0.0;
             let (mut open, mut fold) = (None, None);
             ScrollArea::vertical().auto_shrink(false).show_rows(ui, theme::ROW, rows.len(), |ui, range| for r in &rows[range] {
@@ -683,12 +691,13 @@ impl HostTab {
                 let r = draw(ui, cells([&s.name, &format!("{}/{}", s.user, s.job), &status_label(&s.status), &s.pages.to_string(), &format!("{}/{}", s.library, s.queue), &format!("{} {}", s.date, s.time.get(..5).unwrap_or(""))], Some(tint)), sel, false);
                 if marks(&r) { self.marked = Some(id); }
                 if theme::opens(&r) { open = Some(s.clone()); }
+                if let Some(n) = self.inside_hits(s) { r.on_hover_text(if n == 1 { "1 match".into() } else { format!("{} matches", commas(n as u64)) }); }
             });
             self.tally.rows = rows;
             if let Some(l) = fold { self.search.fold(&l); self.stale = true; ui.ctx().request_repaint(); }
             if let Some(s) = open {
                 if self.loading { self.note = Some("Press Stop, or wait, to open a file".into()); }
-                else if !self.busy { self.chosen = Some(s.clone()); self.pages.clear(); self.cut = false; self.print = None; self.confirm = false; self.send(Ask::Pages(s)); }
+                else if !self.busy { if let Some(t) = self.inside_text() { let t = t.to_string(); self.find.look_for(t); } self.chosen = Some(s.clone()); self.pages.clear(); self.cut = false; self.print = None; self.confirm = false; self.send(Ask::Pages(s)); }
             }
         });
     }
